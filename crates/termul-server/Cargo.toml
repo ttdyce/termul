@@ -1,0 +1,16 @@
+[package]
+name = "termul-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+termul-core.workspace = true
+termul-proto.workspace = true
+termul-store.workspace = true
+tokio.workspace = true
+alacritty_terminal.workspace = true
+nix.workspace = true
+libc.workspace = true
+notify.workspace = true
+anyhow.workspace = true
+tracing.workspace = true

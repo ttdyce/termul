@@ -1,0 +1,2100 @@
+use crate::overlays::{
+    filter_archived_tabs, filter_palette_entries, filter_quick_items, OverlayState, OverlayTrigger,
+    PaletteAction, PromptKind, QuickItemKind,
+};
+use crate::renderer::{HitRegions, SelectionOverlay};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use termul_core::{Axis, BorderSegment, Config, Direction, Rect, SplitId, TabId};
+use termul_proto::{ClientMsg, CommandAction, MouseMode, UiSnapshot};
+
+#[derive(Debug, Default)]
+pub struct MouseDragState {
+    pub dragging_border: Option<BorderSegment>,
+    pub dragging_tab: Option<TabId>,
+    pub selecting: Option<(SplitId, Rect, u16, u16, u16, u16)>,
+    pub mouse_capture: Option<(SplitId, Rect, MouseMode)>,
+}
+
+impl MouseDragState {
+    pub fn clear(&mut self) {
+        self.dragging_border = None;
+        self.dragging_tab = None;
+        self.selecting = None;
+        self.mouse_capture = None;
+    }
+
+    pub fn selection_overlay(&self) -> Option<SelectionOverlay> {
+        let (sid, _rect, sc, sr, ec, er) = self.selecting.as_ref()?;
+        if (sc, sr) == (ec, er) {
+            return None;
+        }
+        Some(SelectionOverlay {
+            split_id: sid.clone(),
+            start_col: *sc,
+            start_row: *sr,
+            end_col: *ec,
+            end_row: *er,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub enum InputOutcome {
+    None,
+    Send(ClientMsg),
+    SendMany(Vec<ClientMsg>),
+    Detach,
+    Shutdown,
+    Redraw,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyCombo {
+    pub modifiers: KeyModifiers,
+    pub code: KeyCode,
+}
+
+impl KeyCombo {
+    pub fn new(modifiers: KeyModifiers, code: KeyCode) -> Self {
+        let code = match code {
+            KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
+            other => other,
+        };
+        Self { modifiers, code }
+    }
+
+    pub fn matches(&self, ev: &KeyEvent) -> bool {
+        if self.modifiers != ev.modifiers {
+            return false;
+        }
+        match (self.code, ev.code) {
+            (KeyCode::Char(' '), KeyCode::Null) if self.modifiers.contains(KeyModifiers::CONTROL) => {
+                true
+            }
+            (KeyCode::Char(a), KeyCode::Char(b)) => a.eq_ignore_ascii_case(&b),
+            (a, b) => a == b,
+        }
+    }
+}
+
+pub fn parse_key_combo(spec: &str) -> Option<KeyCombo> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Handle literal `+` key (e.g. "+", "ctrl++", "ctrl+shift++").
+    let (mod_prefix, explicit_plus) = if trimmed == "+" {
+        ("", true)
+    } else if let Some(prefix) = trimmed.strip_suffix("++") {
+        (prefix, true)
+    } else {
+        (trimmed, false)
+    };
+
+    let mut modifiers = KeyModifiers::empty();
+    let mut key_part: Option<&str> = if explicit_plus { Some("+") } else { None };
+
+    for raw in mod_prefix.split('+') {
+        let tok = raw.trim().to_ascii_lowercase();
+        if tok.is_empty() {
+            continue;
+        }
+        match tok.as_str() {
+            "ctrl" | "control" => modifiers |= KeyModifiers::CONTROL,
+            "shift" => modifiers |= KeyModifiers::SHIFT,
+            "alt" | "opt" | "option" => modifiers |= KeyModifiers::ALT,
+            "cmd" | "super" | "meta" => modifiers |= KeyModifiers::SUPER,
+            _ => key_part = Some(raw.trim()),
+        }
+    }
+
+    let part = key_part?;
+    let code = match part.to_ascii_lowercase().as_str() {
+        "space" => KeyCode::Char(' '),
+        "plus" => KeyCode::Char('+'),
+        "tab" => KeyCode::Tab,
+        "enter" | "return" => KeyCode::Enter,
+        "esc" | "escape" => KeyCode::Esc,
+        "backspace" => KeyCode::Backspace,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        _ => {
+            let mut chars = part.chars();
+            let c = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            KeyCode::Char(c.to_ascii_lowercase())
+        }
+    };
+    Some(KeyCombo::new(modifiers, code))
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedKeys {
+    pub prefix: KeyCombo,
+    pub quick_switcher: KeyCombo,
+    pub command_palette: KeyCombo,
+    pub search: KeyCombo,
+}
+
+impl Default for ResolvedKeys {
+    fn default() -> Self {
+        Self::from_config(&Config::default())
+    }
+}
+
+impl ResolvedKeys {
+    pub fn from_config(config: &Config) -> Self {
+        Self {
+            prefix: parse_key_combo(&config.keys.prefix)
+                .unwrap_or_else(|| KeyCombo::new(KeyModifiers::CONTROL, KeyCode::Char(' '))),
+            quick_switcher: parse_key_combo(&config.keys.quick_switcher)
+                .unwrap_or_else(|| KeyCombo::new(KeyModifiers::SUPER, KeyCode::Char('p'))),
+            command_palette: parse_key_combo(&config.keys.command_palette).unwrap_or_else(|| {
+                KeyCombo::new(KeyModifiers::SUPER | KeyModifiers::SHIFT, KeyCode::Char('p'))
+            }),
+            search: parse_key_combo(&config.keys.search)
+                .unwrap_or_else(|| KeyCombo::new(KeyModifiers::SUPER, KeyCode::Char('f'))),
+        }
+    }
+}
+
+pub struct InputController {
+    pub prefix_active: bool,
+    pub overlay: OverlayState,
+    pub mouse: MouseDragState,
+    pub keys: ResolvedKeys,
+}
+
+impl Default for InputController {
+    fn default() -> Self {
+        Self {
+            prefix_active: false,
+            overlay: OverlayState::None,
+            mouse: MouseDragState::default(),
+            keys: ResolvedKeys::default(),
+        }
+    }
+}
+
+impl InputController {
+    pub fn apply_config(&mut self, config: &Config) {
+        self.keys = ResolvedKeys::from_config(config);
+    }
+
+    fn set_overlay(&mut self, overlay: OverlayState) {
+        if overlay.is_open() {
+            self.mouse.clear();
+        }
+        self.overlay = overlay;
+    }
+
+    pub fn handle_paste(&mut self, text: String, snap: Option<&UiSnapshot>) -> InputOutcome {
+        if self.overlay.is_open() {
+            let clean: String = text
+                .chars()
+                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                .filter(|c| !c.is_control())
+                .collect();
+            if clean.is_empty() {
+                return InputOutcome::None;
+            }
+            match &mut self.overlay {
+                OverlayState::TextPrompt { input, .. } => {
+                    input.push_str(&clean);
+                    return InputOutcome::Redraw;
+                }
+                OverlayState::QuickSwitcher { query, selected }
+                | OverlayState::CommandPalette { query, selected }
+                | OverlayState::ArchiveDrawer { query, selected }
+                | OverlayState::WindowSwitcher { query, selected } => {
+                    query.push_str(&clean);
+                    *selected = 0;
+                    return InputOutcome::Redraw;
+                }
+                OverlayState::ScrollbackSearch {
+                    split_id,
+                    query,
+                    selected,
+                    ..
+                } => {
+                    query.push_str(&clean);
+                    *selected = 0;
+                    return InputOutcome::Send(ClientMsg::SearchScrollback {
+                        split_id: split_id.clone(),
+                        query: query.clone(),
+                    });
+                }
+                OverlayState::None | OverlayState::PinnedCloseConfirm => {
+                    return InputOutcome::None;
+                }
+            }
+        }
+        if let Some(s) = snap {
+            if !s.focused_split.as_str().is_empty() {
+                return InputOutcome::Send(ClientMsg::Paste {
+                    split_id: s.focused_split.clone(),
+                    text,
+                });
+            }
+        }
+        InputOutcome::None
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent, snap: Option<&UiSnapshot>) -> InputOutcome {
+        if key.kind == KeyEventKind::Release || matches!(key.code, KeyCode::Modifier(_)) {
+            return InputOutcome::None;
+        }
+
+        // 1. If an overlay is open, route keys to it.
+        if self.overlay.is_open() {
+            return self.handle_overlay_key(key, snap);
+        }
+
+        // 2. Direct configured shortcuts (CSI u / Super / custom combos).
+        if self.keys.command_palette.matches(&key) {
+            self.prefix_active = false;
+            self.set_overlay(OverlayState::CommandPalette {
+                query: String::new(),
+                selected: 0,
+            });
+            return InputOutcome::Redraw;
+        }
+        if self.keys.quick_switcher.matches(&key) {
+            self.prefix_active = false;
+            self.set_overlay(OverlayState::QuickSwitcher {
+                query: String::new(),
+                selected: 0,
+            });
+            return InputOutcome::Redraw;
+        }
+        if self.keys.search.matches(&key) {
+            self.prefix_active = false;
+            if let Some(sid) = snap
+                .filter(|s| !s.tabs.is_empty() && !s.focused_split.as_str().is_empty())
+                .map(|s| s.focused_split.clone())
+            {
+                self.set_overlay(OverlayState::ScrollbackSearch {
+                    split_id: sid,
+                    query: String::new(),
+                    matches: Vec::new(),
+                    selected: 0,
+                });
+                return InputOutcome::Redraw;
+            }
+        }
+
+        // 3. Universal prefix chord (default Ctrl+Space) — checked before hardcoded Cmd+T
+        // so custom `prefix = "cmd+t"` is never shadowed.
+        if self.keys.prefix.matches(&key) {
+            if self.prefix_active {
+                self.prefix_active = false;
+                if let Some(sid) = snap
+                    .filter(|s| !s.focused_split.as_str().is_empty())
+                    .map(|s| s.focused_split.clone())
+                {
+                    let bytes = encode_key_event(key).unwrap_or_else(|| vec![0x00]);
+                    return InputOutcome::Send(ClientMsg::InputBytes {
+                        split_id: sid,
+                        bytes,
+                    });
+                }
+                return InputOutcome::Redraw;
+            } else {
+                self.prefix_active = true;
+                return InputOutcome::Redraw;
+            }
+        }
+
+        if self.prefix_active {
+            self.prefix_active = false;
+            return self.handle_prefix_chord(key, snap);
+        }
+
+        // Default Cmd+T new tab shortcut (after configured keys & prefix).
+        if key.modifiers == KeyModifiers::SUPER && matches!(key.code, KeyCode::Char('t' | 'T')) {
+            return InputOutcome::Send(ClientMsg::Action(CommandAction::NewTab {
+                title: None,
+                cmd: None,
+            }));
+        }
+
+        // 4. Post-reboot SSH reconnect prompt (`Enter` triggers reconnect).
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+            if let Some(s) = snap {
+                if let Some(focused) = s.splits.iter().find(|sp| sp.focused) {
+                    if focused.pending_reconnect_cmd.is_some() {
+                        return InputOutcome::Send(ClientMsg::Action(
+                            CommandAction::TriggerReconnect(focused.id.clone()),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 5. Forward normal keys to focused split PTY.
+        let Some(sid) = snap
+            .filter(|s| !s.focused_split.as_str().is_empty())
+            .map(|s| s.focused_split.clone())
+        else {
+            return InputOutcome::None;
+        };
+        if let Some(bytes) = encode_key_event(key) {
+            return InputOutcome::Send(ClientMsg::InputBytes {
+                split_id: sid,
+                bytes,
+            });
+        }
+        InputOutcome::None
+    }
+
+    fn handle_prefix_chord(&mut self, key: KeyEvent, snap: Option<&UiSnapshot>) -> InputOutcome {
+        match key.code {
+            KeyCode::Char('p') => {
+                self.set_overlay(OverlayState::QuickSwitcher {
+                    query: String::new(),
+                    selected: 0,
+                });
+                InputOutcome::Redraw
+            }
+            KeyCode::Char(':') | KeyCode::Char(' ') => {
+                self.set_overlay(OverlayState::CommandPalette {
+                    query: String::new(),
+                    selected: 0,
+                });
+                InputOutcome::Redraw
+            }
+            KeyCode::Char('/') => {
+                if let Some(sid) = snap
+                    .filter(|s| !s.tabs.is_empty() && !s.focused_split.as_str().is_empty())
+                    .map(|s| s.focused_split.clone())
+                {
+                    self.set_overlay(OverlayState::ScrollbackSearch {
+                        split_id: sid,
+                        query: String::new(),
+                        matches: Vec::new(),
+                        selected: 0,
+                    });
+                }
+                InputOutcome::Redraw
+            }
+            KeyCode::Char('c') => InputOutcome::Send(ClientMsg::Action(CommandAction::NewTab {
+                title: None,
+                cmd: None,
+            })),
+            KeyCode::Char('x') => self.trigger_close_with_guard(snap),
+            KeyCode::Char('\\') | KeyCode::Char('v') => {
+                InputOutcome::Send(ClientMsg::Action(CommandAction::Split(Axis::Horizontal)))
+            }
+            KeyCode::Char('-') | KeyCode::Char('s') => {
+                InputOutcome::Send(ClientMsg::Action(CommandAction::Split(Axis::Vertical)))
+            }
+            KeyCode::Char('h') | KeyCode::Left => InputOutcome::Send(ClientMsg::Action(
+                CommandAction::FocusDirection(Direction::Left),
+            )),
+            KeyCode::Char('j') | KeyCode::Down => InputOutcome::Send(ClientMsg::Action(
+                CommandAction::FocusDirection(Direction::Down),
+            )),
+            KeyCode::Char('k') | KeyCode::Up => InputOutcome::Send(ClientMsg::Action(
+                CommandAction::FocusDirection(Direction::Up),
+            )),
+            KeyCode::Char('l') | KeyCode::Right => InputOutcome::Send(ClientMsg::Action(
+                CommandAction::FocusDirection(Direction::Right),
+            )),
+            KeyCode::Char('H') => InputOutcome::Send(ClientMsg::Action(
+                CommandAction::ResizeSplit {
+                    dir: Direction::Left,
+                    delta: 0.05,
+                },
+            )),
+            KeyCode::Char('J') => InputOutcome::Send(ClientMsg::Action(
+                CommandAction::ResizeSplit {
+                    dir: Direction::Down,
+                    delta: 0.05,
+                },
+            )),
+            KeyCode::Char('K') => InputOutcome::Send(ClientMsg::Action(
+                CommandAction::ResizeSplit {
+                    dir: Direction::Up,
+                    delta: 0.05,
+                },
+            )),
+            KeyCode::Char('L') => InputOutcome::Send(ClientMsg::Action(
+                CommandAction::ResizeSplit {
+                    dir: Direction::Right,
+                    delta: 0.05,
+                },
+            )),
+            KeyCode::Char('z') => InputOutcome::Send(ClientMsg::Action(CommandAction::ToggleZoom)),
+            KeyCode::Char('i') => {
+                InputOutcome::Send(ClientMsg::Action(CommandAction::TogglePin(None)))
+            }
+            KeyCode::Char('*') => {
+                if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.active_tab.as_str().is_empty()) {
+                    self.set_overlay(OverlayState::TextPrompt {
+                        kind: PromptKind::SaveFavorite(s.active_tab.clone()),
+                        input: String::new(),
+                    });
+                }
+                InputOutcome::Redraw
+            }
+            KeyCode::Char('a') => {
+                InputOutcome::Send(ClientMsg::Action(CommandAction::ArchiveTab(None)))
+            }
+            KeyCode::Char('A') => {
+                self.set_overlay(OverlayState::ArchiveDrawer {
+                    query: String::new(),
+                    selected: 0,
+                });
+                InputOutcome::Redraw
+            }
+            KeyCode::Char('w') => {
+                self.set_overlay(OverlayState::WindowSwitcher {
+                    query: String::new(),
+                    selected: 0,
+                });
+                InputOutcome::Redraw
+            }
+            KeyCode::Char('r') => {
+                if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.active_tab.as_str().is_empty()) {
+                    self.set_overlay(OverlayState::TextPrompt {
+                        kind: PromptKind::RenameTab(s.active_tab.clone()),
+                        input: String::new(),
+                    });
+                }
+                InputOutcome::Redraw
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                let idx = (c as usize) - ('1' as usize);
+                if let Some(tab) = snap.and_then(|s| s.tabs.get(idx)) {
+                    return InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(
+                        tab.id.clone(),
+                    )));
+                }
+                InputOutcome::Redraw
+            }
+            KeyCode::Char('0') => {
+                if let Some(tab) = snap.and_then(|s| s.tabs.last()) {
+                    return InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(
+                        tab.id.clone(),
+                    )));
+                }
+                InputOutcome::Redraw
+            }
+            KeyCode::Char(']') => focus_relative_tab(snap, 1),
+            KeyCode::Char('[') => focus_relative_tab(snap, -1),
+            KeyCode::Char('d') => InputOutcome::Detach,
+            _ => InputOutcome::Redraw,
+        }
+    }
+
+    fn trigger_close_with_guard(&mut self, snap: Option<&UiSnapshot>) -> InputOutcome {
+        if let Some(s) = snap {
+            let is_single_split = s.splits.len() <= 1;
+            let active_pinned = s.tabs.iter().any(|t| t.is_active && t.pinned);
+            if is_single_split && active_pinned {
+                self.set_overlay(OverlayState::PinnedCloseConfirm);
+                return InputOutcome::Redraw;
+            }
+        }
+        InputOutcome::Send(ClientMsg::Action(CommandAction::CloseSplitOrTab {
+            force: false,
+        }))
+    }
+
+    fn handle_overlay_key(&mut self, key: KeyEvent, snap: Option<&UiSnapshot>) -> InputOutcome {
+        let is_plain_text_mod =
+            !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+
+        if key.code == KeyCode::Esc
+            || (key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('c' | 'C')))
+        {
+            self.overlay = OverlayState::None;
+            return InputOutcome::Redraw;
+        }
+
+        let overlay = std::mem::replace(&mut self.overlay, OverlayState::None);
+        match overlay {
+            OverlayState::None => InputOutcome::None,
+            OverlayState::PinnedCloseConfirm => match key.code {
+                KeyCode::Enter | KeyCode::Char('y' | 'Y') if is_plain_text_mod => InputOutcome::Send(
+                    ClientMsg::Action(CommandAction::CloseSplitOrTab { force: true }),
+                ),
+                KeyCode::Char('n' | 'N') if is_plain_text_mod => InputOutcome::Redraw,
+                _ => {
+                    self.overlay = OverlayState::PinnedCloseConfirm;
+                    InputOutcome::None
+                }
+            },
+            OverlayState::TextPrompt { kind, mut input } => match key.code {
+                KeyCode::Enter => {
+                    let trimmed = input.trim();
+                    match kind {
+                        PromptKind::RenameTab(tid) => {
+                            InputOutcome::Send(ClientMsg::Action(CommandAction::RenameTab {
+                                tab_id: tid,
+                                title: Some(input),
+                            }))
+                        }
+                        PromptKind::SaveFavorite(tid) => {
+                            if trimmed.is_empty() {
+                                self.overlay = OverlayState::TextPrompt {
+                                    kind: PromptKind::SaveFavorite(tid),
+                                    input,
+                                };
+                                InputOutcome::Redraw
+                            } else {
+                                InputOutcome::Send(ClientMsg::Action(CommandAction::SaveFavorite {
+                                    tab_id: Some(tid),
+                                    name: trimmed.to_string(),
+                                }))
+                            }
+                        }
+                        PromptKind::CreateWindow => {
+                            if trimmed.is_empty() {
+                                self.overlay = OverlayState::TextPrompt {
+                                    kind: PromptKind::CreateWindow,
+                                    input,
+                                };
+                                InputOutcome::Redraw
+                            } else {
+                                InputOutcome::Send(ClientMsg::Action(
+                                    CommandAction::SwitchOrCreateWindow(trimmed.to_string()),
+                                ))
+                            }
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                    self.overlay = OverlayState::TextPrompt { kind, input };
+                    InputOutcome::Redraw
+                }
+                KeyCode::Char(c) if is_plain_text_mod => {
+                    input.push(c);
+                    self.overlay = OverlayState::TextPrompt { kind, input };
+                    InputOutcome::Redraw
+                }
+                _ => {
+                    self.overlay = OverlayState::TextPrompt { kind, input };
+                    InputOutcome::None
+                }
+            },
+            OverlayState::QuickSwitcher {
+                mut query,
+                mut selected,
+            } => {
+                let Some(s) = snap else {
+                    return InputOutcome::Redraw;
+                };
+                let items = filter_quick_items(s, &query);
+                selected = selected.min(items.len().saturating_sub(1));
+                match key.code {
+                    KeyCode::Down => {
+                        if !items.is_empty() {
+                            selected = (selected + 1).min(items.len() - 1);
+                        }
+                        self.overlay = OverlayState::QuickSwitcher { query, selected };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                        self.overlay = OverlayState::QuickSwitcher { query, selected };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Enter => {
+                        if let Some(item) = items.get(selected) {
+                            match &item.kind {
+                                QuickItemKind::Favorite(fid) => InputOutcome::Send(
+                                    ClientMsg::Action(CommandAction::SpawnFavorite(fid.clone())),
+                                ),
+                                QuickItemKind::ActiveTab(tid) => InputOutcome::Send(
+                                    ClientMsg::Action(CommandAction::FocusTab(tid.clone())),
+                                ),
+                                QuickItemKind::ArchivedTab(tid) => InputOutcome::Send(
+                                    ClientMsg::Action(CommandAction::RestoreTab(tid.clone())),
+                                ),
+                                QuickItemKind::SshHost(alias) => InputOutcome::Send(
+                                    ClientMsg::Action(CommandAction::LaunchSsh {
+                                        alias: alias.clone(),
+                                    }),
+                                ),
+                            }
+                        } else {
+                            InputOutcome::Redraw
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        query.pop();
+                        self.overlay = OverlayState::QuickSwitcher { query, selected: 0 };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Char(c) if is_plain_text_mod => {
+                        query.push(c);
+                        self.overlay = OverlayState::QuickSwitcher { query, selected: 0 };
+                        InputOutcome::Redraw
+                    }
+                    _ => {
+                        self.overlay = OverlayState::QuickSwitcher { query, selected };
+                        InputOutcome::None
+                    }
+                }
+            }
+            OverlayState::CommandPalette {
+                mut query,
+                mut selected,
+            } => {
+                let entries = filter_palette_entries(&query);
+                selected = selected.min(entries.len().saturating_sub(1));
+                match key.code {
+                    KeyCode::Down => {
+                        if !entries.is_empty() {
+                            selected = (selected + 1).min(entries.len() - 1);
+                        }
+                        self.overlay = OverlayState::CommandPalette { query, selected };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                        self.overlay = OverlayState::CommandPalette { query, selected };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Enter => {
+                        if let Some(entry) = entries.get(selected) {
+                            match &entry.action {
+                                PaletteAction::Command(cmd) => {
+                                    InputOutcome::Send(ClientMsg::Action(cmd.clone()))
+                                }
+                                PaletteAction::FocusRelativeTab(delta) => {
+                                    focus_relative_tab(snap, *delta)
+                                }
+                                PaletteAction::CloseWithGuard => {
+                                    self.trigger_close_with_guard(snap)
+                                }
+                                PaletteAction::Detach => InputOutcome::Detach,
+                                PaletteAction::Shutdown => InputOutcome::Shutdown,
+                                PaletteAction::OpenOverlay(trigger) => {
+                                    self.open_trigger(*trigger, snap);
+                                    InputOutcome::Redraw
+                                }
+                            }
+                        } else {
+                            InputOutcome::Redraw
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        query.pop();
+                        self.overlay = OverlayState::CommandPalette { query, selected: 0 };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Char(c) if is_plain_text_mod => {
+                        query.push(c);
+                        self.overlay = OverlayState::CommandPalette { query, selected: 0 };
+                        InputOutcome::Redraw
+                    }
+                    _ => {
+                        self.overlay = OverlayState::CommandPalette { query, selected };
+                        InputOutcome::None
+                    }
+                }
+            }
+            OverlayState::ArchiveDrawer {
+                mut query,
+                mut selected,
+            } => {
+                let Some(s) = snap else {
+                    return InputOutcome::Redraw;
+                };
+                let items = filter_archived_tabs(s, &query);
+                selected = selected.min(items.len().saturating_sub(1));
+                match key.code {
+                    KeyCode::Down => {
+                        if !items.is_empty() {
+                            selected = (selected + 1).min(items.len() - 1);
+                        }
+                        self.overlay = OverlayState::ArchiveDrawer { query, selected };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                        self.overlay = OverlayState::ArchiveDrawer { query, selected };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Enter => {
+                        if let Some((arch, _)) = items.get(selected) {
+                            InputOutcome::Send(ClientMsg::Action(CommandAction::RestoreTab(
+                                arch.id.clone(),
+                            )))
+                        } else {
+                            InputOutcome::Redraw
+                        }
+                    }
+                    KeyCode::Delete => {
+                        if let Some((arch, _)) = items.get(selected) {
+                            self.overlay = OverlayState::ArchiveDrawer {
+                                query,
+                                selected: selected.saturating_sub(1),
+                            };
+                            InputOutcome::Send(ClientMsg::Action(CommandAction::DeleteArchivedTab(
+                                arch.id.clone(),
+                            )))
+                        } else {
+                            self.overlay = OverlayState::ArchiveDrawer { query, selected };
+                            InputOutcome::Redraw
+                        }
+                    }
+                    KeyCode::Char('d' | 'D') if key.modifiers == KeyModifiers::CONTROL => {
+                        if let Some((arch, _)) = items.get(selected) {
+                            self.overlay = OverlayState::ArchiveDrawer {
+                                query,
+                                selected: selected.saturating_sub(1),
+                            };
+                            InputOutcome::Send(ClientMsg::Action(CommandAction::DeleteArchivedTab(
+                                arch.id.clone(),
+                            )))
+                        } else {
+                            self.overlay = OverlayState::ArchiveDrawer { query, selected };
+                            InputOutcome::Redraw
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        query.pop();
+                        self.overlay = OverlayState::ArchiveDrawer { query, selected: 0 };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Char(c) if is_plain_text_mod => {
+                        query.push(c);
+                        self.overlay = OverlayState::ArchiveDrawer { query, selected: 0 };
+                        InputOutcome::Redraw
+                    }
+                    _ => {
+                        self.overlay = OverlayState::ArchiveDrawer { query, selected };
+                        InputOutcome::None
+                    }
+                }
+            }
+            OverlayState::WindowSwitcher {
+                mut query,
+                mut selected,
+            } => {
+                let Some(s) = snap else {
+                    return InputOutcome::Redraw;
+                };
+                let filtered: Vec<_> = s
+                    .windows
+                    .iter()
+                    .filter(|w| {
+                        query.is_empty()
+                            || w.name.to_lowercase().contains(&query.to_lowercase())
+                    })
+                    .collect();
+                selected = selected.min(filtered.len().saturating_sub(1));
+                match key.code {
+                    KeyCode::Down => {
+                        if !filtered.is_empty() {
+                            selected = (selected + 1).min(filtered.len() - 1);
+                        }
+                        self.overlay = OverlayState::WindowSwitcher { query, selected };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                        self.overlay = OverlayState::WindowSwitcher { query, selected };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Enter => {
+                        let name = if !query.trim().is_empty()
+                            && filtered.iter().all(|w| w.name != query.trim())
+                        {
+                            query.trim().to_string()
+                        } else if let Some(w) = filtered.get(selected) {
+                            w.name.clone()
+                        } else {
+                            return InputOutcome::Redraw;
+                        };
+                        InputOutcome::Send(ClientMsg::Action(CommandAction::SwitchOrCreateWindow(
+                            name,
+                        )))
+                    }
+                    KeyCode::Backspace => {
+                        query.pop();
+                        self.overlay = OverlayState::WindowSwitcher { query, selected: 0 };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Char(c) if is_plain_text_mod => {
+                        query.push(c);
+                        self.overlay = OverlayState::WindowSwitcher { query, selected: 0 };
+                        InputOutcome::Redraw
+                    }
+                    _ => {
+                        self.overlay = OverlayState::WindowSwitcher { query, selected };
+                        InputOutcome::None
+                    }
+                }
+            }
+            OverlayState::ScrollbackSearch {
+                split_id,
+                mut query,
+                matches,
+                mut selected,
+            } => match key.code {
+                KeyCode::Enter => {
+                    if !matches.is_empty() {
+                        selected = selected.min(matches.len() - 1);
+                        if key.modifiers.contains(KeyModifiers::SHIFT) {
+                            selected = if selected == 0 {
+                                matches.len() - 1
+                            } else {
+                                selected - 1
+                            };
+                        } else {
+                            selected = (selected + 1) % matches.len();
+                        }
+                        let line_offset = matches[selected].line_offset;
+                        let sid = split_id.clone();
+                        self.overlay = OverlayState::ScrollbackSearch {
+                            split_id,
+                            query,
+                            matches,
+                            selected,
+                        };
+                        return InputOutcome::Send(ClientMsg::Action(CommandAction::ScrollToLine {
+                            split_id: sid,
+                            line_offset,
+                        }));
+                    }
+                    self.overlay = OverlayState::ScrollbackSearch {
+                        split_id,
+                        query,
+                        matches,
+                        selected,
+                    };
+                    InputOutcome::Redraw
+                }
+                KeyCode::Up => {
+                    if !matches.is_empty() {
+                        selected = selected.min(matches.len() - 1);
+                        selected = if selected == 0 {
+                            matches.len() - 1
+                        } else {
+                            selected - 1
+                        };
+                        let line_offset = matches[selected].line_offset;
+                        let sid = split_id.clone();
+                        self.overlay = OverlayState::ScrollbackSearch {
+                            split_id,
+                            query,
+                            matches,
+                            selected,
+                        };
+                        return InputOutcome::Send(ClientMsg::Action(CommandAction::ScrollToLine {
+                            split_id: sid,
+                            line_offset,
+                        }));
+                    }
+                    self.overlay = OverlayState::ScrollbackSearch {
+                        split_id,
+                        query,
+                        matches,
+                        selected,
+                    };
+                    InputOutcome::Redraw
+                }
+                KeyCode::Down => {
+                    if !matches.is_empty() {
+                        selected = selected.min(matches.len() - 1);
+                        selected = (selected + 1) % matches.len();
+                        let line_offset = matches[selected].line_offset;
+                        let sid = split_id.clone();
+                        self.overlay = OverlayState::ScrollbackSearch {
+                            split_id,
+                            query,
+                            matches,
+                            selected,
+                        };
+                        return InputOutcome::Send(ClientMsg::Action(CommandAction::ScrollToLine {
+                            split_id: sid,
+                            line_offset,
+                        }));
+                    }
+                    self.overlay = OverlayState::ScrollbackSearch {
+                        split_id,
+                        query,
+                        matches,
+                        selected,
+                    };
+                    InputOutcome::Redraw
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                    let sid = split_id.clone();
+                    let q = query.clone();
+                    self.overlay = OverlayState::ScrollbackSearch {
+                        split_id,
+                        query,
+                        matches,
+                        selected: 0,
+                    };
+                    InputOutcome::Send(ClientMsg::SearchScrollback {
+                        split_id: sid,
+                        query: q,
+                    })
+                }
+                KeyCode::Char(c) if is_plain_text_mod => {
+                    query.push(c);
+                    let sid = split_id.clone();
+                    let q = query.clone();
+                    self.overlay = OverlayState::ScrollbackSearch {
+                        split_id,
+                        query,
+                        matches,
+                        selected: 0,
+                    };
+                    InputOutcome::Send(ClientMsg::SearchScrollback {
+                        split_id: sid,
+                        query: q,
+                    })
+                }
+                _ => {
+                    self.overlay = OverlayState::ScrollbackSearch {
+                        split_id,
+                        query,
+                        matches,
+                        selected,
+                    };
+                    InputOutcome::None
+                }
+            },
+        }
+    }
+
+    fn open_trigger(&mut self, trigger: OverlayTrigger, snap: Option<&UiSnapshot>) {
+        match trigger {
+            OverlayTrigger::QuickSwitcher => {
+                self.set_overlay(OverlayState::QuickSwitcher {
+                    query: String::new(),
+                    selected: 0,
+                });
+            }
+            OverlayTrigger::ArchiveDrawer => {
+                self.set_overlay(OverlayState::ArchiveDrawer {
+                    query: String::new(),
+                    selected: 0,
+                });
+            }
+            OverlayTrigger::ScrollbackSearch => {
+                if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.focused_split.as_str().is_empty()) {
+                    self.set_overlay(OverlayState::ScrollbackSearch {
+                        split_id: s.focused_split.clone(),
+                        query: String::new(),
+                        matches: Vec::new(),
+                        selected: 0,
+                    });
+                }
+            }
+            OverlayTrigger::WindowSwitcher => {
+                self.set_overlay(OverlayState::WindowSwitcher {
+                    query: String::new(),
+                    selected: 0,
+                });
+            }
+            OverlayTrigger::RenameCurrentTab => {
+                if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.active_tab.as_str().is_empty()) {
+                    self.set_overlay(OverlayState::TextPrompt {
+                        kind: PromptKind::RenameTab(s.active_tab.clone()),
+                        input: String::new(),
+                    });
+                }
+            }
+            OverlayTrigger::SaveCurrentFavorite => {
+                if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.active_tab.as_str().is_empty()) {
+                    self.set_overlay(OverlayState::TextPrompt {
+                        kind: PromptKind::SaveFavorite(s.active_tab.clone()),
+                        input: String::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn handle_mouse(
+        &mut self,
+        ev: MouseEvent,
+        snap: Option<&UiSnapshot>,
+        hits: &HitRegions,
+    ) -> InputOutcome {
+        if self.overlay.is_open() {
+            self.mouse.clear();
+            return InputOutcome::None;
+        }
+        let Some(s) = snap else {
+            return InputOutcome::None;
+        };
+
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.mouse.mouse_capture = None;
+                if ev.row == hits.tab_bar_y {
+                    if let Some((xs, xe)) = hits.archive_badge_rect {
+                        if ev.column >= xs && ev.column < xe {
+                            self.set_overlay(OverlayState::ArchiveDrawer {
+                                query: String::new(),
+                                selected: 0,
+                            });
+                            return InputOutcome::Redraw;
+                        }
+                    }
+                    if let Some((xs, xe)) = hits.favorite_badge_rect {
+                        if ev.column >= xs && ev.column < xe {
+                            self.set_overlay(OverlayState::QuickSwitcher {
+                                query: String::new(),
+                                selected: 0,
+                            });
+                            return InputOutcome::Redraw;
+                        }
+                    }
+                    for (tid, xs, xe) in &hits.tab_rects {
+                        if ev.column >= *xs && ev.column < *xe {
+                            self.mouse.dragging_tab = Some(tid.clone());
+                            return InputOutcome::Send(ClientMsg::Action(
+                                CommandAction::FocusTab(tid.clone()),
+                            ));
+                        }
+                    }
+                    return InputOutcome::None;
+                }
+
+                // Check split border hit first.
+                if let Some(border) = s.borders.iter().find(|b| b.contains(ev.column, ev.row)) {
+                    self.mouse.dragging_border = Some(border.clone());
+                    return InputOutcome::None;
+                }
+
+                // Forward to mouse-aware inner app unless Shift is held.
+                if !ev.modifiers.contains(KeyModifiers::SHIFT) {
+                    if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row))
+                    {
+                        if split.mouse_mode != MouseMode::None {
+                            let lc = ev.column - split.rect.x;
+                            let lr = ev.row - split.rect.y;
+                            if let Some(bytes) =
+                                encode_mouse_event(ev, lc, lr, split.mouse_mode)
+                            {
+                                self.mouse.mouse_capture =
+                                    Some((split.id.clone(), split.rect, split.mouse_mode));
+                                let input_msg = ClientMsg::InputBytes {
+                                    split_id: split.id.clone(),
+                                    bytes,
+                                };
+                                if !split.focused {
+                                    return InputOutcome::SendMany(vec![
+                                        ClientMsg::Action(CommandAction::FocusSplit(
+                                            split.id.clone(),
+                                        )),
+                                        input_msg,
+                                    ]);
+                                }
+                                return InputOutcome::Send(input_msg);
+                            }
+                        }
+                    }
+                }
+
+                // Otherwise focus split & start text selection.
+                if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row))
+                {
+                    let lx = ev.column - split.rect.x;
+                    let ly = ev.row - split.rect.y;
+                    self.mouse.selecting = Some((split.id.clone(), split.rect, lx, ly, lx, ly));
+                    if !split.focused {
+                        return InputOutcome::Send(ClientMsg::Action(CommandAction::FocusSplit(
+                            split.id.clone(),
+                        )));
+                    }
+                }
+                InputOutcome::None
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(ref border) = self.mouse.dragging_border {
+                    let ratio = match border.axis {
+                        Axis::Horizontal => {
+                            let rel = ev.column.saturating_sub(border.parent_rect.x) as f32;
+                            rel / (border.parent_rect.width.max(1) as f32)
+                        }
+                        Axis::Vertical => {
+                            let rel = ev.row.saturating_sub(border.parent_rect.y) as f32;
+                            rel / (border.parent_rect.height.max(1) as f32)
+                        }
+                    };
+                    return InputOutcome::Send(ClientMsg::Action(
+                        CommandAction::SetBranchRatio {
+                            path: border.branch_path.clone(),
+                            ratio,
+                        },
+                    ));
+                }
+
+                if self.mouse.dragging_tab.is_some() {
+                    return InputOutcome::None;
+                }
+
+                // Route drag to the split that captured the initial MouseDown.
+                if let Some((ref sid, rect, mode)) = self.mouse.mouse_capture {
+                    let lc = ev
+                        .column
+                        .clamp(rect.x, rect.right().saturating_sub(1))
+                        - rect.x;
+                    let lr = ev
+                        .row
+                        .clamp(rect.y, rect.bottom().saturating_sub(1))
+                        - rect.y;
+                    if let Some(bytes) = encode_mouse_event(ev, lc, lr, mode) {
+                        return InputOutcome::Send(ClientMsg::InputBytes {
+                            split_id: sid.clone(),
+                            bytes,
+                        });
+                    }
+                    return InputOutcome::None;
+                }
+
+                if let Some((_, rect, _, _, ref mut ec, ref mut er)) = self.mouse.selecting {
+                    *ec = ev
+                        .column
+                        .clamp(rect.x, rect.right().saturating_sub(1))
+                        - rect.x;
+                    *er = ev
+                        .row
+                        .clamp(rect.y, rect.bottom().saturating_sub(1))
+                        - rect.y;
+                    return InputOutcome::Redraw;
+                }
+
+                InputOutcome::None
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.mouse.dragging_border.take().is_some() {
+                    return InputOutcome::None;
+                }
+
+                if let Some(drag_tid) = self.mouse.dragging_tab.take() {
+                    if ev.row == hits.tab_bar_y {
+                        for (idx, (tid, xs, xe)) in hits.tab_rects.iter().enumerate() {
+                            if ev.column >= *xs && ev.column < *xe && tid != &drag_tid {
+                                return InputOutcome::Send(ClientMsg::Action(
+                                    CommandAction::ReorderTab {
+                                        tab_id: drag_tid,
+                                        target_index: idx,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    return InputOutcome::None;
+                }
+
+                if let Some((sid, _rect, sc, sr, ec, er)) = self.mouse.selecting.take() {
+                    if (sc, sr) != (ec, er) {
+                        return InputOutcome::SendMany(vec![ClientMsg::CopySelection {
+                            split_id: sid,
+                            start_col: sc,
+                            start_row: sr,
+                            end_col: ec,
+                            end_row: er,
+                        }]);
+                    }
+                    return InputOutcome::Redraw;
+                }
+
+                if let Some((sid, rect, mode)) = self.mouse.mouse_capture.take() {
+                    let lc = ev
+                        .column
+                        .clamp(rect.x, rect.right().saturating_sub(1))
+                        - rect.x;
+                    let lr = ev
+                        .row
+                        .clamp(rect.y, rect.bottom().saturating_sub(1))
+                        - rect.y;
+                    if let Some(bytes) = encode_mouse_event(ev, lc, lr, mode) {
+                        return InputOutcome::Send(ClientMsg::InputBytes {
+                            split_id: sid,
+                            bytes,
+                        });
+                    }
+                    return InputOutcome::None;
+                }
+
+                if !ev.modifiers.contains(KeyModifiers::SHIFT) {
+                    if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row))
+                    {
+                        if split.mouse_mode != MouseMode::None {
+                            let lc = ev.column - split.rect.x;
+                            let lr = ev.row - split.rect.y;
+                            if let Some(bytes) = encode_mouse_event(ev, lc, lr, split.mouse_mode) {
+                                return InputOutcome::Send(ClientMsg::InputBytes {
+                                    split_id: split.id.clone(),
+                                    bytes,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                InputOutcome::None
+            }
+            MouseEventKind::Down(_) => {
+                if !ev.modifiers.contains(KeyModifiers::SHIFT) {
+                    if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row))
+                    {
+                        if split.mouse_mode != MouseMode::None {
+                            let lc = ev.column - split.rect.x;
+                            let lr = ev.row - split.rect.y;
+                            if let Some(bytes) = encode_mouse_event(ev, lc, lr, split.mouse_mode) {
+                                self.mouse.mouse_capture =
+                                    Some((split.id.clone(), split.rect, split.mouse_mode));
+                                return InputOutcome::Send(ClientMsg::InputBytes {
+                                    split_id: split.id.clone(),
+                                    bytes,
+                                });
+                            }
+                        }
+                    }
+                }
+                InputOutcome::None
+            }
+            MouseEventKind::Drag(_) => {
+                if let Some((ref sid, rect, mode)) = self.mouse.mouse_capture {
+                    let lc = ev
+                        .column
+                        .clamp(rect.x, rect.right().saturating_sub(1))
+                        - rect.x;
+                    let lr = ev
+                        .row
+                        .clamp(rect.y, rect.bottom().saturating_sub(1))
+                        - rect.y;
+                    if let Some(bytes) = encode_mouse_event(ev, lc, lr, mode) {
+                        return InputOutcome::Send(ClientMsg::InputBytes {
+                            split_id: sid.clone(),
+                            bytes,
+                        });
+                    }
+                    return InputOutcome::None;
+                }
+                if !ev.modifiers.contains(KeyModifiers::SHIFT) {
+                    if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row))
+                    {
+                        if split.mouse_mode != MouseMode::None {
+                            let lc = ev.column - split.rect.x;
+                            let lr = ev.row - split.rect.y;
+                            if let Some(bytes) = encode_mouse_event(ev, lc, lr, split.mouse_mode) {
+                                return InputOutcome::Send(ClientMsg::InputBytes {
+                                    split_id: split.id.clone(),
+                                    bytes,
+                                });
+                            }
+                        }
+                    }
+                }
+                InputOutcome::None
+            }
+            MouseEventKind::Up(_) => {
+                if let Some((sid, rect, mode)) = self.mouse.mouse_capture.take() {
+                    let lc = ev
+                        .column
+                        .clamp(rect.x, rect.right().saturating_sub(1))
+                        - rect.x;
+                    let lr = ev
+                        .row
+                        .clamp(rect.y, rect.bottom().saturating_sub(1))
+                        - rect.y;
+                    if let Some(bytes) = encode_mouse_event(ev, lc, lr, mode) {
+                        return InputOutcome::Send(ClientMsg::InputBytes {
+                            split_id: sid,
+                            bytes,
+                        });
+                    }
+                    return InputOutcome::None;
+                }
+                if !ev.modifiers.contains(KeyModifiers::SHIFT) {
+                    if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row))
+                    {
+                        if split.mouse_mode != MouseMode::None {
+                            let lc = ev.column - split.rect.x;
+                            let lr = ev.row - split.rect.y;
+                            if let Some(bytes) = encode_mouse_event(ev, lc, lr, split.mouse_mode) {
+                                return InputOutcome::Send(ClientMsg::InputBytes {
+                                    split_id: split.id.clone(),
+                                    bytes,
+                                });
+                            }
+                        }
+                    }
+                }
+                InputOutcome::None
+            }
+            MouseEventKind::ScrollUp => {
+                if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row))
+                {
+                    if split.mouse_mode != MouseMode::None && !ev.modifiers.contains(KeyModifiers::SHIFT) {
+                        let lc = ev.column - split.rect.x;
+                        let lr = ev.row - split.rect.y;
+                        if let Some(bytes) = encode_mouse_event(ev, lc, lr, split.mouse_mode) {
+                            return InputOutcome::Send(ClientMsg::InputBytes {
+                                split_id: split.id.clone(),
+                                bytes,
+                            });
+                        }
+                    }
+                    return InputOutcome::Send(ClientMsg::ScrollViewport {
+                        split_id: split.id.clone(),
+                        delta: 3,
+                    });
+                }
+                InputOutcome::None
+            }
+            MouseEventKind::ScrollDown => {
+                if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row))
+                {
+                    if split.mouse_mode != MouseMode::None && !ev.modifiers.contains(KeyModifiers::SHIFT) {
+                        let lc = ev.column - split.rect.x;
+                        let lr = ev.row - split.rect.y;
+                        if let Some(bytes) = encode_mouse_event(ev, lc, lr, split.mouse_mode) {
+                            return InputOutcome::Send(ClientMsg::InputBytes {
+                                split_id: split.id.clone(),
+                                bytes,
+                            });
+                        }
+                    }
+                    return InputOutcome::Send(ClientMsg::ScrollViewport {
+                        split_id: split.id.clone(),
+                        delta: -3,
+                    });
+                }
+                InputOutcome::None
+            }
+            _ => InputOutcome::None,
+        }
+    }
+}
+
+fn focus_relative_tab(snap: Option<&UiSnapshot>, delta: isize) -> InputOutcome {
+    let Some(s) = snap else {
+        return InputOutcome::Redraw;
+    };
+    if s.tabs.len() <= 1 {
+        return InputOutcome::Redraw;
+    }
+    let cur_idx = s.tabs.iter().position(|t| t.is_active).unwrap_or(0) as isize;
+    let len = s.tabs.len() as isize;
+    let next_idx = (cur_idx + delta).rem_euclid(len) as usize;
+    InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(
+        s.tabs[next_idx].id.clone(),
+    )))
+}
+
+pub fn encode_mouse_event(
+    ev: MouseEvent,
+    local_col: u16,
+    local_row: u16,
+    mode: MouseMode,
+) -> Option<Vec<u8>> {
+    if mode == MouseMode::None {
+        return None;
+    }
+    let mod_bits = (if ev.modifiers.contains(KeyModifiers::SHIFT) {
+        4u8
+    } else {
+        0
+    }) | (if ev.modifiers.contains(KeyModifiers::ALT) {
+        8u8
+    } else {
+        0
+    }) | (if ev.modifiers.contains(KeyModifiers::CONTROL) {
+        16u8
+    } else {
+        0
+    });
+
+    let btn_num = |btn: MouseButton| -> u8 {
+        match btn {
+            MouseButton::Left => 0,
+            MouseButton::Middle => 1,
+            MouseButton::Right => 2,
+        }
+    };
+
+    let (cb, is_release) = match ev.kind {
+        MouseEventKind::Down(b) => (btn_num(b) | mod_bits, false),
+        MouseEventKind::Up(b) => (btn_num(b) | mod_bits, true),
+        MouseEventKind::Drag(b) => (btn_num(b) | 32 | mod_bits, false),
+        MouseEventKind::ScrollUp => (64 | mod_bits, false),
+        MouseEventKind::ScrollDown => (65 | mod_bits, false),
+        _ => return None,
+    };
+
+    let c1 = local_col.saturating_add(1);
+    let r1 = local_row.saturating_add(1);
+
+    match mode {
+        MouseMode::None => None,
+        MouseMode::Sgr => {
+            let suffix = if is_release { 'm' } else { 'M' };
+            Some(format!("\x1b[<{cb};{c1};{r1}{suffix}").into_bytes())
+        }
+        MouseMode::Normal => {
+            let normal_cb = if is_release { 3 | mod_bits } else { cb };
+            let cx = (c1.min(223) as u8).saturating_add(32);
+            let cy = (r1.min(223) as u8).saturating_add(32);
+            Some(vec![0x1b, b'[', b'M', normal_cb.saturating_add(32), cx, cy])
+        }
+    }
+}
+
+/// Converts a `crossterm::event::KeyEvent` into VT/xterm input bytes for a PTY.
+pub fn encode_key_event(key: KeyEvent) -> Option<Vec<u8>> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let mod_mask = (if shift { 1u8 } else { 0 })
+        + (if alt { 2u8 } else { 0 })
+        + (if ctrl { 4u8 } else { 0 });
+
+    let mut out = Vec::new();
+    match key.code {
+        KeyCode::Char(c) => {
+            if ctrl {
+                let lc = c.to_ascii_lowercase();
+                if lc.is_ascii_lowercase() {
+                    let b = (lc as u8) - b'a' + 1;
+                    if alt {
+                        out.push(0x1b);
+                    }
+                    out.push(b);
+                } else if c == ' ' || c == '@' {
+                    if alt {
+                        out.push(0x1b);
+                    }
+                    out.push(0x00);
+                } else {
+                    if alt {
+                        out.push(0x1b);
+                    }
+                    match c {
+                        '[' => out.push(0x1b),
+                        '\\' => out.push(0x1c),
+                        ']' => out.push(0x1d),
+                        '^' => out.push(0x1e),
+                        '_' => out.push(0x1f),
+                        '?' => out.push(0x7f),
+                        _ => {
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                        }
+                    }
+                }
+            } else {
+                if alt {
+                    out.push(0x1b);
+                }
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        KeyCode::Null => {
+            if alt {
+                out.push(0x1b);
+            }
+            out.push(0x00);
+        }
+        KeyCode::Enter => {
+            if shift || ctrl {
+                out.extend_from_slice(format!("\x1b[13;{}u", mod_mask + 1).as_bytes());
+            } else {
+                if alt {
+                    out.push(0x1b);
+                }
+                out.push(b'\r');
+            }
+        }
+        KeyCode::Tab => {
+            if shift {
+                out.extend_from_slice(b"\x1b[Z");
+            } else {
+                out.push(b'\t');
+            }
+        }
+        KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
+        KeyCode::Backspace => {
+            if alt {
+                out.push(0x1b);
+            }
+            if ctrl {
+                out.push(0x08);
+            } else {
+                out.push(0x7f);
+            }
+        }
+        KeyCode::Esc => out.push(0x1b),
+        KeyCode::Up => out.extend_from_slice(csi_letter(b'A', mod_mask).as_bytes()),
+        KeyCode::Down => out.extend_from_slice(csi_letter(b'B', mod_mask).as_bytes()),
+        KeyCode::Right => out.extend_from_slice(csi_letter(b'C', mod_mask).as_bytes()),
+        KeyCode::Left => out.extend_from_slice(csi_letter(b'D', mod_mask).as_bytes()),
+        KeyCode::Home => out.extend_from_slice(csi_letter(b'H', mod_mask).as_bytes()),
+        KeyCode::End => out.extend_from_slice(csi_letter(b'F', mod_mask).as_bytes()),
+        KeyCode::Insert => out.extend_from_slice(csi_tilde(2, mod_mask).as_bytes()),
+        KeyCode::Delete => out.extend_from_slice(csi_tilde(3, mod_mask).as_bytes()),
+        KeyCode::PageUp => out.extend_from_slice(csi_tilde(5, mod_mask).as_bytes()),
+        KeyCode::PageDown => out.extend_from_slice(csi_tilde(6, mod_mask).as_bytes()),
+        KeyCode::F(n) => {
+            let seq = match n {
+                1 => csi_ss3_or_mod(b'P', mod_mask),
+                2 => csi_ss3_or_mod(b'Q', mod_mask),
+                3 => csi_ss3_or_mod(b'R', mod_mask),
+                4 => csi_ss3_or_mod(b'S', mod_mask),
+                5 => csi_tilde(15, mod_mask),
+                6 => csi_tilde(17, mod_mask),
+                7 => csi_tilde(18, mod_mask),
+                8 => csi_tilde(19, mod_mask),
+                9 => csi_tilde(20, mod_mask),
+                10 => csi_tilde(21, mod_mask),
+                11 => csi_tilde(23, mod_mask),
+                12 => csi_tilde(24, mod_mask),
+                _ => return None,
+            };
+            out.extend_from_slice(seq.as_bytes());
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+fn csi_letter(final_byte: u8, mod_mask: u8) -> String {
+    if mod_mask == 0 {
+        format!("\x1b[{}", final_byte as char)
+    } else {
+        format!("\x1b[1;{}{}", mod_mask + 1, final_byte as char)
+    }
+}
+
+fn csi_ss3_or_mod(final_byte: u8, mod_mask: u8) -> String {
+    if mod_mask == 0 {
+        format!("\x1bO{}", final_byte as char)
+    } else {
+        format!("\x1b[1;{}{}", mod_mask + 1, final_byte as char)
+    }
+}
+
+fn csi_tilde(code: u8, mod_mask: u8) -> String {
+    if mod_mask == 0 {
+        format!("\x1b[{code}~")
+    } else {
+        format!("\x1b[{code};{}~", mod_mask + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use termul_core::WindowId;
+    use termul_proto::SplitLayoutInfo;
+
+    fn sample_snapshot() -> UiSnapshot {
+        UiSnapshot {
+            window_id: WindowId::from("w1"),
+            window_name: "main".into(),
+            windows: vec![],
+            active_tab: TabId::from("t1"),
+            tabs: vec![],
+            focused_split: SplitId::from("s1"),
+            zoomed: false,
+            splits: vec![SplitLayoutInfo {
+                id: SplitId::from("s1"),
+                rect: Rect::new(0, 1, 80, 23),
+                focused: true,
+                cwd: "/tmp".into(),
+                process_name: "zsh".into(),
+                ssh: None,
+                pending_reconnect_cmd: None,
+                mouse_mode: MouseMode::None,
+            }],
+            borders: vec![],
+            focused_ssh: None,
+            archive_count: 0,
+            archived_tabs: vec![],
+            favorites: vec![],
+            ssh_hosts: vec![],
+        }
+    }
+
+    #[test]
+    fn ctrl_space_prefix_and_cmd_shortcuts() {
+        let snap = sample_snapshot();
+        let mut ctrl = InputController::default();
+
+        // Ctrl+Space then \ splits horizontally
+        let out = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(out, InputOutcome::Redraw));
+        assert!(ctrl.prefix_active);
+
+        let out2 = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::NONE),
+            Some(&snap),
+        );
+        assert!(!ctrl.prefix_active);
+        assert!(matches!(
+            out2,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::Split(Axis::Horizontal)))
+        ));
+
+        // Cmd+P opens QuickSwitcher
+        let out3 = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        assert!(matches!(out3, InputOutcome::Redraw));
+        assert!(matches!(ctrl.overlay, OverlayState::QuickSwitcher { .. }));
+    }
+
+    #[test]
+    fn encodes_ctrl_and_arrows() {
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(vec![0x03])
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            Some(b"\x1b[A".to_vec())
+        );
+    }
+
+    #[test]
+    fn prefix_0_to_9_and_brackets_switch_tabs() {
+        use termul_proto::TabSummary;
+        let mut snap = sample_snapshot();
+        snap.tabs = vec![
+            TabSummary {
+                id: TabId::from("t1"),
+                title: "one".into(),
+                pinned: false,
+                is_favorite: false,
+                split_count: 1,
+                is_active: true,
+            },
+            TabSummary {
+                id: TabId::from("t2"),
+                title: "two".into(),
+                pinned: false,
+                is_favorite: false,
+                split_count: 1,
+                is_active: false,
+            },
+            TabSummary {
+                id: TabId::from("t3"),
+                title: "three".into(),
+                pinned: false,
+                is_favorite: false,
+                split_count: 1,
+                is_active: false,
+            },
+        ];
+
+        let mut ctrl = InputController::default();
+
+        // Ctrl+Space 2 -> FocusTab("t2")
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        let out2 = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+            Some(&snap),
+        );
+        assert!(matches!(
+            out2,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
+        ));
+
+        // Ctrl+Space 0 -> FocusTab("t3") (last tab)
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        let out0 = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE),
+            Some(&snap),
+        );
+        assert!(matches!(
+            out0,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t3")
+        ));
+
+        // Ctrl+Space [ wraps from t1 to t3
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        let prev = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE),
+            Some(&snap),
+        );
+        assert!(matches!(
+            prev,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t3")
+        ));
+
+        // Ctrl+Space ] advances from t1 to t2
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        let next = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE),
+            Some(&snap),
+        );
+        assert!(matches!(
+            next,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
+        ));
+    }
+
+    #[test]
+    fn custom_keys_and_sgr_mouse_forwarding() {
+        let mut cfg = Config::default();
+        cfg.keys.prefix = "ctrl+a".into();
+        cfg.keys.quick_switcher = "alt+p".into();
+
+        let mut snap = sample_snapshot();
+        snap.splits[0].mouse_mode = MouseMode::Sgr;
+
+        let mut ctrl = InputController::default();
+        ctrl.apply_config(&cfg);
+
+        // Custom prefix Ctrl+A then c -> NewTab
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(ctrl.prefix_active);
+        let out = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+            Some(&snap),
+        );
+        assert!(matches!(
+            out,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::NewTab { .. }))
+        ));
+
+        // Custom Alt+P -> QuickSwitcher
+        let out2 = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT),
+            Some(&snap),
+        );
+        assert!(matches!(out2, InputOutcome::Redraw));
+        assert!(matches!(ctrl.overlay, OverlayState::QuickSwitcher { .. }));
+        ctrl.overlay = OverlayState::None;
+
+        // Mouse click inside SGR split forwards \x1b[<0;6;3M (local col=5,row=2 -> 1-based 6;3)
+        let hits = HitRegions::default();
+        let mev = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        };
+        let mout = ctrl.handle_mouse(mev, Some(&snap), &hits);
+        assert!(matches!(
+            mout,
+            InputOutcome::Send(ClientMsg::InputBytes { ref bytes, .. }) if bytes == b"\x1b[<0;6;3M"
+        ));
+
+        // Holding Shift bypasses inner mouse forwarding so termul selection works
+        let mev_shift = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 3,
+            modifiers: KeyModifiers::SHIFT,
+        };
+        let mout_shift = ctrl.handle_mouse(mev_shift, Some(&snap), &hits);
+        assert!(matches!(mout_shift, InputOutcome::None));
+        assert!(ctrl.mouse.selecting.is_some());
+    }
+
+    #[test]
+    fn bare_modifier_key_does_not_cancel_prefix_chord() {
+        use crossterm::event::ModifierKeyCode;
+        let snap = sample_snapshot();
+        let mut ctrl = InputController::default();
+
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(ctrl.prefix_active);
+
+        // Pressing bare Shift must be ignored and keep prefix active
+        let mod_out = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Modifier(ModifierKeyCode::LeftShift), KeyModifiers::SHIFT),
+            Some(&snap),
+        );
+        assert!(matches!(mod_out, InputOutcome::None));
+        assert!(ctrl.prefix_active);
+
+        // Followed by 'A' -> opens ArchiveDrawer
+        let out = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT),
+            Some(&snap),
+        );
+        assert!(matches!(out, InputOutcome::Redraw));
+        assert!(matches!(ctrl.overlay, OverlayState::ArchiveDrawer { .. }));
+    }
+
+    #[test]
+    fn archive_drawer_typing_d_filters_instead_of_deleting_and_ctrl_c_closes() {
+        use termul_proto::ArchivedTabSummary;
+        let mut snap = sample_snapshot();
+        snap.archive_count = 1;
+        snap.archived_tabs.push(ArchivedTabSummary {
+            id: TabId::from("arch1"),
+            window_id: WindowId::from("w1"),
+            window_name: "main".into(),
+            title: "dev-server".into(),
+            warm: false,
+            archived_at: 100,
+            status_label: "cold".into(),
+            ssh_alias: None,
+        });
+
+        let mut ctrl = InputController {
+            overlay: OverlayState::ArchiveDrawer {
+                query: String::new(),
+                selected: 5, // OOB should be clamped cleanly
+            },
+            ..Default::default()
+        };
+
+        // Typing 'd' filters instead of deleting
+        let out_d = ctrl.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(out_d, InputOutcome::Redraw));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::ArchiveDrawer { ref query, .. } if query == "d"
+        ));
+
+        // Ctrl+D deletes the selected archived tab
+        let out_del = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(
+            out_del,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::DeleteArchivedTab(ref id))) if id == &TabId::from("arch1")
+        ));
+
+        // Ctrl+C closes overlay instead of typing 'c'
+        let out_cc = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(out_cc, InputOutcome::Redraw));
+        assert!(!ctrl.overlay.is_open());
+    }
+
+    #[test]
+    fn overlay_selected_clamps_on_shrink_empty_prompt_rejected_and_paste_works() {
+        let mut snap = sample_snapshot();
+        snap.ssh_hosts = vec!["prod-1".into()];
+
+        let mut ctrl = InputController {
+            overlay: OverlayState::QuickSwitcher {
+                query: String::new(),
+                selected: 10, // OOB after snapshot shrink
+            },
+            ..Default::default()
+        };
+        // Pressing Enter selects the clamped last item instead of silently closing
+        let out = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            out,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::LaunchSsh { ref alias })) if alias == "prod-1"
+        ));
+
+        // TextPrompt rejects empty/whitespace SaveFavorite
+        ctrl.overlay = OverlayState::TextPrompt {
+            kind: PromptKind::SaveFavorite(TabId::from("t1")),
+            input: "   ".into(),
+        };
+        let out_empty = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(out_empty, InputOutcome::Redraw));
+        assert!(ctrl.overlay.is_open());
+
+        // Paste routes into open TextPrompt (stripping newlines)
+        let out_paste = ctrl.handle_paste("my-fav\n".into(), Some(&snap));
+        assert!(matches!(out_paste, InputOutcome::Redraw));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::TextPrompt { ref input, .. } if input.contains("my-fav")
+        ));
+    }
+
+    #[test]
+    fn mouse_border_release_no_fallthrough_and_cross_split_capture() {
+        let mut snap = sample_snapshot();
+        snap.splits = vec![
+            SplitLayoutInfo {
+                id: SplitId::from("left"),
+                rect: Rect::new(0, 1, 39, 23),
+                focused: true,
+                cwd: "/tmp".into(),
+                process_name: "nvim".into(),
+                ssh: None,
+                pending_reconnect_cmd: None,
+                mouse_mode: MouseMode::Sgr,
+            },
+            SplitLayoutInfo {
+                id: SplitId::from("right"),
+                rect: Rect::new(40, 1, 40, 23),
+                focused: false,
+                cwd: "/tmp".into(),
+                process_name: "nvim".into(),
+                ssh: None,
+                pending_reconnect_cmd: None,
+                mouse_mode: MouseMode::Sgr,
+            },
+        ];
+        snap.borders = vec![BorderSegment {
+            axis: Axis::Horizontal,
+            x: 39,
+            y: 1,
+            len: 23,
+            branch_path: vec![],
+            parent_rect: Rect::new(0, 1, 80, 23),
+        }];
+        let hits = HitRegions::default();
+        let mut ctrl = InputController::default();
+
+        // 1. Border drag + release over mouse-aware split must NOT send mouse-up to split
+        ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 39,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+        );
+        assert!(ctrl.mouse.dragging_border.is_some());
+        let up_after_border = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+        );
+        assert!(matches!(up_after_border, InputOutcome::None));
+
+        // 2. Down in left split, Drag + Up in right split -> both go to left split (clamped)
+        let _ = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+        );
+        let drag_out = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 60,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+        );
+        assert!(matches!(
+            drag_out,
+            InputOutcome::Send(ClientMsg::InputBytes { ref split_id, .. }) if split_id == &SplitId::from("left")
+        ));
+        let up_out = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 60,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+        );
+        assert!(matches!(
+            up_out,
+            InputOutcome::Send(ClientMsg::InputBytes { ref split_id, .. }) if split_id == &SplitId::from("left")
+        ));
+        assert!(ctrl.mouse.mouse_capture.is_none());
+    }
+
+    #[test]
+    fn parse_key_combo_plus_custom_prefix_and_modified_special_keys() {
+        assert_eq!(
+            parse_key_combo("ctrl++"),
+            Some(KeyCombo::new(KeyModifiers::CONTROL, KeyCode::Char('+')))
+        );
+        assert_eq!(
+            parse_key_combo("ctrl+plus"),
+            Some(KeyCombo::new(KeyModifiers::CONTROL, KeyCode::Char('+')))
+        );
+
+        // Custom prefix = "cmd+t" must not be shadowed by hardcoded Cmd+T
+        let mut cfg = Config::default();
+        cfg.keys.prefix = "cmd+t".into();
+        let snap = sample_snapshot();
+        let mut ctrl = InputController::default();
+        ctrl.apply_config(&cfg);
+        let out = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        assert!(matches!(out, InputOutcome::Redraw));
+        assert!(ctrl.prefix_active);
+
+        // Special key modifiers
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            Some(b"\x1b[13;2u".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL)),
+            Some(vec![0x08])
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL)),
+            Some(b"\x1b[1;5H".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Delete, KeyModifiers::SHIFT)),
+            Some(b"\x1b[3;2~".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::F(1), KeyModifiers::SHIFT)),
+            Some(b"\x1b[1;2P".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::CONTROL)),
+            Some(vec![0x00])
+        );
+    }
+}

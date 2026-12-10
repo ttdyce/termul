@@ -1,0 +1,25 @@
+[package]
+name = "termul"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "termul"
+path = "src/main.rs"
+
+[dependencies]
+termul-core.workspace = true
+termul-proto.workspace = true
+termul-store.workspace = true
+termul-server.workspace = true
+termul-client.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true
+nix.workspace = true
+libc.workspace = true

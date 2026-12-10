@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/termul-core",
+    "crates/termul-proto",
+    "crates/termul-store",
+    "crates/termul-server",
+    "crates/termul-client",
+    "crates/termul",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+termul-core = { path = "crates/termul-core" }
+termul-proto = { path = "crates/termul-proto" }
+termul-store = { path = "crates/termul-store" }
+termul-server = { path = "crates/termul-server" }
+termul-client = { path = "crates/termul-client" }
+
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1.1", features = ["alloc"] }
+alacritty_terminal = "0.25.1"
+ratatui = "0.29"
+crossterm = { version = "0.28", features = ["event-stream"] }
+futures-util = "0.3"
+nucleo-matcher = "0.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+zstd = "0.13"
+nix = { version = "0.29", features = ["term", "process", "signal", "fs", "ioctl", "user"] }
+libc = "0.2"
+toml = "0.8"
+humantime = "2"
+notify = "8"
+clap = { version = "4", features = ["derive"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+base64 = "0.22"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-width = "0.2"
+dirs = "6"

@@ -1,0 +1,427 @@
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
+use termul_core::{now_unix_secs, Axis, FavoriteId, SplitId, TabId};
+use termul_proto::{CommandAction, SearchHit, UiSnapshot};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptKind {
+    RenameTab(TabId),
+    SaveFavorite(TabId),
+    CreateWindow,
+}
+
+#[derive(Debug, Clone)]
+pub enum QuickItemKind {
+    Favorite(FavoriteId),
+    ActiveTab(TabId),
+    ArchivedTab(TabId),
+    SshHost(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct QuickItem {
+    pub label: String,
+    pub detail: String,
+    pub group: &'static str,
+    pub kind: QuickItemKind,
+    pub score: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PaletteEntry {
+    pub name: &'static str,
+    pub shortcut: &'static str,
+    pub action: PaletteAction,
+}
+
+#[derive(Debug, Clone)]
+pub enum PaletteAction {
+    Command(CommandAction),
+    FocusRelativeTab(isize),
+    OpenOverlay(OverlayTrigger),
+    CloseWithGuard,
+    Detach,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayTrigger {
+    QuickSwitcher,
+    ArchiveDrawer,
+    ScrollbackSearch,
+    WindowSwitcher,
+    RenameCurrentTab,
+    SaveCurrentFavorite,
+}
+
+#[derive(Debug, Clone)]
+pub enum OverlayState {
+    None,
+    QuickSwitcher {
+        query: String,
+        selected: usize,
+    },
+    CommandPalette {
+        query: String,
+        selected: usize,
+    },
+    ScrollbackSearch {
+        split_id: SplitId,
+        query: String,
+        matches: Vec<SearchHit>,
+        selected: usize,
+    },
+    ArchiveDrawer {
+        query: String,
+        selected: usize,
+    },
+    WindowSwitcher {
+        query: String,
+        selected: usize,
+    },
+    TextPrompt {
+        kind: PromptKind,
+        input: String,
+    },
+    PinnedCloseConfirm,
+}
+
+impl OverlayState {
+    pub fn is_open(&self) -> bool {
+        !matches!(self, OverlayState::None)
+    }
+}
+
+pub fn all_palette_entries() -> Vec<PaletteEntry> {
+    vec![
+        PaletteEntry {
+            name: "New Tab",
+            shortcut: "Ctrl+Space c",
+            action: PaletteAction::Command(CommandAction::NewTab {
+                title: None,
+                cmd: None,
+            }),
+        },
+        PaletteEntry {
+            name: "Next Tab",
+            shortcut: "Ctrl+Space ]",
+            action: PaletteAction::FocusRelativeTab(1),
+        },
+        PaletteEntry {
+            name: "Previous Tab",
+            shortcut: "Ctrl+Space [",
+            action: PaletteAction::FocusRelativeTab(-1),
+        },
+        PaletteEntry {
+            name: "Split Right",
+            shortcut: "Ctrl+Space \\",
+            action: PaletteAction::Command(CommandAction::Split(Axis::Horizontal)),
+        },
+        PaletteEntry {
+            name: "Split Down",
+            shortcut: "Ctrl+Space -",
+            action: PaletteAction::Command(CommandAction::Split(Axis::Vertical)),
+        },
+        PaletteEntry {
+            name: "Close Split / Tab",
+            shortcut: "Ctrl+Space x",
+            action: PaletteAction::CloseWithGuard,
+        },
+        PaletteEntry {
+            name: "Zoom / Unzoom Active Split",
+            shortcut: "Ctrl+Space z",
+            action: PaletteAction::Command(CommandAction::ToggleZoom),
+        },
+        PaletteEntry {
+            name: "Pin / Unpin Tab",
+            shortcut: "Ctrl+Space i",
+            action: PaletteAction::Command(CommandAction::TogglePin(None)),
+        },
+        PaletteEntry {
+            name: "Rename Tab",
+            shortcut: "Ctrl+Space r",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::RenameCurrentTab),
+        },
+        PaletteEntry {
+            name: "Save Tab as Favorite",
+            shortcut: "Ctrl+Space *",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::SaveCurrentFavorite),
+        },
+        PaletteEntry {
+            name: "Archive Tab Now",
+            shortcut: "Ctrl+Space a",
+            action: PaletteAction::Command(CommandAction::ArchiveTab(None)),
+        },
+        PaletteEntry {
+            name: "Open Archive Drawer",
+            shortcut: "Ctrl+Space A",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::ArchiveDrawer),
+        },
+        PaletteEntry {
+            name: "Quick Switcher (Tabs, Favorites, Archive, SSH)",
+            shortcut: "Cmd+P / Ctrl+Space p",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::QuickSwitcher),
+        },
+        PaletteEntry {
+            name: "Search Scrollback",
+            shortcut: "Cmd+F / Ctrl+Space /",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::ScrollbackSearch),
+        },
+        PaletteEntry {
+            name: "Switch / Create Window",
+            shortcut: "Ctrl+Space w",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::WindowSwitcher),
+        },
+        PaletteEntry {
+            name: "Detach Client",
+            shortcut: "Ctrl+Space d",
+            action: PaletteAction::Detach,
+        },
+        PaletteEntry {
+            name: "Reload Config",
+            shortcut: "",
+            action: PaletteAction::Command(CommandAction::ReloadConfig),
+        },
+        PaletteEntry {
+            name: "Kill Daemon Server",
+            shortcut: "",
+            action: PaletteAction::Shutdown,
+        },
+    ]
+}
+
+/// Builds Quick Switcher items with Favorites always pinned to the top.
+pub fn filter_quick_items(snapshot: &UiSnapshot, query: &str) -> Vec<QuickItem> {
+    let mut matcher = Matcher::new(NucleoConfig::DEFAULT);
+    let pat = if query.trim().is_empty() {
+        None
+    } else {
+        Some(Pattern::parse(
+            query.trim(),
+            CaseMatching::Ignore,
+            Normalization::Smart,
+        ))
+    };
+    let mut buf = Vec::new();
+
+    let score_str = |text: &str, matcher: &mut Matcher, buf: &mut Vec<char>| -> Option<u32> {
+        match &pat {
+            None => Some(0),
+            Some(p) => {
+                buf.clear();
+                p.score(Utf32Str::new(text, buf), matcher)
+            }
+        }
+    };
+
+    let mut favs = Vec::new();
+    for fav in &snapshot.favorites {
+        let hay = format!("{} favorite", fav.name);
+        if let Some(score) = score_str(&hay, &mut matcher, &mut buf) {
+            favs.push(QuickItem {
+                label: fav.name.clone(),
+                detail: format!("{} split(s)", fav.split_count),
+                group: "★ Favorite",
+                kind: QuickItemKind::Favorite(fav.id.clone()),
+                score,
+            });
+        }
+    }
+    if pat.is_some() {
+        favs.sort_by_key(|a| std::cmp::Reverse(a.score));
+    }
+
+    let mut rest = Vec::new();
+    for tab in &snapshot.tabs {
+        let hay = format!("{} tab", tab.title);
+        if let Some(score) = score_str(&hay, &mut matcher, &mut buf) {
+            rest.push(QuickItem {
+                label: tab.title.clone(),
+                detail: format!(
+                    "{}{} split(s)",
+                    if tab.pinned { "pinned · " } else { "" },
+                    tab.split_count
+                ),
+                group: "Tab",
+                kind: QuickItemKind::ActiveTab(tab.id.clone()),
+                score,
+            });
+        }
+    }
+
+    for arch in &snapshot.archived_tabs {
+        let hay = format!("{} {} archive", arch.title, arch.status_label);
+        if let Some(score) = score_str(&hay, &mut matcher, &mut buf) {
+            rest.push(QuickItem {
+                label: arch.title.clone(),
+                detail: format!("{} · {}", arch.window_name, arch.status_label),
+                group: "Archive",
+                kind: QuickItemKind::ArchivedTab(arch.id.clone()),
+                score,
+            });
+        }
+    }
+
+    for host in &snapshot.ssh_hosts {
+        let hay = format!("{host} ssh");
+        if let Some(score) = score_str(&hay, &mut matcher, &mut buf) {
+            rest.push(QuickItem {
+                label: host.clone(),
+                detail: "ssh host".to_string(),
+                group: "SSH",
+                kind: QuickItemKind::SshHost(host.clone()),
+                score,
+            });
+        }
+    }
+
+    if pat.is_some() {
+        rest.sort_by_key(|a| std::cmp::Reverse(a.score));
+    }
+
+    // Favorites remain pinned at top of Quick Switcher.
+    favs.extend(rest);
+    favs
+}
+
+pub fn filter_palette_entries(query: &str) -> Vec<PaletteEntry> {
+    let all = all_palette_entries();
+    if query.trim().is_empty() {
+        return all;
+    }
+    let mut matcher = Matcher::new(NucleoConfig::DEFAULT);
+    let pat = Pattern::parse(query.trim(), CaseMatching::Ignore, Normalization::Smart);
+    let mut buf = Vec::new();
+    let mut scored: Vec<(u32, PaletteEntry)> = all
+        .into_iter()
+        .filter_map(|e| {
+            buf.clear();
+            let hay = format!("{} {}", e.name, e.shortcut);
+            pat.score(Utf32Str::new(&hay, &mut buf), &mut matcher)
+                .map(|s| (s, e))
+        })
+        .collect();
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    scored.into_iter().map(|(_, e)| e).collect()
+}
+
+pub fn filter_archived_tabs<'a>(
+    snapshot: &'a UiSnapshot,
+    query: &str,
+) -> Vec<(&'a termul_proto::ArchivedTabSummary, String)> {
+    let now = now_unix_secs();
+    let mut matcher = Matcher::new(NucleoConfig::DEFAULT);
+    let pat = if query.trim().is_empty() {
+        None
+    } else {
+        Some(Pattern::parse(
+            query.trim(),
+            CaseMatching::Ignore,
+            Normalization::Smart,
+        ))
+    };
+    let mut buf = Vec::new();
+
+    let mut out: Vec<(u32, &'a termul_proto::ArchivedTabSummary, String)> = snapshot
+        .archived_tabs
+        .iter()
+        .filter_map(|arch| {
+            let age = format_age(now - arch.archived_at);
+            let status = if arch.warm {
+                arch.status_label.clone()
+            } else {
+                format!("○ cold · {age}")
+            };
+            let score = match &pat {
+                None => 0,
+                Some(p) => {
+                    buf.clear();
+                    let hay = format!("{} {} {}", arch.title, status, arch.window_name);
+                    p.score(Utf32Str::new(&hay, &mut buf), &mut matcher)?
+                }
+            };
+            Some((score, arch, status))
+        })
+        .collect();
+
+    if pat.is_some() {
+        out.sort_by_key(|a| std::cmp::Reverse(a.0));
+    }
+    out.into_iter().map(|(_, a, s)| (a, s)).collect()
+}
+
+pub fn format_age(secs: i64) -> String {
+    let s = secs.max(0);
+    if s < 60 {
+        format!("{s}s ago")
+    } else if s < 3600 {
+        format!("{}m ago", s / 60)
+    } else if s < 86400 {
+        format!("{}h ago", s / 3600)
+    } else {
+        format!("{}d ago", s / 86400)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use termul_core::WindowId;
+    use termul_proto::{ArchivedTabSummary, FavoriteSummary, TabSummary};
+
+    #[test]
+    fn quick_switcher_pins_favorites_to_top_and_filters() {
+        let snap = UiSnapshot {
+            window_id: WindowId::from("w1"),
+            window_name: "main".into(),
+            windows: vec![],
+            active_tab: TabId::from("t1"),
+            tabs: vec![TabSummary {
+                id: TabId::from("t1"),
+                title: "api-server".into(),
+                pinned: false,
+                is_favorite: false,
+                split_count: 1,
+                is_active: true,
+            }],
+            focused_split: SplitId::from("s1"),
+            zoomed: false,
+            splits: vec![],
+            borders: vec![],
+            focused_ssh: None,
+            archive_count: 1,
+            archived_tabs: vec![ArchivedTabSummary {
+                id: TabId::from("t2"),
+                window_id: WindowId::from("w1"),
+                window_name: "main".into(),
+                title: "api-worker".into(),
+                warm: true,
+                archived_at: 100,
+                status_label: "● running: cargo".into(),
+                ssh_alias: None,
+            }],
+            favorites: vec![FavoriteSummary {
+                id: FavoriteId::from("f1"),
+                name: "api-stack".into(),
+                split_count: 3,
+            }],
+            ssh_hosts: vec!["prod-api".into(), "staging-db".into()],
+        };
+
+        let all = filter_quick_items(&snap, "");
+        assert_eq!(all[0].group, "★ Favorite");
+        assert_eq!(all[0].label, "api-stack");
+
+        let filtered = filter_quick_items(&snap, "api");
+        assert_eq!(filtered[0].group, "★ Favorite");
+        assert!(filtered.iter().any(|i| i.label == "prod-api"));
+        assert!(!filtered.iter().any(|i| i.label == "staging-db"));
+    }
+
+    #[test]
+    fn command_palette_fuzzy_search() {
+        let entries = filter_palette_entries("spl r");
+        assert!(!entries.is_empty());
+        assert_eq!(entries[0].name, "Split Right");
+    }
+}

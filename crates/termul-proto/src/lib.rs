@@ -1,0 +1,280 @@
+pub mod framing;
+
+use serde::{Deserialize, Serialize};
+use termul_core::{
+    Axis, BorderSegment, Config, Direction, FavoriteId, Rect, SplitId, SshContext, TabId, WindowId,
+};
+
+pub const PROTOCOL_VERSION: u16 = 1;
+
+pub const FLAG_BOLD: u16 = 1 << 0;
+pub const FLAG_ITALIC: u16 = 1 << 1;
+pub const FLAG_UNDERLINE: u16 = 1 << 2;
+pub const FLAG_DIM: u16 = 1 << 3;
+pub const FLAG_INVERSE: u16 = 1 << 4;
+pub const FLAG_STRIKETHROUGH: u16 = 1 << 5;
+pub const FLAG_WIDE_CHAR: u16 = 1 << 6;
+pub const FLAG_WIDE_CHAR_SPACER: u16 = 1 << 7;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ClientMsg {
+    Hello {
+        protocol_version: u16,
+        cols: u16,
+        rows: u16,
+        window: Option<String>,
+        create_if_missing: bool,
+    },
+    OneShot {
+        action: CommandAction,
+    },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    InputBytes {
+        split_id: SplitId,
+        bytes: Vec<u8>,
+    },
+    Paste {
+        split_id: SplitId,
+        text: String,
+    },
+    Action(CommandAction),
+    SearchScrollback {
+        split_id: SplitId,
+        query: String,
+    },
+    ScrollViewport {
+        split_id: SplitId,
+        delta: i32,
+    },
+    CopySelection {
+        split_id: SplitId,
+        start_col: u16,
+        start_row: u16,
+        end_col: u16,
+        end_row: u16,
+    },
+    QueryStatus,
+    Detach,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CommandAction {
+    NewTab {
+        title: Option<String>,
+        cmd: Option<Vec<String>>,
+    },
+    CloseSplitOrTab {
+        force: bool,
+    },
+    FocusTab(TabId),
+    ReorderTab {
+        tab_id: TabId,
+        target_index: usize,
+    },
+    RenameTab {
+        tab_id: TabId,
+        title: Option<String>,
+    },
+    Split(Axis),
+    FocusSplit(SplitId),
+    FocusDirection(Direction),
+    ResizeSplit {
+        dir: Direction,
+        delta: f32,
+    },
+    SetBranchRatio {
+        path: Vec<bool>,
+        ratio: f32,
+    },
+    ToggleZoom,
+    TogglePin(Option<TabId>),
+    SaveFavorite {
+        tab_id: Option<TabId>,
+        name: String,
+    },
+    SpawnFavorite(FavoriteId),
+    DeleteFavorite(FavoriteId),
+    ArchiveTab(Option<TabId>),
+    RestoreTab(TabId),
+    DeleteArchivedTab(TabId),
+    SwitchOrCreateWindow(String),
+    LaunchSsh {
+        alias: String,
+    },
+    TriggerReconnect(SplitId),
+    ScrollToLine {
+        split_id: SplitId,
+        line_offset: i32,
+    },
+    ReloadConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ServerMsg {
+    Welcome {
+        window_id: WindowId,
+        config: Box<Config>,
+        state: Box<UiSnapshot>,
+    },
+    StateDelta(Box<UiSnapshot>),
+    GridDamage {
+        split_id: SplitId,
+        cursor: CursorState,
+        dirty_cells: Vec<DirtyCell>,
+        display_offset: u32,
+        clear_first: bool,
+    },
+    ActionAck {
+        ok: bool,
+        error: Option<String>,
+    },
+    VersionMismatch {
+        server_version: u16,
+        client_version: u16,
+    },
+    SearchResults {
+        split_id: SplitId,
+        matches: Vec<SearchHit>,
+    },
+    ClipboardText {
+        text: String,
+    },
+    ConfigUpdated {
+        config: Box<Config>,
+        ssh_hosts: Vec<String>,
+    },
+    StatusDump(Box<UiSnapshot>),
+    Notification {
+        level: NoticeLevel,
+        text: String,
+    },
+    Detached,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoticeLevel {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CursorShape {
+    Block,
+    Underline,
+    Beam,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorState {
+    pub col: u16,
+    pub row: u16,
+    pub shape: CursorShape,
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CellColor {
+    Default,
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirtyCell {
+    pub col: u16,
+    pub row: u16,
+    pub ch: char,
+    pub fg: CellColor,
+    pub bg: CellColor,
+    pub flags: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    /// 0 = top of current viewport when display_offset == 0; negative = history lines above top.
+    pub line_offset: i32,
+    pub start_col: u16,
+    pub end_col: u16,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiSnapshot {
+    pub window_id: WindowId,
+    pub window_name: String,
+    pub windows: Vec<WindowSummary>,
+    pub active_tab: TabId,
+    pub tabs: Vec<TabSummary>,
+    pub focused_split: SplitId,
+    pub zoomed: bool,
+    pub splits: Vec<SplitLayoutInfo>,
+    pub borders: Vec<BorderSegment>,
+    pub focused_ssh: Option<SshContext>,
+    pub archive_count: usize,
+    pub archived_tabs: Vec<ArchivedTabSummary>,
+    pub favorites: Vec<FavoriteSummary>,
+    pub ssh_hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSummary {
+    pub id: WindowId,
+    pub name: String,
+    pub tab_count: usize,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabSummary {
+    pub id: TabId,
+    pub title: String,
+    pub pinned: bool,
+    pub is_favorite: bool,
+    pub split_count: usize,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedTabSummary {
+    pub id: TabId,
+    pub window_id: WindowId,
+    pub window_name: String,
+    pub title: String,
+    pub warm: bool,
+    pub archived_at: i64,
+    pub status_label: String,
+    pub ssh_alias: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FavoriteSummary {
+    pub id: FavoriteId,
+    pub name: String,
+    pub split_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MouseMode {
+    #[default]
+    None,
+    Normal,
+    Sgr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitLayoutInfo {
+    pub id: SplitId,
+    pub rect: Rect,
+    pub focused: bool,
+    pub cwd: String,
+    pub process_name: String,
+    pub ssh: Option<SshContext>,
+    pub pending_reconnect_cmd: Option<Vec<String>>,
+    pub mouse_mode: MouseMode,
+}

@@ -1,0 +1,616 @@
+pub mod input;
+pub mod overlays;
+pub mod renderer;
+pub mod terminal;
+
+use crate::input::{InputController, InputOutcome};
+use crate::overlays::OverlayState;
+use crate::renderer::{HitRegions, Renderer};
+use crate::terminal::{write_osc52_clipboard, TerminalGuard};
+use anyhow::{bail, Context, Result};
+use crossterm::event::{Event, EventStream};
+use futures_util::StreamExt;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use termul_core::{pid_path, socket_path, Config};
+use termul_proto::framing::{read_frame, write_frame};
+use termul_proto::{ClientMsg, CommandAction, ServerMsg, UiSnapshot, PROTOCOL_VERSION};
+use tokio::io::AsyncWriteExt;
+use tokio::net::UnixStream;
+use tokio::signal::unix::{signal, SignalKind};
+use tracing::warn;
+
+/// Connects to the running termul daemon, or auto-spawns one in the background.
+pub async fn connect_or_spawn_daemon() -> Result<UnixStream> {
+    let sock = socket_path();
+    if let Ok(stream) = UnixStream::connect(&sock).await {
+        return Ok(stream);
+    }
+
+    let exe = std::env::current_exe().context("cannot locate current termul binary")?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Safety: setsid detaches the daemon into its own session.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().context("failed to auto-spawn termul daemon")?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(stream) = UnixStream::connect(&sock).await {
+            // Reap immediately if this child lost a startup bind race and already exited.
+            let _ = child.try_wait();
+            return Ok(stream);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            // Check one last time in case a concurrently spawned daemon bound the socket.
+            if let Ok(stream) = UnixStream::connect(&sock).await {
+                return Ok(stream);
+            }
+            bail!(
+                "termul daemon exited prematurely ({status}) before creating socket at {}",
+                sock.display()
+            );
+        }
+        if Instant::now() >= deadline {
+            let _ = child.try_wait();
+            bail!(
+                "timed out waiting for termul daemon socket at {}",
+                sock.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Sends a one-shot message to the daemon without registering an interactive/resizeable session.
+/// Read-only queries (`QueryStatus`) and `Shutdown` do not auto-spawn a daemon if none is running.
+pub async fn send_oneshot(msg: ClientMsg, expect_reply: bool) -> Result<Option<ServerMsg>> {
+    let should_spawn = !matches!(msg, ClientMsg::Shutdown | ClientMsg::QueryStatus);
+    let stream = if should_spawn {
+        connect_or_spawn_daemon().await?
+    } else {
+        let sock = socket_path();
+        match UnixStream::connect(&sock).await {
+            Ok(s) => s,
+            Err(_) => return Ok(None),
+        }
+    };
+
+    let (mut reader, mut writer) = stream.into_split();
+    write_frame(&mut writer, &msg).await?;
+    let _ = writer.shutdown().await;
+    if expect_reply {
+        let reply = read_frame::<_, ServerMsg>(&mut reader).await?;
+        if let Some(ServerMsg::VersionMismatch {
+            server_version,
+            client_version,
+        }) = reply
+        {
+            bail!(
+                "protocol version mismatch: client v{client_version}, server v{server_version} (restart daemon with `termul kill-server`)"
+            );
+        }
+        Ok(reply)
+    } else {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(100),
+            read_frame::<_, ServerMsg>(&mut reader),
+        )
+        .await;
+        Ok(None)
+    }
+}
+
+/// Queries status from an already-running daemon without auto-spawning one.
+pub async fn query_status() -> Result<Option<UiSnapshot>> {
+    let sock = socket_path();
+    let stream = match UnixStream::connect(&sock).await {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    let (mut reader, mut writer) = stream.into_split();
+    write_frame(&mut writer, &ClientMsg::QueryStatus).await?;
+    let _ = writer.shutdown().await;
+    match read_frame::<_, ServerMsg>(&mut reader).await? {
+        Some(ServerMsg::StatusDump(snap)) => Ok(Some(*snap)),
+        Some(ServerMsg::VersionMismatch {
+            server_version,
+            client_version,
+        }) => bail!(
+            "protocol version mismatch: client v{client_version}, server v{server_version}"
+        ),
+        Some(ServerMsg::ActionAck { ok: false, error }) => {
+            bail!("{}", error.unwrap_or_else(|| "daemon rejected query".into()))
+        }
+        Some(other) => bail!("unexpected reply from termul daemon: {other:?}"),
+        None => bail!("termul daemon closed connection before replying to status query"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KillServerOutcome {
+    Stopped,
+    ForceKilled(i32),
+    CleanedStaleSocket,
+    NotRunning,
+}
+
+fn is_pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Verifies that `pid` refers to a `termul` process (guarding against PID reuse before signaling).
+fn is_termul_process(pid: i32) -> bool {
+    if pid <= 1 || pid == std::process::id() as i32 {
+        return false;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            let first_arg = cmdline.split(|&b| b == 0).next().unwrap_or(&[]);
+            let arg0 = String::from_utf8_lossy(first_arg);
+            if arg0.rsplit('/').next().is_some_and(|n| n.contains("termul")) {
+                return true;
+            }
+        }
+        if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+            if comm.trim().contains("termul") {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn proc_pidpath(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
+        }
+        let mut buf = [0u8; 4096];
+        let rc = unsafe {
+            proc_pidpath(
+                pid as libc::c_int,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len() as u32,
+            )
+        };
+        if rc > 0 {
+            let path = String::from_utf8_lossy(&buf[..rc as usize]);
+            if path.rsplit('/').next().is_some_and(|n| n.contains("termul")) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// Gracefully stops the running daemon via IPC, falling back to SIGTERM/SIGKILL
+/// (only if the PID is confirmed to be a `termul` process) and cleaning up stale socket/PID files.
+pub async fn kill_server() -> Result<KillServerOutcome> {
+    let sock = socket_path();
+    let pid_file = pid_path();
+    let pid = std::fs::read_to_string(&pid_file)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .filter(|&p| p > 1);
+
+    if let Ok(stream) = UnixStream::connect(&sock).await {
+        let (_reader, mut writer) = stream.into_split();
+        let _ = write_frame(&mut writer, &ClientMsg::Shutdown).await;
+        let _ = writer.shutdown().await;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let files_gone = !sock.exists() && !pid_file.exists();
+            let sock_closed = !sock.exists() || UnixStream::connect(&sock).await.is_err();
+            let pid_gone = pid.is_none_or(|p| !is_pid_alive(p));
+            if files_gone || (sock_closed && pid_gone) {
+                let _ = std::fs::remove_file(&sock);
+                let _ = std::fs::remove_file(&pid_file);
+                return Ok(KillServerOutcome::Stopped);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    if let Some(p) = pid.filter(|&p| is_pid_alive(p) && is_termul_process(p)) {
+        unsafe {
+            libc::kill(p, libc::SIGTERM);
+        }
+        let term_deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < term_deadline && is_pid_alive(p) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if is_pid_alive(p) && is_termul_process(p) {
+            unsafe {
+                libc::kill(p, libc::SIGKILL);
+            }
+            let kill_deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < kill_deadline && is_pid_alive(p) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_file(&pid_file);
+        return Ok(KillServerOutcome::ForceKilled(p));
+    }
+
+    if sock.exists() || pid_file.exists() {
+        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_file(&pid_file);
+        return Ok(KillServerOutcome::CleanedStaleSocket);
+    }
+
+    Ok(KillServerOutcome::NotRunning)
+}
+
+/// Runs the interactive TUI client attached to `window` (or the default window).
+/// When `create_if_missing` is `false` and a named `window` does not exist, the daemon
+/// rejects the attach and an error is returned after restoring the terminal.
+pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Result<()> {
+    let stream = connect_or_spawn_daemon().await?;
+    let (mut reader, mut writer) = stream.into_split();
+
+    let (mut cols, mut rows) = crossterm::terminal::size().unwrap_or((80, 24));
+    let _guard = TerminalGuard::enter()?;
+
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sighup = signal(SignalKind::hangup())?;
+    let mut sigquit = signal(SignalKind::quit())?;
+
+    write_frame(
+        &mut writer,
+        &ClientMsg::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            cols,
+            rows,
+            window,
+            create_if_missing,
+        },
+    )
+    .await?;
+
+    let mut events = EventStream::new();
+    let (server_tx, mut server_rx) = tokio::sync::mpsc::channel(512);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            match read_frame::<_, ServerMsg>(&mut reader).await {
+                Ok(Some(msg)) => {
+                    if server_tx.send(Ok(msg)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    let _ = server_tx.send(Err(err)).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut renderer = Renderer::new(cols, rows);
+    let mut input = InputController::default();
+    let mut config = Config::default();
+    let mut snapshot: Option<UiSnapshot> = None;
+    let mut hits = HitRegions::default();
+    let mut notification: Option<(String, Instant)> = None;
+    let mut dirty_render = false;
+    let mut next_render_at: Option<tokio::time::Instant> = None;
+
+    let loop_res: Result<()> = loop {
+        let timer_deadline = match (
+            next_render_at,
+            notification.as_ref().map(|(_, exp)| tokio::time::Instant::from_std(*exp)),
+        ) {
+            (Some(r), Some(n)) => Some(r.min(n)),
+            (Some(r), None) => Some(r),
+            (None, Some(n)) => Some(n),
+            (None, None) => None,
+        };
+
+        tokio::select! {
+            _ = async {
+                if let Some(deadline) = timer_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                if let Some((_, expires)) = &notification {
+                    if Instant::now() >= *expires {
+                        notification = None;
+                        dirty_render = true;
+                    }
+                }
+                if dirty_render {
+                    let sel = input.mouse.selection_overlay();
+                    let notice_str = notification.as_ref().map(|(t, _)| t.as_str());
+                    hits = renderer.render(
+                        cols,
+                        rows,
+                        &config,
+                        snapshot.as_ref(),
+                        &input.overlay,
+                        input.prefix_active,
+                        sel.as_ref(),
+                        notice_str,
+                    )?;
+                    dirty_render = false;
+                }
+                next_render_at = None;
+            }
+            _ = sigterm.recv() => {
+                let _ = write_frame(&mut writer, &ClientMsg::Detach).await;
+                break Ok(());
+            }
+            _ = sighup.recv() => {
+                let _ = write_frame(&mut writer, &ClientMsg::Detach).await;
+                break Ok(());
+            }
+            _ = sigquit.recv() => {
+                let _ = write_frame(&mut writer, &ClientMsg::Detach).await;
+                break Ok(());
+            }
+            maybe_ev = events.next() => {
+                let ev = match maybe_ev {
+                    Some(Ok(ev)) => ev,
+                    Some(Err(err)) => {
+                        warn!("terminal event stream error: {err}");
+                        let _ = write_frame(&mut writer, &ClientMsg::Detach).await;
+                        break Ok(());
+                    }
+                    None => {
+                        let _ = write_frame(&mut writer, &ClientMsg::Detach).await;
+                        break Ok(());
+                    }
+                };
+                match ev {
+                    Event::Key(key) => {
+                        match input.handle_key(key, snapshot.as_ref()) {
+                            InputOutcome::None => {}
+                            InputOutcome::Redraw => {
+                                dirty_render = true;
+                            }
+                            InputOutcome::Send(msg) => {
+                                write_frame(&mut writer, &msg).await?;
+                                dirty_render = true;
+                            }
+                            InputOutcome::SendMany(msgs) => {
+                                for m in msgs {
+                                    write_frame(&mut writer, &m).await?;
+                                }
+                                dirty_render = true;
+                            }
+                            InputOutcome::Detach => {
+                                let _ = write_frame(&mut writer, &ClientMsg::Detach).await;
+                                break Ok(());
+                            }
+                            InputOutcome::Shutdown => {
+                                let _ = write_frame(&mut writer, &ClientMsg::Shutdown).await;
+                                break Ok(());
+                            }
+                        }
+                    }
+                    Event::Mouse(mev) => {
+                        match input.handle_mouse(mev, snapshot.as_ref(), &hits) {
+                            InputOutcome::None => {}
+                            InputOutcome::Redraw => {
+                                dirty_render = true;
+                            }
+                            InputOutcome::Send(msg) => {
+                                write_frame(&mut writer, &msg).await?;
+                                dirty_render = true;
+                            }
+                            InputOutcome::SendMany(msgs) => {
+                                for m in msgs {
+                                    write_frame(&mut writer, &m).await?;
+                                }
+                                dirty_render = true;
+                            }
+                            InputOutcome::Detach | InputOutcome::Shutdown => break Ok(()),
+                        }
+                    }
+                    Event::Paste(text) => {
+                        match input.handle_paste(text, snapshot.as_ref()) {
+                            InputOutcome::None => {}
+                            InputOutcome::Redraw => {
+                                dirty_render = true;
+                            }
+                            InputOutcome::Send(msg) => {
+                                write_frame(&mut writer, &msg).await?;
+                                dirty_render = true;
+                            }
+                            InputOutcome::SendMany(msgs) => {
+                                for m in msgs {
+                                    write_frame(&mut writer, &m).await?;
+                                }
+                                dirty_render = true;
+                            }
+                            InputOutcome::Detach | InputOutcome::Shutdown => break Ok(()),
+                        }
+                    }
+                    Event::Resize(nc, nr) => {
+                        cols = nc.max(1);
+                        rows = nr.max(1);
+                        renderer.resize(cols, rows);
+                        write_frame(&mut writer, &ClientMsg::Resize { cols, rows }).await?;
+                        dirty_render = true;
+                    }
+                    Event::FocusGained | Event::FocusLost => {}
+                }
+            }
+            maybe_frame = server_rx.recv() => {
+                match maybe_frame {
+                    Some(Ok(msg)) => match msg {
+                        ServerMsg::Welcome { config: cfg, state, .. } => {
+                            config = *cfg;
+                            input.apply_config(&config);
+                            renderer.retain_splits(&state);
+                            snapshot = Some(*state);
+                            dirty_render = true;
+                        }
+                        ServerMsg::StateDelta(state) => {
+                            renderer.retain_splits(&state);
+                            snapshot = Some(*state);
+                            dirty_render = true;
+                        }
+                        ServerMsg::GridDamage {
+                            split_id,
+                            cursor,
+                            dirty_cells,
+                            display_offset,
+                            clear_first,
+                        } => {
+                            let (sc, sr) = snapshot
+                                .as_ref()
+                                .and_then(|s| s.splits.iter().find(|sp| sp.id == split_id))
+                                .map(|sp| (sp.rect.width, sp.rect.height))
+                                .unwrap_or((cols, rows.saturating_sub(1).max(1)));
+                            renderer.apply_grid_damage(
+                                split_id,
+                                sc,
+                                sr,
+                                cursor,
+                                &dirty_cells,
+                                display_offset,
+                                clear_first,
+                            );
+                            dirty_render = true;
+                        }
+                        ServerMsg::SearchResults { split_id, matches } => {
+                            if let OverlayState::ScrollbackSearch {
+                                split_id: ref cur_sid,
+                                matches: ref mut cur_matches,
+                                ref mut selected,
+                                ..
+                            } = input.overlay
+                            {
+                                if cur_sid == &split_id {
+                                    *selected = matches.len().saturating_sub(1);
+                                    *cur_matches = matches;
+                                }
+                            }
+                            dirty_render = true;
+                        }
+                        ServerMsg::ClipboardText { text } => {
+                            let msg = match write_osc52_clipboard(&text) {
+                                Ok(true) => "Copied to clipboard (truncated at 100 KiB)".to_string(),
+                                Ok(false) => {
+                                    format!("Copied {} chars to clipboard", text.chars().count())
+                                }
+                                Err(err) => format!("Clipboard write failed: {err}"),
+                            };
+                            notification = Some((msg, Instant::now() + Duration::from_secs(2)));
+                            dirty_render = true;
+                        }
+                        ServerMsg::ConfigUpdated { config: cfg, ssh_hosts } => {
+                            config = *cfg;
+                            input.apply_config(&config);
+                            if let Some(ref mut s) = snapshot {
+                                s.ssh_hosts = ssh_hosts;
+                            }
+                            renderer.resize(cols, rows);
+                            notification = Some((
+                                "Config reloaded".to_string(),
+                                Instant::now() + Duration::from_secs(2),
+                            ));
+                            dirty_render = true;
+                        }
+                        ServerMsg::Notification { text, .. } => {
+                            notification = Some((text, Instant::now() + Duration::from_secs(3)));
+                            dirty_render = true;
+                        }
+                        ServerMsg::VersionMismatch {
+                            server_version,
+                            client_version,
+                        } => {
+                            break Err(anyhow::anyhow!(
+                                "protocol version mismatch: client v{client_version}, server v{server_version} (restart daemon with `termul kill-server`)"
+                            ));
+                        }
+                        ServerMsg::ActionAck { ok: false, error } => {
+                            break Err(anyhow::anyhow!(
+                                "{}",
+                                error.unwrap_or_else(|| "daemon rejected attach request".into())
+                            ));
+                        }
+                        ServerMsg::ActionAck { ok: true, .. } | ServerMsg::StatusDump(_) => {}
+                        ServerMsg::Detached => break Ok(()),
+                    },
+                    Some(Err(err)) => break Err(err.into()),
+                    None => break Ok(()),
+                }
+            }
+        }
+
+        if dirty_render && next_render_at.is_none() {
+            next_render_at = Some(tokio::time::Instant::now() + Duration::from_millis(8));
+        }
+    };
+
+    reader_task.abort();
+    loop_res
+}
+
+/// Dispatches a headless one-shot `CommandAction` without resizing active interactive clients.
+pub async fn send_action(action: CommandAction) -> Result<()> {
+    let reply = send_oneshot(ClientMsg::OneShot { action }, true).await?;
+    match reply {
+        Some(ServerMsg::ActionAck { ok: true, .. }) => Ok(()),
+        Some(ServerMsg::ActionAck { ok: false, error }) => {
+            bail!("{}", error.unwrap_or_else(|| "daemon action failed".into()))
+        }
+        Some(other) => bail!("unexpected daemon reply: {other:?}"),
+        None => bail!("termul daemon closed connection before acknowledging action"),
+    }
+}
+
+/// Dispatches a headless one-shot `CommandAction` only if a daemon is already running.
+/// Returns `Ok(false)` when no daemon is running.
+pub async fn send_action_if_running(action: CommandAction) -> Result<bool> {
+    let sock = socket_path();
+    let stream = match UnixStream::connect(&sock).await {
+        Ok(s) => s,
+        Err(_) => return Ok(false),
+    };
+    let (mut reader, mut writer) = stream.into_split();
+    write_frame(&mut writer, &ClientMsg::OneShot { action }).await?;
+    let _ = writer.shutdown().await;
+    match read_frame::<_, ServerMsg>(&mut reader).await? {
+        Some(ServerMsg::ActionAck { ok: true, .. }) => Ok(true),
+        Some(ServerMsg::ActionAck { ok: false, error }) => {
+            bail!("{}", error.unwrap_or_else(|| "daemon action failed".into()))
+        }
+        Some(ServerMsg::VersionMismatch {
+            server_version,
+            client_version,
+        }) => bail!(
+            "protocol version mismatch: client v{client_version}, server v{server_version}"
+        ),
+        Some(other) => bail!("unexpected daemon reply: {other:?}"),
+        None => bail!("termul daemon closed connection before acknowledging action"),
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "termul-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+termul-core.workspace = true
+termul-proto.workspace = true
+tokio.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+futures-util.workspace = true
+nucleo-matcher.workspace = true
+base64.workspace = true
+unicode-width.workspace = true
+libc.workspace = true
+anyhow.workspace = true
+tracing.workspace = true

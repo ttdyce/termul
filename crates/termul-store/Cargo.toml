@@ -1,0 +1,16 @@
+[package]
+name = "termul-store"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+termul-core.workspace = true
+termul-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+postcard.workspace = true
+rusqlite.workspace = true
+zstd.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true

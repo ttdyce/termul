@@ -1,0 +1,1302 @@
+use std::collections::HashMap;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use termul_core::{now_unix_secs, Axis, Direction, SplitId, SplitLeaf, SplitNode, Tab, TabId, TabLifecycle};
+use termul_proto::framing::{read_frame, write_frame};
+use termul_proto::{
+    ClientMsg, CommandAction, DirtyCell, MouseMode, ServerMsg, UiSnapshot, PROTOCOL_VERSION,
+};
+use termul_store::Store;
+use tokio::net::unix::OwnedWriteHalf;
+use tokio::net::UnixStream;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_termul")
+}
+
+struct DaemonHarness {
+    dir: PathBuf,
+    sock: PathBuf,
+    db: PathBuf,
+    cfg: PathBuf,
+    child: Option<Child>,
+}
+
+impl DaemonHarness {
+    fn new(config_toml: Option<&str>) -> Self {
+        let dir = std::env::temp_dir().join(format!("termul-e2e-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("termul.sock");
+        let db = dir.join("state.db");
+        let cfg = dir.join("config.toml");
+        if let Some(toml) = config_toml {
+            std::fs::write(&cfg, toml).unwrap();
+        }
+        let mut h = Self {
+            dir,
+            sock,
+            db,
+            cfg,
+            child: None,
+        };
+        h.start_daemon();
+        h
+    }
+
+    fn start_daemon(&mut self) {
+        let child = Command::new(bin_path())
+            .arg("daemon")
+            .env("TERMUL_SOCKET", &self.sock)
+            .env("TERMUL_DB", &self.db)
+            .env("TERMUL_CONFIG", &self.cfg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn daemon");
+        self.child = Some(child);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if std::os::unix::net::UnixStream::connect(&self.sock).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("daemon socket did not come up at {}", self.sock.display());
+    }
+
+    fn stop_daemon_wait(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.wait();
+        }
+    }
+
+    async fn connect(&self, cols: u16, rows: u16) -> TestClient {
+        let stream = UnixStream::connect(&self.sock).await.unwrap();
+        let (mut reader, mut writer) = stream.into_split();
+        write_frame(
+            &mut writer,
+            &ClientMsg::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                cols,
+                rows,
+                window: None,
+                create_if_missing: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let (tx, rx) = mpsc::channel(512);
+        let reader_task = tokio::spawn(async move {
+            while let Ok(Some(msg)) = read_frame::<_, ServerMsg>(&mut reader).await {
+                if tx.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut client = TestClient {
+            rx,
+            reader_task,
+            writer,
+            snapshot: None,
+            grids: HashMap::new(),
+            display_offsets: HashMap::new(),
+            notifications: Vec::new(),
+            search_results: None,
+            config_updates: Vec::new(),
+        };
+        client
+            .wait_until(Duration::from_secs(3), |c| c.snapshot.is_some())
+            .await;
+        client
+    }
+}
+
+impl Drop for DaemonHarness {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn id(&self) -> u32 {
+        self.0.as_ref().expect("child still owned").id()
+    }
+
+    fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.0.take().expect("child still owned").wait()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+struct TestClient {
+    rx: mpsc::Receiver<ServerMsg>,
+    reader_task: tokio::task::JoinHandle<()>,
+    writer: OwnedWriteHalf,
+    snapshot: Option<UiSnapshot>,
+    grids: HashMap<SplitId, Vec<Vec<char>>>,
+    display_offsets: HashMap<SplitId, u32>,
+    notifications: Vec<String>,
+    search_results: Option<Vec<termul_proto::SearchHit>>,
+    config_updates: Vec<termul_core::Config>,
+}
+
+impl Drop for TestClient {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
+}
+
+impl TestClient {
+    async fn send(&mut self, msg: ClientMsg) {
+        write_frame(&mut self.writer, &msg).await.unwrap();
+    }
+
+    async fn pump_once(&mut self, timeout: Duration) -> Option<ServerMsg> {
+        let Ok(Some(msg)) = tokio::time::timeout(timeout, self.rx.recv()).await else {
+            return None;
+        };
+        match &msg {
+            ServerMsg::Welcome { state, .. } | ServerMsg::StateDelta(state) => {
+                self.snapshot = Some((**state).clone());
+            }
+            ServerMsg::GridDamage {
+                split_id,
+                dirty_cells,
+                display_offset,
+                clear_first,
+                ..
+            } => {
+                self.display_offsets.insert(split_id.clone(), *display_offset);
+                self.apply_damage(split_id, dirty_cells, *clear_first);
+            }
+            ServerMsg::Notification { text, .. } => {
+                self.notifications.push(text.clone());
+            }
+            ServerMsg::SearchResults { matches, .. } => {
+                self.search_results = Some(matches.clone());
+            }
+            ServerMsg::ConfigUpdated { config, .. } => {
+                self.config_updates.push((**config).clone());
+            }
+            _ => {}
+        }
+        Some(msg)
+    }
+
+    fn apply_damage(&mut self, split_id: &SplitId, cells: &[DirtyCell], clear_first: bool) {
+        let grid = self
+            .grids
+            .entry(split_id.clone())
+            .or_insert_with(|| vec![vec![' '; 200]; 80]);
+        if clear_first {
+            for row in grid.iter_mut() {
+                row.fill(' ');
+            }
+        }
+        for c in cells {
+            if (c.row as usize) < grid.len() && (c.col as usize) < grid[0].len() {
+                grid[c.row as usize][c.col as usize] = c.ch;
+            }
+        }
+    }
+
+    fn split_text(&self, split_id: &SplitId) -> String {
+        let Some(grid) = self.grids.get(split_id) else {
+            return String::new();
+        };
+        grid.iter()
+            .map(|r| r.iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    async fn wait_until(&mut self, max_wait: Duration, pred: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + max_wait;
+        while !pred(self) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                panic!("condition timed out after {max_wait:?}");
+            }
+            let _ = self.pump_once(rem.min(Duration::from_millis(50))).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn m1_core_pty_resize_detach_reattach() {
+    let h = DaemonHarness::new(None);
+    let mut c1 = h.connect(100, 30).await;
+    let sid = c1.snapshot.as_ref().unwrap().focused_split.clone();
+
+    c1.send(ClientMsg::InputBytes {
+        split_id: sid.clone(),
+        bytes: b"echo TERMUL_E2E_M1\n".to_vec(),
+    })
+    .await;
+    c1.wait_until(Duration::from_secs(3), |c| {
+        c.split_text(&sid).contains("TERMUL_E2E_M1")
+    })
+    .await;
+
+    // Resize
+    c1.send(ClientMsg::Resize {
+        cols: 120,
+        rows: 40,
+    })
+    .await;
+    c1.wait_until(Duration::from_secs(2), |c| {
+        c.snapshot
+            .as_ref()
+            .is_some_and(|s| s.splits[0].rect.width == 120 && s.splits[0].rect.height == 39)
+    })
+    .await;
+
+    // Detach
+    c1.send(ClientMsg::Detach).await;
+    drop(c1);
+
+    // Reattach
+    let mut c2 = h.connect(120, 40).await;
+    let sid2 = c2.snapshot.as_ref().unwrap().focused_split.clone();
+    assert_eq!(sid, sid2);
+    c2.send(ClientMsg::InputBytes {
+        split_id: sid2.clone(),
+        bytes: b"echo TERMUL_STILL_ALIVE\n".to_vec(),
+    })
+    .await;
+    c2.wait_until(Duration::from_secs(3), |c| {
+        c.split_text(&sid2).contains("TERMUL_STILL_ALIVE")
+    })
+    .await;
+}
+
+fn build_mock_ssh(bin_dir: &Path) {
+    std::fs::create_dir_all(bin_dir).unwrap();
+    let src = bin_dir.join("mock_ssh.c");
+    let exe = bin_dir.join("ssh");
+    std::fs::write(&src, "#include <unistd.h>\nint main(void) { sleep(15); return 0; }\n").unwrap();
+    let status = Command::new("cc")
+        .arg(&src)
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .expect("compile mock ssh");
+    assert!(status.success(), "cc mock_ssh failed");
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[tokio::test]
+async fn m2_splits_osc7_naming_and_live_ssh_proc_inspector() {
+    let h = DaemonHarness::new(None);
+    let bin_dir = h.dir.join("bin");
+    build_mock_ssh(&bin_dir);
+
+    let mut c = h.connect(101, 41).await;
+
+    // Create 3 splits via BSP horizontal + vertical
+    c.send(ClientMsg::Action(CommandAction::Split(Axis::Horizontal)))
+        .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.splits.len() == 2)
+    })
+    .await;
+
+    c.send(ClientMsg::Action(CommandAction::Split(Axis::Vertical)))
+        .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.splits.len() == 3)
+    })
+    .await;
+
+    // Focus direction up and zoom/unzoom
+    let split_bottom = c.snapshot.as_ref().unwrap().focused_split.clone();
+    c.send(ClientMsg::Action(CommandAction::FocusDirection(
+        Direction::Up,
+    )))
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.focused_split != split_bottom)
+    })
+    .await;
+
+    c.send(ClientMsg::Action(CommandAction::ToggleZoom)).await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.zoomed && s.splits.len() == 1)
+    })
+    .await;
+
+    c.send(ClientMsg::Action(CommandAction::ToggleZoom)).await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| !s.zoomed && s.splits.len() == 3)
+    })
+    .await;
+
+    // Emit OSC 7 CWD update
+    let sid = c.snapshot.as_ref().unwrap().focused_split.clone();
+    c.send(ClientMsg::InputBytes {
+        split_id: sid.clone(),
+        bytes: b"printf '\\033]7;file://localhost/tmp\\007'\n".to_vec(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| {
+            s.splits
+                .iter()
+                .find(|sp| sp.id == sid)
+                .is_some_and(|sp| sp.cwd == "/tmp")
+        })
+    })
+    .await;
+
+    // Run mock `ssh -p 2222 -l deploy prod-db` and verify live /proc inspection detects it
+    let cmd = format!(
+        "PATH=\"{}:$PATH\" ssh -p 2222 -l deploy prod-db\n",
+        bin_dir.display()
+    );
+    c.send(ClientMsg::InputBytes {
+        split_id: sid.clone(),
+        bytes: cmd.into_bytes(),
+    })
+    .await;
+
+    c.wait_until(Duration::from_secs(4), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| {
+            s.focused_ssh
+                .as_ref()
+                .is_some_and(|ssh| ssh.alias == "prod-db" && ssh.user.as_deref() == Some("deploy"))
+        })
+    })
+    .await;
+
+    let snap = c.snapshot.as_ref().unwrap();
+    assert_eq!(
+        snap.tabs.iter().find(|t| t.is_active).unwrap().title,
+        "prod-db"
+    );
+}
+
+#[tokio::test]
+async fn m3_scrollback_search_and_setup_keys() {
+    let h = DaemonHarness::new(None);
+    let mut c = h.connect(80, 12).await;
+    let sid = c.snapshot.as_ref().unwrap().focused_split.clone();
+
+    c.send(ClientMsg::InputBytes {
+        split_id: sid.clone(),
+        bytes: b"i=1; while [ $i -le 80 ]; do echo \"ROW_${i}_MARKER\"; i=$((i+1)); done\n".to_vec(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(4), |cl| {
+        cl.split_text(&sid).contains("ROW_80_MARKER")
+    })
+    .await;
+
+    c.send(ClientMsg::SearchScrollback {
+        split_id: sid.clone(),
+        query: "ROW_15_MARKER".to_string(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| cl.search_results.is_some())
+        .await;
+
+    let hits = c.search_results.as_ref().unwrap();
+    assert!(!hits.is_empty());
+    assert!(hits.iter().any(|h| h.line_offset < 0));
+
+    // Verify setup-keys CLI for all 4 terminals
+    for term in ["ghostty", "kitty", "wezterm", "iterm2"] {
+        let out = Command::new(bin_path())
+            .args(["setup-keys", term])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "setup-keys {term} failed");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("[112;9u"));
+    }
+}
+
+#[tokio::test]
+async fn m4_pin_favorite_and_two_tier_auto_archive() {
+    let cfg = r#"
+[archive]
+enabled = true
+idle_timeout = "1s"
+retention = "14d"
+"#;
+    let h = DaemonHarness::new(Some(cfg));
+    let mut c = h.connect(80, 24).await;
+
+    // Tab 1: pin it and verify close guard refuses force=false
+    let t1 = c.snapshot.as_ref().unwrap().active_tab.clone();
+    c.send(ClientMsg::Action(CommandAction::TogglePin(Some(t1.clone()))))
+        .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.tabs.iter().any(|t| t.id == t1 && t.pinned))
+    })
+    .await;
+
+    c.send(ClientMsg::Action(CommandAction::CloseSplitOrTab {
+        force: false,
+    }))
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.notifications.iter().any(|n| n.contains("pinned"))
+    })
+    .await;
+    assert!(c.snapshot.as_ref().unwrap().tabs.iter().any(|t| t.id == t1));
+
+    // Tab 2: create 2 splits, save as favorite, spawn favorite
+    c.send(ClientMsg::Action(CommandAction::NewTab {
+        title: Some("blueprint-src".into()),
+        cmd: None,
+    }))
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.tabs.len() == 2)
+    })
+    .await;
+
+    c.send(ClientMsg::Action(CommandAction::Split(Axis::Horizontal)))
+        .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.splits.len() == 2)
+    })
+    .await;
+
+    c.send(ClientMsg::Action(CommandAction::SaveFavorite {
+        tab_id: None,
+        name: "dev-pair".into(),
+    }))
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.favorites.iter().any(|f| f.name == "dev-pair" && f.split_count == 2))
+    })
+    .await;
+
+    let fav_id = c.snapshot.as_ref().unwrap().favorites[0].id.clone();
+    c.send(ClientMsg::Action(CommandAction::SpawnFavorite(fav_id)))
+        .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.tabs.len() == 3 && s.splits.len() == 2)
+    })
+    .await;
+
+    // Tab 4: busy tab running `sleep 20` -> should Warm Archive!
+    c.send(ClientMsg::Action(CommandAction::NewTab {
+        title: Some("busy-job".into()),
+        cmd: None,
+    }))
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.tabs.len() == 4 && s.tabs.iter().any(|t| t.title == "busy-job"))
+    })
+    .await;
+    let busy_tab_id = c.snapshot.as_ref().unwrap().active_tab.clone();
+    let busy_split_id = c.snapshot.as_ref().unwrap().focused_split.clone();
+    c.send(ClientMsg::InputBytes {
+        split_id: busy_split_id,
+        bytes: b"sleep 20\n".to_vec(),
+    })
+    .await;
+
+    // Wait for inspector to notice `sleep` and for 1s auto-archive sweep to archive unpinned idle tabs.
+    c.wait_until(Duration::from_secs(6), |cl| {
+        let Some(s) = cl.snapshot.as_ref() else {
+            return false;
+        };
+        let pinned_stayed = s.tabs.iter().any(|t| t.id == t1 && t.pinned);
+        let warm_present = s
+            .archived_tabs
+            .iter()
+            .any(|a| a.id == busy_tab_id && a.warm);
+        let cold_present = s.archived_tabs.iter().any(|a| !a.warm);
+        pinned_stayed && warm_present && cold_present
+    })
+    .await;
+
+    // Restore both a Cold tab and the Warm tab
+    let cold_id = c
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .archived_tabs
+        .iter()
+        .find(|a| !a.warm)
+        .unwrap()
+        .id
+        .clone();
+
+    c.send(ClientMsg::Action(CommandAction::RestoreTab(cold_id.clone())))
+        .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.tabs.iter().any(|t| t.id == cold_id))
+    })
+    .await;
+
+    c.send(ClientMsg::Action(CommandAction::RestoreTab(
+        busy_tab_id.clone(),
+    )))
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.tabs.iter().any(|t| t.id == busy_tab_id))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn m5_reboot_survival_ssh_reconnect_ttl_and_hot_reload() {
+    let mut h = DaemonHarness::new(Some(
+        r#"
+theme = "tokyo-night"
+[archive]
+enabled = true
+idle_timeout = "2h"
+retention = "14d"
+"#,
+    ));
+
+    let bin_dir = h.dir.join("bin");
+    build_mock_ssh(&bin_dir);
+
+    let mut c = h.connect(80, 24).await;
+    let sid1 = c.snapshot.as_ref().unwrap().focused_split.clone();
+    c.send(ClientMsg::InputBytes {
+        split_id: sid1.clone(),
+        bytes: b"echo REBOOT_SURVIVE_XYZ\n".to_vec(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.split_text(&sid1).contains("REBOOT_SURVIVE_XYZ")
+    })
+    .await;
+
+    // Tab 2 running mock ssh
+    c.send(ClientMsg::Action(CommandAction::NewTab {
+        title: None,
+        cmd: None,
+    }))
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.tabs.len() == 2)
+    })
+    .await;
+    let t2_id = c.snapshot.as_ref().unwrap().active_tab.clone();
+    let sid2 = c.snapshot.as_ref().unwrap().focused_split.clone();
+    let ssh_cmd = format!("PATH=\"{}:$PATH\" ssh prod-db\n", bin_dir.display());
+    c.send(ClientMsg::InputBytes {
+        split_id: sid2.clone(),
+        bytes: ssh_cmd.into_bytes(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(4), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.focused_ssh.as_ref().is_some_and(|x| x.alias == "prod-db"))
+    })
+    .await;
+
+    // Shutdown cleanly
+    c.send(ClientMsg::Shutdown).await;
+    drop(c);
+    h.stop_daemon_wait();
+
+    // Seed an expired ColdArchived tab + a pinned ColdArchived tab (20d old) in SQLite before reboot
+    {
+        let mut store = Store::open(&h.db).unwrap();
+        let state = store.load_all().unwrap();
+        let win_id = state.windows[0].id.clone();
+        let old_ts = now_unix_secs() - 20 * 86400;
+
+        let expired_tab = Tab {
+            id: TabId::from("expired_cold"),
+            title_override: Some("old-temp".into()),
+            pinned: false,
+            favorite_id: None,
+            lifecycle: TabLifecycle::ColdArchived {
+                archived_at: old_ts,
+            },
+            root: SplitNode::Leaf(SplitLeaf::new(
+                SplitId::from("expired_split"),
+                PathBuf::from("/tmp"),
+            )),
+            focused_split: SplitId::from("expired_split"),
+            zoomed_split: None,
+            last_focused_at: old_ts,
+            last_output_at: old_ts,
+        };
+        store
+            .upsert_tab_and_splits(&win_id, &expired_tab, 10)
+            .unwrap();
+
+        let pinned_old = Tab {
+            id: TabId::from("pinned_old_cold"),
+            title_override: Some("keep-pinned".into()),
+            pinned: true,
+            favorite_id: None,
+            lifecycle: TabLifecycle::ColdArchived {
+                archived_at: old_ts,
+            },
+            root: SplitNode::Leaf(SplitLeaf::new(
+                SplitId::from("pinned_old_split"),
+                PathBuf::from("/tmp"),
+            )),
+            focused_split: SplitId::from("pinned_old_split"),
+            zoomed_split: None,
+            last_focused_at: old_ts,
+            last_output_at: old_ts,
+        };
+        store
+            .upsert_tab_and_splits(&win_id, &pinned_old, 11)
+            .unwrap();
+    }
+
+    // Restart daemon (simulating post-reboot)
+    h.start_daemon();
+    let mut c2 = h.connect(80, 24).await;
+
+    // Verify TTL sweep deleted `expired_cold` but preserved `pinned_old_cold`
+    let snap = c2.snapshot.as_ref().unwrap();
+    assert!(!snap.archived_tabs.iter().any(|a| a.id.as_str() == "expired_cold"));
+    assert!(snap
+        .archived_tabs
+        .iter()
+        .any(|a| a.id.as_str() == "pinned_old_cold"));
+
+    // Verify SSH tab has pending_reconnect_cmd instead of auto-executing ssh!
+    assert_eq!(snap.active_tab, t2_id);
+    let ssh_split_info = snap.splits.iter().find(|s| s.id == sid2).unwrap();
+    assert!(ssh_split_info.pending_reconnect_cmd.is_some());
+
+    // Focus Tab 1 and verify scrollback was hydrated from SQLite!
+    let t1_id = snap
+        .tabs
+        .iter()
+        .find(|t| t.id != t2_id)
+        .unwrap()
+        .id
+        .clone();
+    c2.send(ClientMsg::Action(CommandAction::FocusTab(t1_id)))
+        .await;
+    c2.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.focused_split == sid1)
+    })
+    .await;
+
+    c2.send(ClientMsg::SearchScrollback {
+        split_id: sid1.clone(),
+        query: "REBOOT_SURVIVE_XYZ".into(),
+    })
+    .await;
+    c2.wait_until(Duration::from_secs(2), |cl| cl.search_results.is_some())
+        .await;
+    assert!(
+        !c2.search_results.as_ref().unwrap().is_empty(),
+        "hydrated scrollback should contain REBOOT_SURVIVE_XYZ"
+    );
+
+    // Test TOML hot-reload
+    std::fs::write(
+        &h.cfg,
+        r#"
+theme = "catppuccin-mocha"
+[archive]
+enabled = true
+idle_timeout = "2h"
+retention = "14d"
+"#,
+    )
+    .unwrap();
+
+    c2.wait_until(Duration::from_secs(4), |cl| {
+        cl.config_updates
+            .iter()
+            .any(|cfg| cfg.theme == "catppuccin-mocha")
+    })
+    .await;
+
+    let _ = Path::new(&h.sock);
+}
+
+#[tokio::test]
+async fn m6_paste_scroll_bottom_mouse_mode_and_interactive_tui() {
+    let h = DaemonHarness::new(None);
+    let mut c = h.connect(80, 12).await;
+    let sid = c.snapshot.as_ref().unwrap().focused_split.clone();
+
+    // 1. Bracketed paste off -> raw paste executes cleanly
+    c.send(ClientMsg::Paste {
+        split_id: sid.clone(),
+        text: "echo PASTE_RAW_OK\n".into(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.split_text(&sid).contains("PASTE_RAW_OK")
+    })
+    .await;
+
+    // 2. Bracketed paste on -> Paste wraps in \x1b[200~...\x1b[201~]
+    c.send(ClientMsg::InputBytes {
+        split_id: sid.clone(),
+        bytes: b"printf '\\033[?2004hREADY_BP\\n'; cat -v\n".to_vec(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.split_text(&sid).contains("READY_BP")
+    })
+    .await;
+
+    c.send(ClientMsg::Paste {
+        split_id: sid.clone(),
+        text: "BP_OK\n".into(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.split_text(&sid).contains("^[[200~BP_OK")
+    })
+    .await;
+
+    // Exit cat -v and disable bracketed paste
+    c.send(ClientMsg::InputBytes {
+        split_id: sid.clone(),
+        bytes: vec![0x03],
+    })
+    .await;
+    c.send(ClientMsg::InputBytes {
+        split_id: sid.clone(),
+        bytes: b"printf '\\033[?2004l'\n".to_vec(),
+    })
+    .await;
+
+    // 3. Scroll up then type -> snaps display_offset back to 0
+    c.send(ClientMsg::InputBytes {
+        split_id: sid.clone(),
+        bytes: b"i=1; while [ $i -le 30 ]; do echo \"L_$i\"; i=$((i+1)); done\n".to_vec(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.split_text(&sid).contains("L_30")
+    })
+    .await;
+
+    c.send(ClientMsg::ScrollViewport {
+        split_id: sid.clone(),
+        delta: 5,
+    })
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.display_offsets.get(&sid).copied().unwrap_or(0) > 0
+    })
+    .await;
+
+    c.send(ClientMsg::InputBytes {
+        split_id: sid.clone(),
+        bytes: b"\n".to_vec(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.display_offsets.get(&sid).copied().unwrap_or(1) == 0
+    })
+    .await;
+
+    // 4. Inner mouse mode tracking propagates via StateDelta
+    c.send(ClientMsg::InputBytes {
+        split_id: sid.clone(),
+        bytes: b"printf '\\033[?1000h\\033[?1006h'\n".to_vec(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.splits[0].mouse_mode == MouseMode::Sgr)
+    })
+    .await;
+
+    c.send(ClientMsg::Detach).await;
+    drop(c);
+
+    // 5. Real interactive TUI client inside a real POSIX PTY
+    let pty = nix::pty::openpty(
+        Some(&nix::pty::Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        }),
+        None,
+    )
+    .expect("openpty");
+    let master_fd = Arc::new(pty.master);
+    let slave_fd = pty.slave;
+    let master_raw = master_fd.as_raw_fd();
+    let slave_raw = slave_fd.as_raw_fd();
+
+    let mut cmd = Command::new(bin_path());
+    cmd.env("TERM", "xterm-256color")
+        .env("TERMUL_SOCKET", &h.sock)
+        .env("TERMUL_DB", &h.db)
+        .env("TERMUL_CONFIG", &h.cfg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::close(master_raw);
+            libc::setsid();
+            libc::ioctl(slave_raw, libc::TIOCSCTTY as _, 0);
+            libc::dup2(slave_raw, 0);
+            libc::dup2(slave_raw, 1);
+            libc::dup2(slave_raw, 2);
+            if slave_raw > 2 {
+                libc::close(slave_raw);
+            }
+            Ok(())
+        });
+    }
+    let tui_child = ChildGuard::new(cmd.spawn().expect("spawn interactive termul"));
+    drop(slave_fd);
+
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let cap_clone = Arc::clone(&captured);
+    let reader_fd = Arc::clone(&master_fd);
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = unsafe {
+                libc::read(
+                    reader_fd.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            if n > 0 {
+                cap_clone
+                    .lock()
+                    .unwrap()
+                    .extend_from_slice(&buf[..n as usize]);
+            } else {
+                break;
+            }
+        }
+    });
+
+    // Wait for TUI to render the "main" tab bar
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let ok = {
+            let guard = captured.lock().unwrap();
+            String::from_utf8_lossy(&guard).contains("main")
+        };
+        if ok {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "TUI did not render tab bar; captured {} bytes: {:?}",
+            captured.lock().unwrap().len(),
+            String::from_utf8_lossy(&captured.lock().unwrap())
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Connect an observer client to verify Ctrl+Space c, Ctrl+Space 1, Ctrl+Space 0
+    let mut obs = h.connect(80, 24).await;
+    assert_eq!(obs.snapshot.as_ref().unwrap().tabs.len(), 1);
+
+    // Send Ctrl+Space c (new tab) to interactive TUI
+    let write_pty = |bytes: &[u8]| {
+        unsafe {
+            libc::write(
+                master_fd.as_raw_fd(),
+                bytes.as_ptr() as *const libc::c_void,
+                bytes.len(),
+            );
+        }
+    };
+    write_pty(b"\x00c");
+    obs.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.tabs.len() == 2)
+    })
+    .await;
+    let first_tab_id = obs.snapshot.as_ref().unwrap().tabs[0].id.clone();
+    let last_tab_id = obs.snapshot.as_ref().unwrap().tabs[1].id.clone();
+
+    // Ctrl+Space 1 -> jumps to first tab
+    write_pty(b"\x001");
+    obs.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.active_tab == first_tab_id)
+    })
+    .await;
+
+    // Ctrl+Space 0 -> jumps to last tab
+    write_pty(b"\x000");
+    obs.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.active_tab == last_tab_id)
+    })
+    .await;
+
+    // Ctrl+Space d -> detaches interactive TUI cleanly
+    write_pty(b"\x00d");
+    let status = tokio::task::spawn_blocking(move || tui_child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "interactive TUI exited with {status}");
+    drop(master_fd);
+    let _ = reader_handle.join();
+}
+
+async fn spawn_interactive_pty_client(
+    h: &DaemonHarness,
+    cols: u16,
+    rows: u16,
+) -> (
+    ChildGuard,
+    Arc<std::os::fd::OwnedFd>,
+    Arc<Mutex<Vec<u8>>>,
+    std::thread::JoinHandle<()>,
+) {
+    let pty = nix::pty::openpty(
+        Some(&nix::pty::Winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        }),
+        None,
+    )
+    .expect("openpty");
+    let master_fd = Arc::new(pty.master);
+    let slave_fd = pty.slave;
+    let master_raw = master_fd.as_raw_fd();
+    let slave_raw = slave_fd.as_raw_fd();
+
+    let mut cmd = Command::new(bin_path());
+    cmd.env("TERM", "xterm-256color")
+        .env("TERMUL_SOCKET", &h.sock)
+        .env("TERMUL_DB", &h.db)
+        .env("TERMUL_CONFIG", &h.cfg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::close(master_raw);
+            libc::setsid();
+            libc::ioctl(slave_raw, libc::TIOCSCTTY as _, 0);
+            libc::dup2(slave_raw, 0);
+            libc::dup2(slave_raw, 1);
+            libc::dup2(slave_raw, 2);
+            if slave_raw > 2 {
+                libc::close(slave_raw);
+            }
+            Ok(())
+        });
+    }
+    let child = ChildGuard::new(cmd.spawn().expect("spawn interactive termul"));
+    drop(slave_fd);
+
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let cap_clone = Arc::clone(&captured);
+    let reader_fd = Arc::clone(&master_fd);
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = unsafe {
+                libc::read(
+                    reader_fd.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            if n > 0 {
+                cap_clone
+                    .lock()
+                    .unwrap()
+                    .extend_from_slice(&buf[..n as usize]);
+            } else {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let ok = {
+            let guard = captured.lock().unwrap();
+            String::from_utf8_lossy(&guard).contains("main")
+        };
+        if ok {
+            break;
+        }
+        assert!(Instant::now() < deadline, "TUI did not render tab bar");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    (child, master_fd, captured, reader_handle)
+}
+
+#[tokio::test]
+async fn m7_large_screen_rapid_new_tabs_and_reattach() {
+    let h = DaemonHarness::new(None);
+    let (c1, m1, _cap1, rh1) = spawn_interactive_pty_client(&h, 200, 55).await;
+
+    let mut obs = h.connect(200, 55).await;
+    assert_eq!(obs.snapshot.as_ref().unwrap().tabs.len(), 1);
+
+    let write_pty = |fd: &Arc<std::os::fd::OwnedFd>, bytes: &[u8]| unsafe {
+        libc::write(
+            fd.as_raw_fd(),
+            bytes.as_ptr() as *const libc::c_void,
+            bytes.len(),
+        );
+    };
+
+    // Rapidly press Ctrl+Space c 8 times -> 9 active tabs (large GridDamage frames alongside 8ms tick)
+    for _ in 0..8 {
+        write_pty(&m1, b"\x00c");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    obs.wait_until(Duration::from_secs(4), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.tabs.len() == 9)
+    })
+    .await;
+
+    let first_tab = obs.snapshot.as_ref().unwrap().tabs[0].id.clone();
+    let last_tab = obs.snapshot.as_ref().unwrap().tabs[8].id.clone();
+
+    write_pty(&m1, b"\x001");
+    obs.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.active_tab == first_tab)
+    })
+    .await;
+
+    write_pty(&m1, b"\x000");
+    obs.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.active_tab == last_tab)
+    })
+    .await;
+
+    // Detach first client
+    write_pty(&m1, b"\x00d");
+    let st1 = tokio::task::spawn_blocking(move || c1.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(st1.success(), "first TUI client exited with {st1}");
+    drop(m1);
+    let _ = rh1.join();
+
+    // Reattach second interactive TUI client at large 200x55 size (triggers large Welcome + GridDamage)
+    let (c2, m2, _cap2, rh2) = spawn_interactive_pty_client(&h, 200, 55).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Confirm second client is still alive & responds to Ctrl+Space c
+    write_pty(&m2, b"\x00c");
+    obs.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.tabs.len() == 10)
+    })
+    .await;
+
+    write_pty(&m2, b"\x00d");
+    let st2 = tokio::task::spawn_blocking(move || c2.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(st2.success(), "reattached TUI client exited with {st2}");
+    drop(m2);
+    let _ = rh2.join();
+}
+
+#[tokio::test]
+async fn m8_kill_server_graceful_and_stale_socket() {
+    let mut h = DaemonHarness::new(None);
+    let pid_file = h.sock.with_extension("pid");
+    assert!(pid_file.exists(), "daemon should write pid file");
+
+    // 1. Kill running server synchronously via CLI
+    let out = Command::new(bin_path())
+        .arg("kill-server")
+        .env("TERMUL_SOCKET", &h.sock)
+        .env("TERMUL_DB", &h.db)
+        .env("TERMUL_CONFIG", &h.cfg)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Stopped termul server"), "got: {stdout}");
+    assert!(!h.sock.exists());
+    assert!(!pid_file.exists());
+    h.stop_daemon_wait();
+
+    // 2. Kill again when nothing is running
+    let out2 = Command::new(bin_path())
+        .arg("kill-server")
+        .env("TERMUL_SOCKET", &h.sock)
+        .env("TERMUL_DB", &h.db)
+        .env("TERMUL_CONFIG", &h.cfg)
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    assert!(String::from_utf8_lossy(&out2.stdout).contains("No termul server running"));
+
+    // 3. Stale socket cleanup
+    std::fs::write(&h.sock, b"stale").unwrap();
+    let out3 = Command::new(bin_path())
+        .arg("kill-server")
+        .env("TERMUL_SOCKET", &h.sock)
+        .env("TERMUL_DB", &h.db)
+        .env("TERMUL_CONFIG", &h.cfg)
+        .output()
+        .unwrap();
+    assert!(out3.status.success());
+    assert!(String::from_utf8_lossy(&out3.stdout).contains("Cleaned up stale"));
+    assert!(!h.sock.exists());
+}
+
+#[tokio::test]
+async fn m9_cli_oneshot_no_resize_and_sigterm_terminal_restore() {
+    // 1. `termul ls` when no daemon is running must NOT spawn a daemon
+    let isolated = std::env::temp_dir().join(format!("termul-ls-empty-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&isolated).unwrap();
+    let empty_sock = isolated.join("termul.sock");
+    let ls_empty = Command::new(bin_path())
+        .arg("ls")
+        .env("TERMUL_SOCKET", &empty_sock)
+        .env("TERMUL_DB", isolated.join("state.db"))
+        .env("TERMUL_CONFIG", isolated.join("config.toml"))
+        .output()
+        .unwrap();
+    assert!(ls_empty.status.success());
+    assert!(String::from_utf8_lossy(&ls_empty.stdout).contains("No termul server running"));
+    assert!(!empty_sock.exists(), "`termul ls` must not auto-spawn daemon");
+    let _ = std::fs::remove_dir_all(&isolated);
+
+    // 2. Start daemon and interactive PTY client at 120x35
+    let h = DaemonHarness::new(None);
+    let (tui_child, master_fd, captured, rh) = spawn_interactive_pty_client(&h, 120, 35).await;
+    let mut obs = h.connect(120, 35).await;
+
+    // 3. Headless CLI `termul tab new --title cli-job --cmd sh -c "echo CLI_OK; sleep 10"`
+    //    must work and NOT resize the active interactive client's splits to 80x24.
+    let tab_out = Command::new(bin_path())
+        .args([
+            "tab",
+            "new",
+            "--title",
+            "cli-job",
+            "--cmd",
+            "sh",
+            "-c",
+            "echo CLI_OK; sleep 10",
+        ])
+        .env("TERMUL_SOCKET", &h.sock)
+        .env("TERMUL_DB", &h.db)
+        .env("TERMUL_CONFIG", &h.cfg)
+        .output()
+        .unwrap();
+    assert!(
+        tab_out.status.success(),
+        "tab new failed: stderr={}",
+        String::from_utf8_lossy(&tab_out.stderr)
+    );
+    obs.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.tabs.iter().any(|t| t.title == "cli-job"))
+    })
+    .await;
+    let snap = obs.snapshot.as_ref().unwrap();
+    assert_eq!(snap.splits[0].rect.width, 120);
+    assert_eq!(snap.splits[0].rect.height, 34);
+
+    // 4. `termul ls` lists the running window and new tab
+    let ls_out = Command::new(bin_path())
+        .arg("ls")
+        .env("TERMUL_SOCKET", &h.sock)
+        .env("TERMUL_DB", &h.db)
+        .env("TERMUL_CONFIG", &h.cfg)
+        .output()
+        .unwrap();
+    assert!(ls_out.status.success());
+    let ls_text = String::from_utf8_lossy(&ls_out.stdout);
+    assert!(ls_text.contains("main"));
+    assert!(ls_text.contains("cli-job"));
+
+    // 5. `SIGTERM` to interactive PTY client restores terminal (LeaveAlternateScreen + DisableMouseCapture)
+    let pid = tui_child.id() as libc::pid_t;
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let st = tokio::task::spawn_blocking(move || tui_child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(st.success(), "client should exit cleanly on SIGTERM, got {st}");
+    drop(master_fd);
+    let _ = rh.join();
+    let output_str = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
+    assert!(
+        output_str.contains("\x1b[?1049l"),
+        "expected LeaveAlternateScreen on SIGTERM"
+    );
+    assert!(
+        output_str.contains("\x1b[?1000l"),
+        "expected DisableMouseCapture on SIGTERM"
+    );
+}
