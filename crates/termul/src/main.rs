@@ -1,12 +1,12 @@
 mod setup_keys;
 
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use setup_keys::{run_setup_keys, TerminalKind};
 use termul_client::{
     kill_server, query_status, run_client, send_action, send_action_if_running, KillServerOutcome,
 };
-use termul_core::Axis;
+use termul_core::{Axis, TabBarPosition};
 use termul_proto::CommandAction;
 
 #[derive(Debug, Parser)]
@@ -16,6 +16,9 @@ use termul_proto::CommandAction;
     about = "Local-first Unix terminal multiplexer with browser-grade tabs, BSP splits, and zero-setup SSH context"
 )]
 struct Cli {
+    /// Allow launching an interactive termul client inside an existing termul session
+    #[arg(long, global = true)]
+    allow_nested: bool,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -23,6 +26,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Attach to an existing Window (or the default Window if omitted)
+    #[command(alias = "a")]
     Attach {
         /// Window name to attach to (fails if named window does not exist)
         window: Option<String>,
@@ -48,6 +52,9 @@ enum Commands {
     },
     /// Manage tabs in the active window
     Tab(TabArgs),
+    /// Manage windows (create, list, switch, rename, delete)
+    #[command(alias = "win")]
+    Window(WindowArgs),
     /// Split the focused pane
     Split(SplitArgs),
     /// Archive the active tab
@@ -58,6 +65,32 @@ enum Commands {
     Ssh { alias: String },
     /// Reload ~/.config/termul/config.toml on the running daemon
     ReloadConfig,
+    /// Move the status/tab bar to top, bottom, left, or right
+    #[command(alias = "bar")]
+    StatusBar {
+        /// Status bar placement
+        #[arg(value_enum)]
+        position: StatusBarPosArg,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum StatusBarPosArg {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl From<StatusBarPosArg> for TabBarPosition {
+    fn from(pos: StatusBarPosArg) -> Self {
+        match pos {
+            StatusBarPosArg::Top => TabBarPosition::Top,
+            StatusBarPosArg::Bottom => TabBarPosition::Bottom,
+            StatusBarPosArg::Left => TabBarPosition::Left,
+            StatusBarPosArg::Right => TabBarPosition::Right,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -75,6 +108,54 @@ enum TabCmd {
         /// Command and arguments to execute in the new tab (accepts multiple args and flags)
         #[arg(long, num_args = 1.., allow_hyphen_values = true)]
         cmd: Option<Vec<String>>,
+    },
+}
+
+#[derive(Debug, Args)]
+struct WindowArgs {
+    #[command(subcommand)]
+    cmd: WindowCmd,
+}
+
+#[derive(Debug, Subcommand)]
+enum WindowCmd {
+    /// List all windows
+    #[command(alias = "ls")]
+    List,
+    /// Create a new window
+    New {
+        /// Window name
+        name: String,
+        /// Attach interactively to the newly created window
+        #[arg(long)]
+        attach: bool,
+    },
+    /// Switch to an existing window
+    Switch {
+        /// Window name
+        name: String,
+        /// Attach interactively to the window instead of switching existing clients
+        #[arg(long)]
+        attach: bool,
+    },
+    /// Rename a window: `termul window rename <new>` or `termul window rename <old> <new>`
+    Rename {
+        /// Target window name (alternative to passing <old> <new>)
+        #[arg(long)]
+        window: Option<String>,
+        /// New window name (or existing window name if a second positional argument is given)
+        first: String,
+        /// New window name when specifying both <old> and <new>
+        second: Option<String>,
+    },
+    /// Delete a window and close its tabs
+    #[command(alias = "rm")]
+    Delete {
+        /// Window name to delete (defaults to active window)
+        window: Option<String>,
+        /// Force deletion even if the window has pinned tabs
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -117,14 +198,21 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
-        None => run_client(None, true).await,
+        None => {
+            check_nested_session(cli.allow_nested)?;
+            run_client(None, true).await
+        }
         Some(Commands::Attach { window }) => {
+            check_nested_session(cli.allow_nested)?;
             // `termul attach` with no name attaches to default (creating if daemon just booted);
             // `termul attach <name>` requires the named window to already exist.
             let create_if_missing = window.is_none();
             run_client(window, create_if_missing).await
         }
-        Some(Commands::New { window }) => run_client(window, true).await,
+        Some(Commands::New { window }) => {
+            check_nested_session(cli.allow_nested)?;
+            run_client(window, true).await
+        }
         Some(Commands::Daemon) => unreachable!(),
         Some(Commands::Ls) => {
             let Some(snap) = query_status().await? else {
@@ -177,6 +265,61 @@ async fn main() -> Result<()> {
         Some(Commands::Tab(TabArgs {
             cmd: TabCmd::New { title, cmd },
         })) => send_action(CommandAction::NewTab { title, cmd }).await,
+        Some(Commands::Window(WindowArgs { cmd })) => match cmd {
+            WindowCmd::List => {
+                let Some(snap) = query_status().await? else {
+                    println!("No termul server running.");
+                    return Ok(());
+                };
+                for w in &snap.windows {
+                    println!(
+                        "{} {} ({} active tab(s))",
+                        if w.is_current { "*" } else { " " },
+                        w.name,
+                        w.tab_count
+                    );
+                }
+                Ok(())
+            }
+            WindowCmd::New { name, attach } => {
+                send_action(CommandAction::CreateWindow { name: name.clone() }).await?;
+                if attach {
+                    check_nested_session(cli.allow_nested)?;
+                    run_client(Some(name), false).await?;
+                }
+                Ok(())
+            }
+            WindowCmd::Switch { name, attach } => {
+                if attach {
+                    check_nested_session(cli.allow_nested)?;
+                    run_client(Some(name), false).await
+                } else {
+                    send_action(CommandAction::SwitchWindow(name)).await
+                }
+            }
+            WindowCmd::Rename {
+                window,
+                first,
+                second,
+            } => {
+                let (target_win, new_name) = match (window, second) {
+                    (Some(_), Some(_)) => {
+                        anyhow::bail!("cannot combine --window with both <old> and <new>")
+                    }
+                    (Some(w), None) => (Some(w), first),
+                    (None, Some(new_name)) => (Some(first), new_name),
+                    (None, None) => (None, first),
+                };
+                send_action(CommandAction::RenameWindow {
+                    window: target_win,
+                    new_name,
+                })
+                .await
+            }
+            WindowCmd::Delete { window, force } => {
+                send_action(CommandAction::DeleteWindow { window, force }).await
+            }
+        },
         Some(Commands::Split(args)) => {
             let axis = if args.vertical {
                 Axis::Vertical
@@ -217,7 +360,48 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some(Commands::StatusBar { position }) => {
+            send_action(CommandAction::SetTabBarPosition(position.into())).await
+        }
     }
+}
+
+fn is_truthy_env(val: Option<&std::ffi::OsStr>) -> bool {
+    let Some(v) = val else {
+        return false;
+    };
+    let s = v.to_string_lossy();
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && trimmed != "0"
+        && !trimmed.eq_ignore_ascii_case("false")
+        && !trimmed.eq_ignore_ascii_case("no")
+}
+
+fn check_nested_from_env(
+    termul_env: Option<&std::ffi::OsStr>,
+    allow_env: Option<&std::ffi::OsStr>,
+    allow_flag: bool,
+) -> Result<()> {
+    let in_termul = termul_env.is_some_and(|v| {
+        let s = v.to_string_lossy();
+        let trimmed = s.trim();
+        !trimmed.is_empty() && trimmed != "0"
+    });
+    if in_termul && !allow_flag && !is_truthy_env(allow_env) {
+        anyhow::bail!(
+            "Refusing to start a nested termul session inside termul (TERMUL is set). Pass --allow-nested (or set TERMUL_ALLOW_NESTED=1) to override, or use subcommands like 'termul tab new' / 'termul window new'."
+        );
+    }
+    Ok(())
+}
+
+fn check_nested_session(allow_nested: bool) -> Result<()> {
+    check_nested_from_env(
+        std::env::var_os("TERMUL").as_deref(),
+        std::env::var_os("TERMUL_ALLOW_NESTED").as_deref(),
+        allow_nested,
+    )
 }
 
 #[cfg(test)]
@@ -257,5 +441,47 @@ mod tests {
             }
             other => panic!("unexpected parsed command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn nested_termul_blocked_unless_explicitly_allowed() {
+        use std::ffi::OsStr;
+
+        assert!(check_nested_from_env(None, None, false).is_ok());
+        assert!(check_nested_from_env(Some(OsStr::new("")), None, false).is_ok());
+        assert!(check_nested_from_env(Some(OsStr::new("0")), None, false).is_ok());
+
+        let err = check_nested_from_env(Some(OsStr::new("1")), None, false)
+            .expect_err("TERMUL=1 without override should fail");
+        assert!(err.to_string().contains("--allow-nested"));
+        assert!(err.to_string().contains("TERMUL_ALLOW_NESTED=1"));
+
+        assert!(check_nested_from_env(Some(OsStr::new("1")), None, true).is_ok());
+        assert!(
+            check_nested_from_env(Some(OsStr::new("1")), Some(OsStr::new("1")), false).is_ok()
+        );
+        assert!(
+            check_nested_from_env(Some(OsStr::new("1")), Some(OsStr::new("0")), false).is_err()
+        );
+    }
+
+    #[test]
+    fn cli_allow_nested_flag_parses_globally() {
+        let cli = Cli::try_parse_from(["termul", "--allow-nested"]).unwrap();
+        assert!(cli.allow_nested);
+        let attach = Cli::try_parse_from(["termul", "attach", "--allow-nested", "work"]).unwrap();
+        assert!(attach.allow_nested);
+    }
+
+    #[test]
+    fn cli_a_alias_parses_as_attach() {
+        let bare = Cli::try_parse_from(["termul", "a"]).unwrap();
+        assert!(matches!(bare.command, Some(Commands::Attach { window: None })));
+
+        let named = Cli::try_parse_from(["termul", "a", "work"]).unwrap();
+        assert!(matches!(
+            named.command,
+            Some(Commands::Attach { window: Some(ref w) }) if w == "work"
+        ));
     }
 }

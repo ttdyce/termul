@@ -1,9 +1,15 @@
+use crate::Rect;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
 use tracing::warn;
 
 const MAX_DURATION_SECS: u64 = i64::MAX as u64;
+pub const DEFAULT_SIDEBAR_WIDTH: u16 = 24;
+
+fn default_tab_bar_width() -> u16 {
+    DEFAULT_SIDEBAR_WIDTH
+}
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -33,7 +39,10 @@ impl std::error::Error for ConfigError {
 #[serde(default)]
 pub struct Config {
     pub theme: String,
+    #[serde(alias = "status_bar_position")]
     pub tab_bar_position: TabBarPosition,
+    #[serde(default = "default_tab_bar_width", alias = "status_bar_width")]
+    pub tab_bar_width: u16,
     pub nerd_fonts: NerdFontsMode,
     pub keys: KeysConfig,
     pub archive: ArchiveConfig,
@@ -45,7 +54,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             theme: "tokyo-night".to_string(),
-            tab_bar_position: TabBarPosition::Top,
+            tab_bar_position: TabBarPosition::Bottom,
+            tab_bar_width: DEFAULT_SIDEBAR_WIDTH,
             nerd_fonts: NerdFontsMode::Auto,
             keys: KeysConfig::default(),
             archive: ArchiveConfig::default(),
@@ -84,6 +94,51 @@ impl Config {
 pub enum TabBarPosition {
     Top,
     Bottom,
+    Left,
+    Right,
+}
+
+impl TabBarPosition {
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    /// Computes `(bar_rect, content_rect)` for a terminal of `(cols, rows)`.
+    /// Both server (`content_area`) and client (`Renderer`) use this so splits,
+    /// borders, and hit regions stay aligned.
+    pub fn layout_rects(self, cols: u16, rows: u16, sidebar_width: u16) -> (Rect, Rect) {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        match self {
+            Self::Top => {
+                let bar = Rect::new(0, 0, cols, 1);
+                let content_y = 1u16.min(rows.saturating_sub(1));
+                let content = Rect::new(0, content_y, cols, rows.saturating_sub(1).max(1));
+                (bar, content)
+            }
+            Self::Bottom => {
+                let bar_y = rows.saturating_sub(1);
+                let bar = Rect::new(0, bar_y, cols, 1);
+                let content = Rect::new(0, 0, cols, rows.saturating_sub(1).max(1));
+                (bar, content)
+            }
+            Self::Left => {
+                let max_bar = cols.saturating_sub(1).min(cols / 2);
+                let bw = sidebar_width.clamp(8, 48).min(max_bar);
+                let bar = Rect::new(0, 0, bw, rows);
+                let content = Rect::new(bw, 0, cols.saturating_sub(bw).max(1), rows);
+                (bar, content)
+            }
+            Self::Right => {
+                let max_bar = cols.saturating_sub(1).min(cols / 2);
+                let bw = sidebar_width.clamp(8, 48).min(max_bar);
+                let content_w = cols.saturating_sub(bw).max(1);
+                let bar = Rect::new(content_w, 0, cols.saturating_sub(content_w), rows);
+                let content = Rect::new(0, 0, content_w, rows);
+                (bar, content)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +218,10 @@ pub struct KeysConfig {
     pub quick_switcher: String,
     pub command_palette: String,
     pub search: String,
+    pub prev_tab: String,
+    pub next_tab: String,
+    pub prev_window: String,
+    pub next_window: String,
 }
 
 impl Default for KeysConfig {
@@ -172,6 +231,10 @@ impl Default for KeysConfig {
             quick_switcher: "cmd+p".to_string(),
             command_palette: "shift+cmd+p".to_string(),
             search: "cmd+f".to_string(),
+            prev_tab: "shift+left".to_string(),
+            next_tab: "shift+right".to_string(),
+            prev_window: "ctrl+shift+left".to_string(),
+            next_window: "ctrl+shift+right".to_string(),
         }
     }
 }
@@ -306,7 +369,8 @@ mod tests {
     fn defaults_and_duration_parsing() {
         let cfg = Config::default();
         assert_eq!(cfg.theme, "tokyo-night");
-        assert_eq!(cfg.tab_bar_position, TabBarPosition::Top);
+        assert_eq!(cfg.tab_bar_position, TabBarPosition::Bottom);
+        assert_eq!(cfg.tab_bar_width, DEFAULT_SIDEBAR_WIDTH);
         assert_eq!(cfg.archive.idle_timeout_secs(), 7200);
         assert_eq!(cfg.archive.retention_secs(), Some(14 * 86400));
         assert_eq!(cfg.ssh.styles.len(), 2);
@@ -314,7 +378,7 @@ mod tests {
         let partial: Config = toml::from_str(
             r#"
 theme = "catppuccin-mocha"
-tab_bar_position = "bottom"
+tab_bar_position = "top"
 
 [archive]
 idle_timeout = "30m"
@@ -323,10 +387,59 @@ retention = "never"
         )
         .unwrap();
         assert_eq!(partial.theme, "catppuccin-mocha");
-        assert_eq!(partial.tab_bar_position, TabBarPosition::Bottom);
+        assert_eq!(partial.tab_bar_position, TabBarPosition::Top);
         assert_eq!(partial.archive.idle_timeout_secs(), 1800);
         assert_eq!(partial.archive.retention_secs(), None);
         assert_eq!(partial.archive.scrollback_lines, 10_000);
+
+        let alias_cfg: Config = toml::from_str(
+            r#"
+status_bar_position = "left"
+status_bar_width = 20
+"#,
+        )
+        .unwrap();
+        assert_eq!(alias_cfg.tab_bar_position, TabBarPosition::Left);
+        assert_eq!(alias_cfg.tab_bar_width, 20);
+
+        let right_cfg: Config = toml::from_str("tab_bar_position = \"right\"\n").unwrap();
+        assert_eq!(right_cfg.tab_bar_position, TabBarPosition::Right);
+    }
+
+    #[test]
+    fn tab_bar_layout_rects_cover_all_positions_and_tiny_screens() {
+        assert_eq!(
+            TabBarPosition::Top.layout_rects(100, 30, 24),
+            (Rect::new(0, 0, 100, 1), Rect::new(0, 1, 100, 29))
+        );
+        assert_eq!(
+            TabBarPosition::Bottom.layout_rects(100, 30, 24),
+            (Rect::new(0, 29, 100, 1), Rect::new(0, 0, 100, 29))
+        );
+        assert_eq!(
+            TabBarPosition::Left.layout_rects(100, 30, 24),
+            (Rect::new(0, 0, 24, 30), Rect::new(24, 0, 76, 30))
+        );
+        assert_eq!(
+            TabBarPosition::Right.layout_rects(100, 30, 24),
+            (Rect::new(76, 0, 24, 30), Rect::new(0, 0, 76, 30))
+        );
+
+        // Tiny terminal guarantees non-zero content rect and no underflow
+        for pos in [
+            TabBarPosition::Top,
+            TabBarPosition::Bottom,
+            TabBarPosition::Left,
+            TabBarPosition::Right,
+        ] {
+            let (_bar, content) = pos.layout_rects(1, 1, 24);
+            assert_eq!(content.width, 1);
+            assert_eq!(content.height, 1);
+
+            let (bar10, content10) = pos.layout_rects(10, 5, 24);
+            assert!(content10.width >= 1 && content10.height >= 1);
+            assert!(bar10.right() <= 10 && bar10.bottom() <= 5);
+        }
     }
 
     #[test]

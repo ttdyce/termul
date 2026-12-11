@@ -1,6 +1,6 @@
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
-use termul_core::{now_unix_secs, Axis, FavoriteId, SplitId, TabId};
+use termul_core::{now_unix_secs, Axis, FavoriteId, SplitId, TabBarPosition, TabId, WindowId};
 use termul_proto::{CommandAction, SearchHit, UiSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -8,6 +8,10 @@ pub enum PromptKind {
     RenameTab(TabId),
     SaveFavorite(TabId),
     CreateWindow,
+    RenameWindow {
+        id: WindowId,
+        current_name: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +42,7 @@ pub struct PaletteEntry {
 pub enum PaletteAction {
     Command(CommandAction),
     FocusRelativeTab(isize),
+    FocusRelativeWindow(isize),
     OpenOverlay(OverlayTrigger),
     CloseWithGuard,
     Detach,
@@ -50,6 +55,9 @@ pub enum OverlayTrigger {
     ArchiveDrawer,
     ScrollbackSearch,
     WindowSwitcher,
+    CreateWindow,
+    RenameCurrentWindow,
+    DeleteCurrentWindow,
     RenameCurrentTab,
     SaveCurrentFavorite,
 }
@@ -84,6 +92,10 @@ pub enum OverlayState {
         input: String,
     },
     PinnedCloseConfirm,
+    DeleteWindowConfirm {
+        window_id: WindowId,
+        window_name: String,
+    },
 }
 
 impl OverlayState {
@@ -104,12 +116,12 @@ pub fn all_palette_entries() -> Vec<PaletteEntry> {
         },
         PaletteEntry {
             name: "Next Tab",
-            shortcut: "Ctrl+Space ]",
+            shortcut: "Shift+Right / Ctrl+Space ]",
             action: PaletteAction::FocusRelativeTab(1),
         },
         PaletteEntry {
             name: "Previous Tab",
-            shortcut: "Ctrl+Space [",
+            shortcut: "Shift+Left / Ctrl+Space [",
             action: PaletteAction::FocusRelativeTab(-1),
         },
         PaletteEntry {
@@ -173,6 +185,31 @@ pub fn all_palette_entries() -> Vec<PaletteEntry> {
             action: PaletteAction::OpenOverlay(OverlayTrigger::WindowSwitcher),
         },
         PaletteEntry {
+            name: "Next Window",
+            shortcut: "Ctrl+Shift+Right / Ctrl+Space )",
+            action: PaletteAction::FocusRelativeWindow(1),
+        },
+        PaletteEntry {
+            name: "Previous Window",
+            shortcut: "Ctrl+Shift+Left / Ctrl+Space (",
+            action: PaletteAction::FocusRelativeWindow(-1),
+        },
+        PaletteEntry {
+            name: "Create New Window",
+            shortcut: "Ctrl+Space W",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::CreateWindow),
+        },
+        PaletteEntry {
+            name: "Rename Current Window",
+            shortcut: "Ctrl+Space R",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::RenameCurrentWindow),
+        },
+        PaletteEntry {
+            name: "Delete Current Window",
+            shortcut: "Ctrl+Space X",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::DeleteCurrentWindow),
+        },
+        PaletteEntry {
             name: "Detach Client",
             shortcut: "Ctrl+Space d",
             action: PaletteAction::Detach,
@@ -181,6 +218,26 @@ pub fn all_palette_entries() -> Vec<PaletteEntry> {
             name: "Reload Config",
             shortcut: "",
             action: PaletteAction::Command(CommandAction::ReloadConfig),
+        },
+        PaletteEntry {
+            name: "Status Bar: Bottom",
+            shortcut: "",
+            action: PaletteAction::Command(CommandAction::SetTabBarPosition(TabBarPosition::Bottom)),
+        },
+        PaletteEntry {
+            name: "Status Bar: Top",
+            shortcut: "",
+            action: PaletteAction::Command(CommandAction::SetTabBarPosition(TabBarPosition::Top)),
+        },
+        PaletteEntry {
+            name: "Status Bar: Left",
+            shortcut: "",
+            action: PaletteAction::Command(CommandAction::SetTabBarPosition(TabBarPosition::Left)),
+        },
+        PaletteEntry {
+            name: "Status Bar: Right",
+            shortcut: "",
+            action: PaletteAction::Command(CommandAction::SetTabBarPosition(TabBarPosition::Right)),
         },
         PaletteEntry {
             name: "Kill Daemon Server",

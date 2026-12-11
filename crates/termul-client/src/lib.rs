@@ -2,6 +2,7 @@ pub mod input;
 pub mod overlays;
 pub mod renderer;
 pub mod terminal;
+mod ui_kit;
 
 use crate::input::{InputController, InputOutcome};
 use crate::overlays::OverlayState;
@@ -415,7 +416,8 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                         }
                     }
                     Event::Mouse(mev) => {
-                        match input.handle_mouse(mev, snapshot.as_ref(), &hits) {
+                        match input.handle_mouse(mev, snapshot.as_ref(), &hits, &renderer.split_grids)
+                        {
                             InputOutcome::None => {}
                             InputOutcome::Redraw => {
                                 dirty_render = true;

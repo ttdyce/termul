@@ -294,6 +294,10 @@ pub async fn run_daemon() -> Result<()> {
                     }
                     DaemonEvent::PtyExited { split_id, pty_id } => {
                         state.handle_pty_exited(&split_id, pty_id).await;
+                        if state.shutdown_requested {
+                            info!("last window closed; shutting down daemon");
+                            break;
+                        }
                     }
                     DaemonEvent::InspectionResult { split_id, pty_id, inspection } => {
                         state.apply_inspection_result(&split_id, pty_id, inspection).await;
@@ -362,6 +366,8 @@ pub async fn run_daemon() -> Result<()> {
     }
 
     drop(listener);
+    // Give writer tasks a brief window to flush queued `ServerMsg::Detached` / `ActionAck` frames.
+    tokio::time::sleep(Duration::from_millis(15)).await;
     state.checkpoint_all_scrollbacks();
     state.sighup_all_ptys();
     let _ = std::fs::remove_file(&sock);

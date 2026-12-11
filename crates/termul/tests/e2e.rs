@@ -1300,3 +1300,175 @@ async fn m9_cli_oneshot_no_resize_and_sigterm_terminal_restore() {
         "expected DisableMouseCapture on SIGTERM"
     );
 }
+
+#[tokio::test]
+async fn nested_termul_guard_and_window_crud_cli() {
+    let h = DaemonHarness::new(None);
+    let _c = h.connect(100, 30).await;
+
+    // 1. Inside a termul split (`TERMUL=1`), interactive launch is blocked by default.
+    let nested_err = Command::new(bin_path())
+        .env("TERMUL", "1")
+        .env("TERMUL_SOCKET", &h.sock)
+        .env("TERMUL_DB", &h.db)
+        .env("TERMUL_CONFIG", &h.cfg)
+        .output()
+        .unwrap();
+    assert!(!nested_err.status.success(), "nested termul must fail");
+    let stderr = String::from_utf8_lossy(&nested_err.stderr);
+    assert!(
+        stderr.contains("--allow-nested"),
+        "expected --allow-nested hint in stderr, got: {stderr}"
+    );
+
+    // 2. Non-interactive CLI subcommands (including window CRUD) MUST work with `TERMUL=1`.
+    let run_cli = |args: &[&str]| {
+        Command::new(bin_path())
+            .args(args)
+            .env("TERMUL", "1")
+            .env("TERMUL_SOCKET", &h.sock)
+            .env("TERMUL_DB", &h.db)
+            .env("TERMUL_CONFIG", &h.cfg)
+            .output()
+            .unwrap()
+    };
+
+    let out_new = run_cli(&["window", "new", "work"]);
+    assert!(
+        out_new.status.success(),
+        "window new failed: {}",
+        String::from_utf8_lossy(&out_new.stderr)
+    );
+
+    let out_list = run_cli(&["window", "list"]);
+    assert!(out_list.status.success());
+    let list_str = String::from_utf8_lossy(&out_list.stdout);
+    assert!(list_str.contains("main"));
+    assert!(list_str.contains("work"));
+
+    let out_rename = run_cli(&["window", "rename", "work", "dev"]);
+    assert!(
+        out_rename.status.success(),
+        "window rename failed: {}",
+        String::from_utf8_lossy(&out_rename.stderr)
+    );
+
+    let out_switch = run_cli(&["window", "switch", "dev"]);
+    assert!(
+        out_switch.status.success(),
+        "window switch failed: {}",
+        String::from_utf8_lossy(&out_switch.stderr)
+    );
+
+    let out_list2 = run_cli(&["window", "list"]);
+    assert!(out_list2.status.success());
+    let list_str2 = String::from_utf8_lossy(&out_list2.stdout);
+    assert!(list_str2.contains("* dev"));
+
+    let out_del = run_cli(&["window", "delete", "dev"]);
+    assert!(
+        out_del.status.success(),
+        "window delete failed: {}",
+        String::from_utf8_lossy(&out_del.stderr)
+    );
+
+    let out_list3 = run_cli(&["window", "list"]);
+    let list_str3 = String::from_utf8_lossy(&out_list3.stdout);
+    assert!(list_str3.contains("main"));
+    assert!(!list_str3.contains("dev"));
+
+    // Deleting the last remaining window ("main") must fail cleanly.
+    let out_del_last = run_cli(&["window", "delete", "main"]);
+    assert!(!out_del_last.status.success());
+}
+
+#[tokio::test]
+async fn quit_last_session_closes_window_and_status_bar_four_positions() {
+    use termul_core::Rect;
+
+    let mut h = DaemonHarness::new(None);
+    let mut c = h.connect(100, 30).await;
+
+    // 1. Default status bar is Bottom: content starts at y=0, height=29
+    assert_eq!(c.snapshot.as_ref().unwrap().splits[0].rect, Rect::new(0, 0, 100, 29));
+
+    // 2. CLI `termul status-bar left|right|top|bottom` dynamically repositions splits
+    for (arg, expected_rect) in [
+        ("left", Rect::new(24, 0, 76, 30)),
+        ("right", Rect::new(0, 0, 76, 30)),
+        ("top", Rect::new(0, 1, 100, 29)),
+        ("bottom", Rect::new(0, 0, 100, 29)),
+    ] {
+        let out = Command::new(bin_path())
+            .args(["status-bar", arg])
+            .env("TERMUL_SOCKET", &h.sock)
+            .env("TERMUL_DB", &h.db)
+            .env("TERMUL_CONFIG", &h.cfg)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "status-bar {arg} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        c.wait_until(Duration::from_secs(2), |cl| {
+            cl.snapshot
+                .as_ref()
+                .is_some_and(|s| s.splits.first().is_some_and(|sp| sp.rect == expected_rect))
+        })
+        .await;
+    }
+
+    // 3. Create second window "second", exit its last shell -> closes "second" & migrates back to "main"
+    c.send(ClientMsg::Action(CommandAction::CreateWindow {
+        name: "second".into(),
+    }))
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.window_name == "second" && s.windows.len() == 2)
+    })
+    .await;
+
+    let sid_second = c.snapshot.as_ref().unwrap().focused_split.clone();
+    c.send(ClientMsg::InputBytes {
+        split_id: sid_second,
+        bytes: b"exit\n".to_vec(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.window_name == "main" && s.windows.len() == 1)
+    })
+    .await;
+
+    // 4. Exit last shell of the final remaining window ("main") -> client receives Detached & daemon exits
+    let sid_main = c.snapshot.as_ref().unwrap().focused_split.clone();
+    c.send(ClientMsg::InputBytes {
+        split_id: sid_main,
+        bytes: b"exit\n".to_vec(),
+    })
+    .await;
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut detached = false;
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(100), c.rx.recv()).await {
+            Ok(Some(ServerMsg::Detached)) => {
+                detached = true;
+                break;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => {
+                if !h.sock.exists() {
+                    detached = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(detached, "exiting last shell in last window must detach client");
+    h.stop_daemon_wait();
+}

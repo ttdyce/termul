@@ -2,19 +2,52 @@ use crate::overlays::{
     filter_archived_tabs, filter_palette_entries, filter_quick_items, OverlayState, OverlayTrigger,
     PaletteAction, PromptKind, QuickItemKind,
 };
-use crate::renderer::{HitRegions, SelectionOverlay};
+use crate::renderer::{HitRegions, SelectionOverlay, SplitGrid};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use termul_core::{Axis, BorderSegment, Config, Direction, Rect, SplitId, TabId};
-use termul_proto::{ClientMsg, CommandAction, MouseMode, UiSnapshot};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use termul_core::{Axis, BorderSegment, Config, Direction, Rect, SplitId, TabId, WindowId};
+use termul_proto::{ClientMsg, CommandAction, MouseMode, UiSnapshot, FLAG_WIDE_CHAR_SPACER};
+
+const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(450);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionMode {
+    Char,
+    Word,
+    Line,
+}
+
+#[derive(Debug, Clone)]
+pub struct TextSelection {
+    pub split_id: SplitId,
+    pub rect: Rect,
+    pub mode: SelectionMode,
+    pub anchor_start: (u16, u16),
+    pub anchor_end: (u16, u16),
+    pub start: (u16, u16),
+    pub end: (u16, u16),
+    pub active_drag: bool,
+}
+
+#[derive(Debug, Clone)]
+struct LastClick {
+    at: Instant,
+    split_id: SplitId,
+    col: u16,
+    row: u16,
+    count: u8,
+}
 
 #[derive(Debug, Default)]
 pub struct MouseDragState {
     pub dragging_border: Option<BorderSegment>,
     pub dragging_tab: Option<TabId>,
-    pub selecting: Option<(SplitId, Rect, u16, u16, u16, u16)>,
+    pub selecting: Option<TextSelection>,
     pub mouse_capture: Option<(SplitId, Rect, MouseMode)>,
+    last_click: Option<LastClick>,
 }
 
 impl MouseDragState {
@@ -23,19 +56,20 @@ impl MouseDragState {
         self.dragging_tab = None;
         self.selecting = None;
         self.mouse_capture = None;
+        self.last_click = None;
     }
 
     pub fn selection_overlay(&self) -> Option<SelectionOverlay> {
-        let (sid, _rect, sc, sr, ec, er) = self.selecting.as_ref()?;
-        if (sc, sr) == (ec, er) {
+        let sel = self.selecting.as_ref()?;
+        if sel.mode == SelectionMode::Char && sel.start == sel.end {
             return None;
         }
         Some(SelectionOverlay {
-            split_id: sid.clone(),
-            start_col: *sc,
-            start_row: *sr,
-            end_col: *ec,
-            end_row: *er,
+            split_id: sel.split_id.clone(),
+            start_col: sel.start.0,
+            start_row: sel.start.1,
+            end_col: sel.end.0,
+            end_row: sel.end.1,
         })
     }
 }
@@ -135,12 +169,24 @@ pub fn parse_key_combo(spec: &str) -> Option<KeyCombo> {
     Some(KeyCombo::new(modifiers, code))
 }
 
+fn resolve_optional_combo(spec: &str, default: KeyCombo) -> Option<KeyCombo> {
+    if spec.trim().is_empty() {
+        None
+    } else {
+        Some(parse_key_combo(spec).unwrap_or(default))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedKeys {
     pub prefix: KeyCombo,
     pub quick_switcher: KeyCombo,
     pub command_palette: KeyCombo,
     pub search: KeyCombo,
+    pub prev_tab: Option<KeyCombo>,
+    pub next_tab: Option<KeyCombo>,
+    pub prev_window: Option<KeyCombo>,
+    pub next_window: Option<KeyCombo>,
 }
 
 impl Default for ResolvedKeys {
@@ -161,6 +207,22 @@ impl ResolvedKeys {
             }),
             search: parse_key_combo(&config.keys.search)
                 .unwrap_or_else(|| KeyCombo::new(KeyModifiers::SUPER, KeyCode::Char('f'))),
+            prev_tab: resolve_optional_combo(
+                &config.keys.prev_tab,
+                KeyCombo::new(KeyModifiers::SHIFT, KeyCode::Left),
+            ),
+            next_tab: resolve_optional_combo(
+                &config.keys.next_tab,
+                KeyCombo::new(KeyModifiers::SHIFT, KeyCode::Right),
+            ),
+            prev_window: resolve_optional_combo(
+                &config.keys.prev_window,
+                KeyCombo::new(KeyModifiers::CONTROL | KeyModifiers::SHIFT, KeyCode::Left),
+            ),
+            next_window: resolve_optional_combo(
+                &config.keys.next_window,
+                KeyCombo::new(KeyModifiers::CONTROL | KeyModifiers::SHIFT, KeyCode::Right),
+            ),
         }
     }
 }
@@ -231,13 +293,16 @@ impl InputController {
                         query: query.clone(),
                     });
                 }
-                OverlayState::None | OverlayState::PinnedCloseConfirm => {
+                OverlayState::None
+                | OverlayState::PinnedCloseConfirm
+                | OverlayState::DeleteWindowConfirm { .. } => {
                     return InputOutcome::None;
                 }
             }
         }
         if let Some(s) = snap {
             if !s.focused_split.as_str().is_empty() {
+                self.mouse.selecting = None;
                 return InputOutcome::Send(ClientMsg::Paste {
                     split_id: s.focused_split.clone(),
                     text,
@@ -251,6 +316,7 @@ impl InputController {
         if key.kind == KeyEventKind::Release || matches!(key.code, KeyCode::Modifier(_)) {
             return InputOutcome::None;
         }
+        self.mouse.selecting = None;
 
         // 1. If an overlay is open, route keys to it.
         if self.overlay.is_open() {
@@ -288,6 +354,22 @@ impl InputController {
                 });
                 return InputOutcome::Redraw;
             }
+        }
+        if self.keys.prev_window.as_ref().is_some_and(|k| k.matches(&key)) {
+            self.prefix_active = false;
+            return focus_relative_window(snap, -1);
+        }
+        if self.keys.next_window.as_ref().is_some_and(|k| k.matches(&key)) {
+            self.prefix_active = false;
+            return focus_relative_window(snap, 1);
+        }
+        if self.keys.prev_tab.as_ref().is_some_and(|k| k.matches(&key)) {
+            self.prefix_active = false;
+            return focus_relative_tab(snap, -1);
+        }
+        if self.keys.next_tab.as_ref().is_some_and(|k| k.matches(&key)) {
+            self.prefix_active = false;
+            return focus_relative_tab(snap, 1);
         }
 
         // 3. Universal prefix chord (default Ctrl+Space) — checked before hardcoded Cmd+T
@@ -461,6 +543,28 @@ impl InputController {
                 });
                 InputOutcome::Redraw
             }
+            KeyCode::Char('W') => {
+                self.set_overlay(OverlayState::TextPrompt {
+                    kind: PromptKind::CreateWindow,
+                    input: String::new(),
+                });
+                InputOutcome::Redraw
+            }
+            KeyCode::Char('R') => {
+                if let Some(win) = snap.and_then(|s| s.windows.iter().find(|w| w.is_current)) {
+                    self.set_overlay(OverlayState::TextPrompt {
+                        kind: PromptKind::RenameWindow {
+                            id: win.id.clone(),
+                            current_name: win.name.clone(),
+                        },
+                        input: win.name.clone(),
+                    });
+                }
+                InputOutcome::Redraw
+            }
+            KeyCode::Char('X') => self.trigger_delete_current_window(snap),
+            KeyCode::Char(')') => focus_relative_window(snap, 1),
+            KeyCode::Char('(') => focus_relative_window(snap, -1),
             KeyCode::Char('r') => {
                 if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.active_tab.as_str().is_empty()) {
                     self.set_overlay(OverlayState::TextPrompt {
@@ -492,6 +596,35 @@ impl InputController {
             KeyCode::Char('d') => InputOutcome::Detach,
             _ => InputOutcome::Redraw,
         }
+    }
+
+    fn trigger_delete_window(
+        &mut self,
+        window_id: WindowId,
+        window_name: String,
+        snap: &UiSnapshot,
+    ) -> InputOutcome {
+        if snap.windows.len() <= 1 {
+            return InputOutcome::Send(ClientMsg::Action(CommandAction::DeleteWindow {
+                window: Some(window_id.as_str().to_string()),
+                force: false,
+            }));
+        }
+        self.set_overlay(OverlayState::DeleteWindowConfirm {
+            window_id,
+            window_name,
+        });
+        InputOutcome::Redraw
+    }
+
+    fn trigger_delete_current_window(&mut self, snap: Option<&UiSnapshot>) -> InputOutcome {
+        let Some(s) = snap else {
+            return InputOutcome::Redraw;
+        };
+        if let Some(win) = s.windows.iter().find(|w| w.is_current) {
+            return self.trigger_delete_window(win.id.clone(), win.name.clone(), s);
+        }
+        InputOutcome::Redraw
     }
 
     fn trigger_close_with_guard(&mut self, snap: Option<&UiSnapshot>) -> InputOutcome {
@@ -533,6 +666,25 @@ impl InputController {
                     InputOutcome::None
                 }
             },
+            OverlayState::DeleteWindowConfirm {
+                window_id,
+                window_name,
+            } => match key.code {
+                KeyCode::Enter | KeyCode::Char('y' | 'Y') if is_plain_text_mod => InputOutcome::Send(
+                    ClientMsg::Action(CommandAction::DeleteWindow {
+                        window: Some(window_id.as_str().to_string()),
+                        force: true,
+                    }),
+                ),
+                KeyCode::Char('n' | 'N') if is_plain_text_mod => InputOutcome::Redraw,
+                _ => {
+                    self.overlay = OverlayState::DeleteWindowConfirm {
+                        window_id,
+                        window_name,
+                    };
+                    InputOutcome::None
+                }
+            },
             OverlayState::TextPrompt { kind, mut input } => match key.code {
                 KeyCode::Enter => {
                     let trimmed = input.trim();
@@ -566,7 +718,25 @@ impl InputController {
                                 InputOutcome::Redraw
                             } else {
                                 InputOutcome::Send(ClientMsg::Action(
-                                    CommandAction::SwitchOrCreateWindow(trimmed.to_string()),
+                                    CommandAction::CreateWindow {
+                                        name: trimmed.to_string(),
+                                    },
+                                ))
+                            }
+                        }
+                        PromptKind::RenameWindow { id, current_name } => {
+                            if trimmed.is_empty() {
+                                self.overlay = OverlayState::TextPrompt {
+                                    kind: PromptKind::RenameWindow { id, current_name },
+                                    input,
+                                };
+                                InputOutcome::Redraw
+                            } else {
+                                InputOutcome::Send(ClientMsg::Action(
+                                    CommandAction::RenameWindow {
+                                        window: Some(id.as_str().to_string()),
+                                        new_name: trimmed.to_string(),
+                                    },
                                 ))
                             }
                         }
@@ -675,14 +845,16 @@ impl InputController {
                                 PaletteAction::FocusRelativeTab(delta) => {
                                     focus_relative_tab(snap, *delta)
                                 }
+                                PaletteAction::FocusRelativeWindow(delta) => {
+                                    focus_relative_window(snap, *delta)
+                                }
                                 PaletteAction::CloseWithGuard => {
                                     self.trigger_close_with_guard(snap)
                                 }
                                 PaletteAction::Detach => InputOutcome::Detach,
                                 PaletteAction::Shutdown => InputOutcome::Shutdown,
                                 PaletteAction::OpenOverlay(trigger) => {
-                                    self.open_trigger(*trigger, snap);
-                                    InputOutcome::Redraw
+                                    self.open_trigger(*trigger, snap)
                                 }
                             }
                         } else {
@@ -822,6 +994,41 @@ impl InputController {
                         InputOutcome::Send(ClientMsg::Action(CommandAction::SwitchOrCreateWindow(
                             name,
                         )))
+                    }
+                    KeyCode::Char('n' | 'N') if key.modifiers == KeyModifiers::CONTROL => {
+                        self.set_overlay(OverlayState::TextPrompt {
+                            kind: PromptKind::CreateWindow,
+                            input: query,
+                        });
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Char('r' | 'R') if key.modifiers == KeyModifiers::CONTROL => {
+                        if let Some(w) = filtered.get(selected) {
+                            let wid = w.id.clone();
+                            let wname = w.name.clone();
+                            self.set_overlay(OverlayState::TextPrompt {
+                                kind: PromptKind::RenameWindow {
+                                    id: wid,
+                                    current_name: wname.clone(),
+                                },
+                                input: wname,
+                            });
+                        } else {
+                            self.overlay = OverlayState::WindowSwitcher { query, selected };
+                        }
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Delete | KeyCode::Char('d' | 'D')
+                        if key.code == KeyCode::Delete || key.modifiers == KeyModifiers::CONTROL =>
+                    {
+                        if let Some(w) = filtered.get(selected) {
+                            let wid = w.id.clone();
+                            let wname = w.name.clone();
+                            self.trigger_delete_window(wid, wname, s)
+                        } else {
+                            self.overlay = OverlayState::WindowSwitcher { query, selected };
+                            InputOutcome::Redraw
+                        }
                     }
                     KeyCode::Backspace => {
                         query.pop();
@@ -975,19 +1182,21 @@ impl InputController {
         }
     }
 
-    fn open_trigger(&mut self, trigger: OverlayTrigger, snap: Option<&UiSnapshot>) {
+    fn open_trigger(&mut self, trigger: OverlayTrigger, snap: Option<&UiSnapshot>) -> InputOutcome {
         match trigger {
             OverlayTrigger::QuickSwitcher => {
                 self.set_overlay(OverlayState::QuickSwitcher {
                     query: String::new(),
                     selected: 0,
                 });
+                InputOutcome::Redraw
             }
             OverlayTrigger::ArchiveDrawer => {
                 self.set_overlay(OverlayState::ArchiveDrawer {
                     query: String::new(),
                     selected: 0,
                 });
+                InputOutcome::Redraw
             }
             OverlayTrigger::ScrollbackSearch => {
                 if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.focused_split.as_str().is_empty()) {
@@ -998,13 +1207,35 @@ impl InputController {
                         selected: 0,
                     });
                 }
+                InputOutcome::Redraw
             }
             OverlayTrigger::WindowSwitcher => {
                 self.set_overlay(OverlayState::WindowSwitcher {
                     query: String::new(),
                     selected: 0,
                 });
+                InputOutcome::Redraw
             }
+            OverlayTrigger::CreateWindow => {
+                self.set_overlay(OverlayState::TextPrompt {
+                    kind: PromptKind::CreateWindow,
+                    input: String::new(),
+                });
+                InputOutcome::Redraw
+            }
+            OverlayTrigger::RenameCurrentWindow => {
+                if let Some(win) = snap.and_then(|s| s.windows.iter().find(|w| w.is_current)) {
+                    self.set_overlay(OverlayState::TextPrompt {
+                        kind: PromptKind::RenameWindow {
+                            id: win.id.clone(),
+                            current_name: win.name.clone(),
+                        },
+                        input: win.name.clone(),
+                    });
+                }
+                InputOutcome::Redraw
+            }
+            OverlayTrigger::DeleteCurrentWindow => self.trigger_delete_current_window(snap),
             OverlayTrigger::RenameCurrentTab => {
                 if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.active_tab.as_str().is_empty()) {
                     self.set_overlay(OverlayState::TextPrompt {
@@ -1012,6 +1243,7 @@ impl InputController {
                         input: String::new(),
                     });
                 }
+                InputOutcome::Redraw
             }
             OverlayTrigger::SaveCurrentFavorite => {
                 if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.active_tab.as_str().is_empty()) {
@@ -1020,6 +1252,7 @@ impl InputController {
                         input: String::new(),
                     });
                 }
+                InputOutcome::Redraw
             }
         }
     }
@@ -1029,6 +1262,18 @@ impl InputController {
         ev: MouseEvent,
         snap: Option<&UiSnapshot>,
         hits: &HitRegions,
+        grids: &HashMap<SplitId, SplitGrid>,
+    ) -> InputOutcome {
+        self.handle_mouse_at(ev, snap, hits, grids, Instant::now())
+    }
+
+    pub fn handle_mouse_at(
+        &mut self,
+        ev: MouseEvent,
+        snap: Option<&UiSnapshot>,
+        hits: &HitRegions,
+        grids: &HashMap<SplitId, SplitGrid>,
+        now: Instant,
     ) -> InputOutcome {
         if self.overlay.is_open() {
             self.mouse.clear();
@@ -1041,27 +1286,31 @@ impl InputController {
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.mouse.mouse_capture = None;
-                if ev.row == hits.tab_bar_y {
-                    if let Some((xs, xe)) = hits.archive_badge_rect {
-                        if ev.column >= xs && ev.column < xe {
-                            self.set_overlay(OverlayState::ArchiveDrawer {
-                                query: String::new(),
-                                selected: 0,
-                            });
-                            return InputOutcome::Redraw;
-                        }
+                self.mouse.selecting = None;
+                if hits.tab_bar_rect.contains(ev.column, ev.row) {
+                    self.mouse.last_click = None;
+                    if hits
+                        .archive_badge_rect
+                        .is_some_and(|r| r.contains(ev.column, ev.row))
+                    {
+                        self.set_overlay(OverlayState::ArchiveDrawer {
+                            query: String::new(),
+                            selected: 0,
+                        });
+                        return InputOutcome::Redraw;
                     }
-                    if let Some((xs, xe)) = hits.favorite_badge_rect {
-                        if ev.column >= xs && ev.column < xe {
-                            self.set_overlay(OverlayState::QuickSwitcher {
-                                query: String::new(),
-                                selected: 0,
-                            });
-                            return InputOutcome::Redraw;
-                        }
+                    if hits
+                        .favorite_badge_rect
+                        .is_some_and(|r| r.contains(ev.column, ev.row))
+                    {
+                        self.set_overlay(OverlayState::QuickSwitcher {
+                            query: String::new(),
+                            selected: 0,
+                        });
+                        return InputOutcome::Redraw;
                     }
-                    for (tid, xs, xe) in &hits.tab_rects {
-                        if ev.column >= *xs && ev.column < *xe {
+                    for (tid, rect) in &hits.tab_rects {
+                        if rect.contains(ev.column, ev.row) {
                             self.mouse.dragging_tab = Some(tid.clone());
                             return InputOutcome::Send(ClientMsg::Action(
                                 CommandAction::FocusTab(tid.clone()),
@@ -1073,6 +1322,7 @@ impl InputController {
 
                 // Check split border hit first.
                 if let Some(border) = s.borders.iter().find(|b| b.contains(ev.column, ev.row)) {
+                    self.mouse.last_click = None;
                     self.mouse.dragging_border = Some(border.clone());
                     return InputOutcome::None;
                 }
@@ -1082,6 +1332,7 @@ impl InputController {
                     if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row))
                     {
                         if split.mouse_mode != MouseMode::None {
+                            self.mouse.last_click = None;
                             let lc = ev.column - split.rect.x;
                             let lr = ev.row - split.rect.y;
                             if let Some(bytes) =
@@ -1107,16 +1358,62 @@ impl InputController {
                     }
                 }
 
-                // Otherwise focus split & start text selection.
+                // Otherwise focus split & start text selection (1x char, 2x word, 3x line).
                 if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row))
                 {
                     let lx = ev.column - split.rect.x;
                     let ly = ev.row - split.rect.y;
-                    self.mouse.selecting = Some((split.id.clone(), split.rect, lx, ly, lx, ly));
+                    let count = match self.mouse.last_click.as_ref() {
+                        Some(prev)
+                            if prev.split_id == split.id
+                                && prev.row == ly
+                                && prev.col.abs_diff(lx) <= 1
+                                && now.saturating_duration_since(prev.at)
+                                    <= MULTI_CLICK_WINDOW =>
+                        {
+                            (prev.count % 3) + 1
+                        }
+                        _ => 1,
+                    };
+                    self.mouse.last_click = Some(LastClick {
+                        at: now,
+                        split_id: split.id.clone(),
+                        col: lx,
+                        row: ly,
+                        count,
+                    });
+
+                    let grid = grids.get(&split.id);
+                    let (mode, anchor_start, anchor_end) = match count {
+                        2 => {
+                            let (ws, we) = word_bounds_at(grid, split.rect, lx, ly);
+                            (SelectionMode::Word, (ws, ly), (we, ly))
+                        }
+                        3 => {
+                            let (ls, le) = line_bounds_at(grid, split.rect);
+                            (SelectionMode::Line, (ls, ly), (le, ly))
+                        }
+                        _ => (SelectionMode::Char, (lx, ly), (lx, ly)),
+                    };
+
+                    self.mouse.selecting = Some(TextSelection {
+                        split_id: split.id.clone(),
+                        rect: split.rect,
+                        mode,
+                        anchor_start,
+                        anchor_end,
+                        start: anchor_start,
+                        end: anchor_end,
+                        active_drag: true,
+                    });
+
                     if !split.focused {
                         return InputOutcome::Send(ClientMsg::Action(CommandAction::FocusSplit(
                             split.id.clone(),
                         )));
+                    }
+                    if mode != SelectionMode::Char {
+                        return InputOutcome::Redraw;
                     }
                 }
                 InputOutcome::None
@@ -1164,15 +1461,45 @@ impl InputController {
                     return InputOutcome::None;
                 }
 
-                if let Some((_, rect, _, _, ref mut ec, ref mut er)) = self.mouse.selecting {
-                    *ec = ev
+                if let Some(ref mut sel) = self.mouse.selecting {
+                    if !sel.active_drag {
+                        return InputOutcome::None;
+                    }
+                    let lc = ev
                         .column
-                        .clamp(rect.x, rect.right().saturating_sub(1))
-                        - rect.x;
-                    *er = ev
+                        .clamp(sel.rect.x, sel.rect.right().saturating_sub(1))
+                        - sel.rect.x;
+                    let lr = ev
                         .row
-                        .clamp(rect.y, rect.bottom().saturating_sub(1))
-                        - rect.y;
+                        .clamp(sel.rect.y, sel.rect.bottom().saturating_sub(1))
+                        - sel.rect.y;
+                    let grid = grids.get(&sel.split_id);
+                    match sel.mode {
+                        SelectionMode::Char => {
+                            sel.start = sel.anchor_start;
+                            sel.end = (lc, lr);
+                        }
+                        SelectionMode::Word => {
+                            let (ws, we) = word_bounds_at(grid, sel.rect, lc, lr);
+                            if (lr, lc) < (sel.anchor_start.1, sel.anchor_start.0) {
+                                sel.start = (ws, lr);
+                                sel.end = sel.anchor_end;
+                            } else if (lr, lc) > (sel.anchor_end.1, sel.anchor_end.0) {
+                                sel.start = sel.anchor_start;
+                                sel.end = (we, lr);
+                            } else {
+                                sel.start = sel.anchor_start;
+                                sel.end = sel.anchor_end;
+                            }
+                        }
+                        SelectionMode::Line => {
+                            let (ls, le) = line_bounds_at(grid, sel.rect);
+                            let min_r = sel.anchor_start.1.min(lr);
+                            let max_r = sel.anchor_start.1.max(lr);
+                            sel.start = (ls, min_r);
+                            sel.end = (le, max_r);
+                        }
+                    }
                     return InputOutcome::Redraw;
                 }
 
@@ -1184,9 +1511,9 @@ impl InputController {
                 }
 
                 if let Some(drag_tid) = self.mouse.dragging_tab.take() {
-                    if ev.row == hits.tab_bar_y {
-                        for (idx, (tid, xs, xe)) in hits.tab_rects.iter().enumerate() {
-                            if ev.column >= *xs && ev.column < *xe && tid != &drag_tid {
+                    if hits.tab_bar_rect.contains(ev.column, ev.row) {
+                        for (idx, (tid, rect)) in hits.tab_rects.iter().enumerate() {
+                            if rect.contains(ev.column, ev.row) && tid != &drag_tid {
                                 return InputOutcome::Send(ClientMsg::Action(
                                     CommandAction::ReorderTab {
                                         tab_id: drag_tid,
@@ -1199,16 +1526,21 @@ impl InputController {
                     return InputOutcome::None;
                 }
 
-                if let Some((sid, _rect, sc, sr, ec, er)) = self.mouse.selecting.take() {
-                    if (sc, sr) != (ec, er) {
-                        return InputOutcome::SendMany(vec![ClientMsg::CopySelection {
-                            split_id: sid,
-                            start_col: sc,
-                            start_row: sr,
-                            end_col: ec,
-                            end_row: er,
-                        }]);
+                if let Some(ref mut sel) = self.mouse.selecting {
+                    if sel.active_drag {
+                        sel.active_drag = false;
+                        if sel.mode != SelectionMode::Char || sel.start != sel.end {
+                            let ((sc, sr), (ec, er)) = normalized_bounds(sel.start, sel.end);
+                            return InputOutcome::SendMany(vec![ClientMsg::CopySelection {
+                                split_id: sel.split_id.clone(),
+                                start_col: sc,
+                                start_row: sr,
+                                end_col: ec,
+                                end_row: er,
+                            }]);
+                        }
                     }
+                    self.mouse.selecting = None;
                     return InputOutcome::Redraw;
                 }
 
@@ -1339,6 +1671,7 @@ impl InputController {
                 InputOutcome::None
             }
             MouseEventKind::ScrollUp => {
+                self.mouse.selecting = None;
                 if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row))
                 {
                     if split.mouse_mode != MouseMode::None && !ev.modifiers.contains(KeyModifiers::SHIFT) {
@@ -1359,6 +1692,7 @@ impl InputController {
                 InputOutcome::None
             }
             MouseEventKind::ScrollDown => {
+                self.mouse.selecting = None;
                 if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row))
                 {
                     if split.mouse_mode != MouseMode::None && !ev.modifiers.contains(KeyModifiers::SHIFT) {
@@ -1396,6 +1730,100 @@ fn focus_relative_tab(snap: Option<&UiSnapshot>, delta: isize) -> InputOutcome {
     InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(
         s.tabs[next_idx].id.clone(),
     )))
+}
+
+fn focus_relative_window(snap: Option<&UiSnapshot>, delta: isize) -> InputOutcome {
+    let Some(s) = snap else {
+        return InputOutcome::Redraw;
+    };
+    if s.windows.len() <= 1 {
+        return InputOutcome::Redraw;
+    }
+    let cur_idx = s.windows.iter().position(|w| w.is_current).unwrap_or(0) as isize;
+    let len = s.windows.len() as isize;
+    let next_idx = (cur_idx + delta).rem_euclid(len) as usize;
+    InputOutcome::Send(ClientMsg::Action(CommandAction::SwitchWindow(
+        s.windows[next_idx].name.clone(),
+    )))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Space,
+    Word,
+    Punct,
+}
+
+fn classify_char(ch: char) -> CharClass {
+    if ch.is_whitespace() || ch == '\0' {
+        CharClass::Space
+    } else if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '~') {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
+fn grid_cell_at(grid: &SplitGrid, col: u16, row: u16) -> Option<&crate::renderer::GridCell> {
+    if col >= grid.cols || row >= grid.rows {
+        return None;
+    }
+    grid.cells
+        .get(row as usize * grid.cols as usize + col as usize)
+}
+
+fn cell_is_spacer(grid: &SplitGrid, col: u16, row: u16) -> bool {
+    grid_cell_at(grid, col, row).is_some_and(|c| c.flags & FLAG_WIDE_CHAR_SPACER != 0)
+}
+
+fn cell_class(grid: &SplitGrid, col: u16, row: u16) -> CharClass {
+    let mut c = col;
+    if c > 0 && cell_is_spacer(grid, c, row) {
+        c -= 1;
+    }
+    let ch = grid_cell_at(grid, c, row).map(|cell| cell.ch).unwrap_or(' ');
+    classify_char(ch)
+}
+
+fn word_bounds_at(grid: Option<&SplitGrid>, rect: Rect, col: u16, row: u16) -> (u16, u16) {
+    let max_col = grid
+        .map(|g| g.cols)
+        .unwrap_or(rect.width)
+        .saturating_sub(1);
+    let Some(g) = grid.filter(|g| row < g.rows && g.cols > 0) else {
+        let clamped = col.min(max_col);
+        return (clamped, clamped);
+    };
+    let mut c = col.min(max_col);
+    if c > 0 && cell_is_spacer(g, c, row) {
+        c -= 1;
+    }
+    let target = cell_class(g, c, row);
+    let mut start = c;
+    while start > 0 && cell_class(g, start - 1, row) == target {
+        start -= 1;
+    }
+    let mut end = c;
+    while end < max_col && cell_class(g, end + 1, row) == target {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn line_bounds_at(grid: Option<&SplitGrid>, rect: Rect) -> (u16, u16) {
+    let max_col = grid
+        .map(|g| g.cols)
+        .unwrap_or(rect.width)
+        .saturating_sub(1);
+    (0, max_col)
+}
+
+fn normalized_bounds(a: (u16, u16), b: (u16, u16)) -> ((u16, u16), (u16, u16)) {
+    if (a.1, a.0) <= (b.1, b.0) {
+        (a, b)
+    } else {
+        (b, a)
+    }
 }
 
 pub fn encode_mouse_event(
@@ -1810,7 +2238,8 @@ mod tests {
             row: 3,
             modifiers: KeyModifiers::NONE,
         };
-        let mout = ctrl.handle_mouse(mev, Some(&snap), &hits);
+        let empty_grids = HashMap::new();
+        let mout = ctrl.handle_mouse(mev, Some(&snap), &hits, &empty_grids);
         assert!(matches!(
             mout,
             InputOutcome::Send(ClientMsg::InputBytes { ref bytes, .. }) if bytes == b"\x1b[<0;6;3M"
@@ -1823,7 +2252,7 @@ mod tests {
             row: 3,
             modifiers: KeyModifiers::SHIFT,
         };
-        let mout_shift = ctrl.handle_mouse(mev_shift, Some(&snap), &hits);
+        let mout_shift = ctrl.handle_mouse(mev_shift, Some(&snap), &hits, &empty_grids);
         assert!(matches!(mout_shift, InputOutcome::None));
         assert!(ctrl.mouse.selecting.is_some());
     }
@@ -1979,6 +2408,7 @@ mod tests {
             parent_rect: Rect::new(0, 1, 80, 23),
         }];
         let hits = HitRegions::default();
+        let empty_grids = HashMap::new();
         let mut ctrl = InputController::default();
 
         // 1. Border drag + release over mouse-aware split must NOT send mouse-up to split
@@ -1991,6 +2421,7 @@ mod tests {
             },
             Some(&snap),
             &hits,
+            &empty_grids,
         );
         assert!(ctrl.mouse.dragging_border.is_some());
         let up_after_border = ctrl.handle_mouse(
@@ -2002,6 +2433,7 @@ mod tests {
             },
             Some(&snap),
             &hits,
+            &empty_grids,
         );
         assert!(matches!(up_after_border, InputOutcome::None));
 
@@ -2015,6 +2447,7 @@ mod tests {
             },
             Some(&snap),
             &hits,
+            &empty_grids,
         );
         let drag_out = ctrl.handle_mouse(
             MouseEvent {
@@ -2025,6 +2458,7 @@ mod tests {
             },
             Some(&snap),
             &hits,
+            &empty_grids,
         );
         assert!(matches!(
             drag_out,
@@ -2039,6 +2473,7 @@ mod tests {
             },
             Some(&snap),
             &hits,
+            &empty_grids,
         );
         assert!(matches!(
             up_out,
@@ -2096,5 +2531,473 @@ mod tests {
             encode_key_event(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::CONTROL)),
             Some(vec![0x00])
         );
+    }
+
+    #[test]
+    fn window_crud_shortcuts_and_overlays() {
+        use termul_proto::WindowSummary;
+        let mut snap = sample_snapshot();
+        snap.windows = vec![
+            WindowSummary {
+                id: WindowId::from("w1"),
+                name: "main".into(),
+                tab_count: 1,
+                is_current: true,
+            },
+            WindowSummary {
+                id: WindowId::from("w2"),
+                name: "work".into(),
+                tab_count: 2,
+                is_current: false,
+            },
+        ];
+
+        let mut ctrl = InputController::default();
+
+        // Prefix + ')' cycles to next window ("work")
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        let out_next = ctrl.handle_key(KeyEvent::new(KeyCode::Char(')'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            out_next,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::SwitchWindow(ref name))) if name == "work"
+        ));
+
+        // Prefix + W opens CreateWindow prompt -> Enter sends CreateWindow
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('W'), KeyModifiers::SHIFT), Some(&snap));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::TextPrompt {
+                kind: PromptKind::CreateWindow,
+                ..
+            }
+        ));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), Some(&snap));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE), Some(&snap));
+        let create_out = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            create_out,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::CreateWindow { ref name })) if name == "db"
+        ));
+
+        // Prefix + R opens RenameWindow prefilled with "main"
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT), Some(&snap));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::TextPrompt {
+                kind: PromptKind::RenameWindow { ref current_name, .. },
+                ref input,
+            } if current_name == "main" && input == "main"
+        ));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), Some(&snap));
+        let rename_out = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            rename_out,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::RenameWindow {
+                window: Some(ref wid),
+                ref new_name,
+            })) if wid == "w1" && new_name == "main2"
+        ));
+
+        // WindowSwitcher: Down -> Ctrl+R opens rename for "work", Del opens DeleteWindowConfirm -> 'y' deletes
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE), Some(&snap));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), Some(&snap));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL), Some(&snap));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::TextPrompt {
+                kind: PromptKind::RenameWindow { ref current_name, .. },
+                ..
+            } if current_name == "work"
+        ));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), Some(&snap));
+
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE), Some(&snap));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), Some(&snap));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::DeleteWindowConfirm { ref window_name, .. } if window_name == "work"
+        ));
+        let del_out = ctrl.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            del_out,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::DeleteWindow {
+                window: Some(ref wid),
+                force: true,
+            })) if wid == "w2"
+        ));
+    }
+
+    fn make_text_grid(lines: &[&str], cols: u16, rows: u16) -> SplitGrid {
+        let mut grid = SplitGrid::new(cols, rows);
+        for (r, line) in lines.iter().enumerate() {
+            if r >= rows as usize {
+                break;
+            }
+            for (c, ch) in line.chars().enumerate() {
+                if c >= cols as usize {
+                    break;
+                }
+                grid.cells[r * cols as usize + c].ch = ch;
+            }
+        }
+        grid
+    }
+
+    #[test]
+    fn double_and_triple_click_with_drag_select_words_and_lines() {
+        let snap = sample_snapshot(); // single split s1 at (0, 1, 80, 23)
+        let hits = HitRegions::default();
+        let grid = make_text_grid(
+            &[
+                "alpha foo_bar x baz",
+                "second src/main.rs end",
+                "third line here",
+            ],
+            80,
+            23,
+        );
+        let mut grids = HashMap::new();
+        grids.insert(SplitId::from("s1"), grid);
+        let mut ctrl = InputController::default();
+
+        let t0 = Instant::now();
+        let down = |col: u16, row: u16| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let drag = |col: u16, row: u16| MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let up = |col: u16, row: u16| MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        // 1. Double-click on 'b' in "foo_bar" (local cols 6..=12 at row 1 => screen col 8, row 1)
+        ctrl.handle_mouse_at(down(8, 1), Some(&snap), &hits, &grids, t0);
+        ctrl.handle_mouse_at(up(8, 1), Some(&snap), &hits, &grids, t0 + Duration::from_millis(20));
+        let out_2 = ctrl.handle_mouse_at(
+            down(8, 1),
+            Some(&snap),
+            &hits,
+            &grids,
+            t0 + Duration::from_millis(120),
+        );
+        assert!(matches!(out_2, InputOutcome::Redraw));
+        let ov = ctrl.mouse.selection_overlay().unwrap();
+        assert_eq!((ov.start_col, ov.start_row, ov.end_col, ov.end_row), (6, 0, 12, 0));
+        let copy_word = ctrl.handle_mouse_at(
+            up(8, 1),
+            Some(&snap),
+            &hits,
+            &grids,
+            t0 + Duration::from_millis(140),
+        );
+        assert!(matches!(
+            copy_word,
+            InputOutcome::SendMany(ref msgs) if matches!(
+                msgs.as_slice(),
+                [ClientMsg::CopySelection { start_col: 6, start_row: 0, end_col: 12, end_row: 0, .. }]
+            )
+        ));
+
+        // 2. Double-click on 1-char word "x" (col 14) without drag -> still highlights and copies!
+        let t1 = t0 + Duration::from_secs(2);
+        ctrl.handle_mouse_at(down(14, 1), Some(&snap), &hits, &grids, t1);
+        ctrl.handle_mouse_at(up(14, 1), Some(&snap), &hits, &grids, t1 + Duration::from_millis(10));
+        ctrl.handle_mouse_at(down(14, 1), Some(&snap), &hits, &grids, t1 + Duration::from_millis(80));
+        assert!(ctrl.mouse.selection_overlay().is_some());
+        let copy_1ch = ctrl.handle_mouse_at(
+            up(14, 1),
+            Some(&snap),
+            &hits,
+            &grids,
+            t1 + Duration::from_millis(100),
+        );
+        assert!(matches!(
+            copy_1ch,
+            InputOutcome::SendMany(ref msgs) if matches!(
+                msgs.as_slice(),
+                [ClientMsg::CopySelection { start_col: 14, start_row: 0, end_col: 14, end_row: 0, .. }]
+            )
+        ));
+
+        // 3. Double-click "src/main.rs" (cols 7..=17 on row 2 -> local row 1), drag left into "second" (col 2),
+        //    then drag right onto row 3 "here" (col 12 -> cols 11..=14 on local row 2)
+        let t2 = t1 + Duration::from_secs(2);
+        ctrl.handle_mouse_at(down(9, 2), Some(&snap), &hits, &grids, t2);
+        ctrl.handle_mouse_at(up(9, 2), Some(&snap), &hits, &grids, t2 + Duration::from_millis(10));
+        ctrl.handle_mouse_at(down(9, 2), Some(&snap), &hits, &grids, t2 + Duration::from_millis(80));
+        ctrl.handle_mouse_at(drag(2, 2), Some(&snap), &hits, &grids, t2 + Duration::from_millis(120));
+        let ov_left = ctrl.mouse.selection_overlay().unwrap();
+        assert_eq!(
+            (ov_left.start_col, ov_left.start_row, ov_left.end_col, ov_left.end_row),
+            (0, 1, 17, 1)
+        );
+        ctrl.handle_mouse_at(drag(12, 3), Some(&snap), &hits, &grids, t2 + Duration::from_millis(160));
+        let ov_right = ctrl.mouse.selection_overlay().unwrap();
+        assert_eq!(
+            (ov_right.start_col, ov_right.start_row, ov_right.end_col, ov_right.end_row),
+            (7, 1, 14, 2)
+        );
+        let copy_drag_words = ctrl.handle_mouse_at(
+            up(12, 3),
+            Some(&snap),
+            &hits,
+            &grids,
+            t2 + Duration::from_millis(180),
+        );
+        assert!(matches!(
+            copy_drag_words,
+            InputOutcome::SendMany(ref msgs) if matches!(
+                msgs.as_slice(),
+                [ClientMsg::CopySelection { start_col: 7, start_row: 1, end_col: 14, end_row: 2, .. }]
+            )
+        ));
+
+        // 4. Triple-click line 1 (row 2 -> local row 1), then drag up to line 0 and down to line 2
+        let t3 = t2 + Duration::from_secs(2);
+        ctrl.handle_mouse_at(down(3, 2), Some(&snap), &hits, &grids, t3);
+        ctrl.handle_mouse_at(up(3, 2), Some(&snap), &hits, &grids, t3 + Duration::from_millis(10));
+        ctrl.handle_mouse_at(down(3, 2), Some(&snap), &hits, &grids, t3 + Duration::from_millis(80));
+        ctrl.handle_mouse_at(up(3, 2), Some(&snap), &hits, &grids, t3 + Duration::from_millis(100));
+        ctrl.handle_mouse_at(down(3, 2), Some(&snap), &hits, &grids, t3 + Duration::from_millis(160));
+        let ov_line = ctrl.mouse.selection_overlay().unwrap();
+        assert_eq!(
+            (ov_line.start_col, ov_line.start_row, ov_line.end_col, ov_line.end_row),
+            (0, 1, 79, 1)
+        );
+        ctrl.handle_mouse_at(drag(10, 1), Some(&snap), &hits, &grids, t3 + Duration::from_millis(200));
+        let ov_lines_up = ctrl.mouse.selection_overlay().unwrap();
+        assert_eq!(
+            (ov_lines_up.start_col, ov_lines_up.start_row, ov_lines_up.end_col, ov_lines_up.end_row),
+            (0, 0, 79, 1)
+        );
+        let copy_lines = ctrl.handle_mouse_at(
+            up(10, 1),
+            Some(&snap),
+            &hits,
+            &grids,
+            t3 + Duration::from_millis(220),
+        );
+        assert!(matches!(
+            copy_lines,
+            InputOutcome::SendMany(ref msgs) if matches!(
+                msgs.as_slice(),
+                [ClientMsg::CopySelection { start_col: 0, start_row: 0, end_col: 79, end_row: 1, .. }]
+            )
+        ));
+
+        // 5. 4th click cycles back to Char selection, and pressing a key clears highlight
+        ctrl.handle_mouse_at(down(3, 2), Some(&snap), &hits, &grids, t3 + Duration::from_millis(280));
+        assert_eq!(ctrl.mouse.selecting.as_ref().unwrap().mode, SelectionMode::Char);
+        assert!(ctrl.mouse.selection_overlay().is_none());
+
+        // Highlight again and verify typing clears selection
+        ctrl.handle_mouse_at(down(3, 2), Some(&snap), &hits, &grids, t3 + Duration::from_millis(340));
+        assert_eq!(ctrl.mouse.selecting.as_ref().unwrap().mode, SelectionMode::Word);
+        assert!(ctrl.mouse.selection_overlay().is_some());
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), Some(&snap));
+        assert!(ctrl.mouse.selection_overlay().is_none());
+    }
+
+    #[test]
+    fn sidebar_vertical_tab_bar_clicks_and_reorder() {
+        let mut snap = sample_snapshot();
+        snap.tabs.push(termul_proto::TabSummary {
+            id: TabId::from("t2"),
+            title: "logs".into(),
+            pinned: false,
+            is_favorite: false,
+            split_count: 1,
+            is_active: false,
+        });
+        // Simulated Left sidebar HitRegions (bar at cols 0..24, rows 0..30)
+        let hits = HitRegions {
+            tab_bar_rect: Rect::new(0, 0, 24, 30),
+            tab_rects: vec![
+                (TabId::from("t1"), Rect::new(0, 2, 23, 1)),
+                (TabId::from("t2"), Rect::new(0, 3, 23, 1)),
+            ],
+            archive_badge_rect: Some(Rect::new(16, 29, 7, 1)),
+            favorite_badge_rect: Some(Rect::new(0, 29, 4, 1)),
+        };
+
+        let grids = HashMap::new();
+        let mut ctrl = InputController::default();
+
+        // Clicking row 3 hits tab t2
+        let down_t2 = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+            &grids,
+        );
+        assert!(matches!(
+            down_t2,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref tid))) if tid == &TabId::from("t2")
+        ));
+
+        // Dragging vertically onto row 2 (t1) reorders t2 to index 0
+        let up_t1 = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 5,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+            &grids,
+        );
+        assert!(matches!(
+            up_t1,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::ReorderTab {
+                ref tab_id,
+                target_index: 0,
+            })) if tab_id == &TabId::from("t2")
+        ));
+
+        // Clicking archive badge at (17, 29) opens ArchiveDrawer
+        let arch_click = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 17,
+                row: 29,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+            &grids,
+        );
+        assert!(matches!(arch_click, InputOutcome::Redraw));
+        assert!(matches!(ctrl.overlay, OverlayState::ArchiveDrawer { .. }));
+    }
+
+    #[test]
+    fn shift_arrows_navigate_tabs_and_ctrl_shift_arrows_navigate_windows() {
+        use termul_proto::{TabSummary, WindowSummary};
+        let mut snap = sample_snapshot();
+        snap.tabs = vec![
+            TabSummary {
+                id: TabId::from("t1"),
+                title: "one".into(),
+                pinned: false,
+                is_favorite: false,
+                split_count: 1,
+                is_active: true,
+            },
+            TabSummary {
+                id: TabId::from("t2"),
+                title: "two".into(),
+                pinned: false,
+                is_favorite: false,
+                split_count: 1,
+                is_active: false,
+            },
+        ];
+        snap.windows = vec![
+            WindowSummary {
+                id: WindowId::from("w1"),
+                name: "main".into(),
+                tab_count: 2,
+                is_current: true,
+            },
+            WindowSummary {
+                id: WindowId::from("w2"),
+                name: "work".into(),
+                tab_count: 1,
+                is_current: false,
+            },
+            WindowSummary {
+                id: WindowId::from("w3"),
+                name: "ops".into(),
+                tab_count: 1,
+                is_current: false,
+            },
+        ];
+
+        let mut ctrl = InputController::default();
+
+        // Shift+Right -> next tab (t2); Shift+Left -> wraps to last tab (t2)
+        let out_next_tab = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT),
+            Some(&snap),
+        );
+        assert!(matches!(
+            out_next_tab,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
+        ));
+        let out_prev_tab = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
+            Some(&snap),
+        );
+        assert!(matches!(
+            out_prev_tab,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
+        ));
+
+        // Ctrl+Shift+Right -> next window ("work"); Ctrl+Shift+Left -> wraps to "ops"
+        let out_next_win = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            Some(&snap),
+        );
+        assert!(matches!(
+            out_next_win,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::SwitchWindow(ref name))) if name == "work"
+        ));
+        let out_prev_win = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            Some(&snap),
+        );
+        assert!(matches!(
+            out_prev_win,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::SwitchWindow(ref name))) if name == "ops"
+        ));
+
+        // Setting prev_tab = "" disables the shortcut and forwards Shift+Left to PTY
+        let mut cfg = Config::default();
+        cfg.keys.prev_tab = String::new();
+        ctrl.apply_config(&cfg);
+        let passthrough = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
+            Some(&snap),
+        );
+        assert!(matches!(
+            passthrough,
+            InputOutcome::Send(ClientMsg::InputBytes { ref bytes, .. }) if bytes == b"\x1b[1;2D"
+        ));
     }
 }

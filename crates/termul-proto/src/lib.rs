@@ -2,10 +2,11 @@ pub mod framing;
 
 use serde::{Deserialize, Serialize};
 use termul_core::{
-    Axis, BorderSegment, Config, Direction, FavoriteId, Rect, SplitId, SshContext, TabId, WindowId,
+    Axis, BorderSegment, Config, Direction, FavoriteId, Rect, SplitId, SshContext, TabBarPosition,
+    TabId, WindowId,
 };
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 pub const FLAG_BOLD: u16 = 1 << 0;
 pub const FLAG_ITALIC: u16 = 1 << 1;
@@ -102,6 +103,18 @@ pub enum CommandAction {
     RestoreTab(TabId),
     DeleteArchivedTab(TabId),
     SwitchOrCreateWindow(String),
+    CreateWindow {
+        name: String,
+    },
+    SwitchWindow(String),
+    RenameWindow {
+        window: Option<String>,
+        new_name: String,
+    },
+    DeleteWindow {
+        window: Option<String>,
+        force: bool,
+    },
     LaunchSsh {
         alias: String,
     },
@@ -110,6 +123,7 @@ pub enum CommandAction {
         split_id: SplitId,
         line_offset: i32,
     },
+    SetTabBarPosition(TabBarPosition),
     ReloadConfig,
 }
 

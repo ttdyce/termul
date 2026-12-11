@@ -287,11 +287,10 @@ impl ServerState {
     }
 
     pub fn content_area(&self, cols: u16, rows: u16) -> Rect {
-        let bar_y = match self.config.tab_bar_position {
-            termul_core::TabBarPosition::Top => 1,
-            termul_core::TabBarPosition::Bottom => 0,
-        };
-        Rect::new(0, bar_y, cols.max(1), rows.saturating_sub(1).max(1))
+        self.config
+            .tab_bar_position
+            .layout_rects(cols, rows, self.config.tab_bar_width)
+            .1
     }
 
     /// Computes active split rects for a tab given outer terminal dimensions.
@@ -448,6 +447,87 @@ impl ServerState {
             .map(|t| t.id.clone())
     }
 
+    fn resolve_window_id(
+        &self,
+        target: Option<&str>,
+        fallback: &WindowId,
+    ) -> std::result::Result<WindowId, String> {
+        if let Some(raw) = target {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("window name cannot be empty".to_string());
+            }
+            if let Some(win) = self
+                .windows
+                .values()
+                .find(|w| w.name == trimmed || w.id.as_str() == trimmed)
+            {
+                return Ok(win.id.clone());
+            }
+            return Err(format!("window '{trimmed}' not found"));
+        }
+        if self.windows.contains_key(fallback) {
+            Ok(fallback.clone())
+        } else {
+            Err("active window not found".to_string())
+        }
+    }
+
+    fn switch_window_and_hydrate(
+        &mut self,
+        client_id: Option<u64>,
+        source_win_id: &WindowId,
+        target_win_id: &WindowId,
+        cols: u16,
+        rows: u16,
+        is_oneshot: bool,
+    ) {
+        if let Some(cid) = client_id.filter(|_| !is_oneshot) {
+            if let Some(client) = self.clients.get_mut(&cid) {
+                client.window_id = Some(target_win_id.clone());
+            }
+            let area = self.content_area(cols, rows);
+            if let Some(active_tab) = self
+                .windows
+                .get(target_win_id)
+                .map(|w| w.active_tab.clone())
+            {
+                if !active_tab.as_str().is_empty() {
+                    self.ensure_tab_hydrated(&active_tab, area);
+                    self.resize_tab_splits(&active_tab, cols, rows);
+                    self.mark_tab_full_redraw(&active_tab);
+                }
+            }
+            return;
+        }
+
+        if is_oneshot {
+            let migrated: Vec<(u64, u16, u16)> = self
+                .clients
+                .values()
+                .filter(|c| c.interactive && c.window_id.as_ref() == Some(source_win_id))
+                .map(|c| (c.id, c.cols, c.rows))
+                .collect();
+            for (cid, c_cols, c_rows) in migrated {
+                if let Some(c) = self.clients.get_mut(&cid) {
+                    c.window_id = Some(target_win_id.clone());
+                }
+                if let Some(active_tab) = self
+                    .windows
+                    .get(target_win_id)
+                    .map(|w| w.active_tab.clone())
+                {
+                    if !active_tab.as_str().is_empty() {
+                        let area = self.content_area(c_cols, c_rows);
+                        self.ensure_tab_hydrated(&active_tab, area);
+                        self.resize_tab_splits(&active_tab, c_cols, c_rows);
+                        self.mark_tab_full_redraw(&active_tab);
+                    }
+                }
+            }
+        }
+    }
+
     fn resolve_or_create_window(&mut self, name_opt: Option<&str>) -> WindowId {
         if let Some(name) = name_opt {
             if let Some(win) = self.windows.values().find(|w| w.name == name) {
@@ -477,6 +557,111 @@ impl ServerState {
             return first_id.clone();
         }
         self.resolve_or_create_window(Some("main"))
+    }
+
+    /// Removes `target_id` and its tabs/PTYs, migrating clients to an adjacent window if any remain.
+    fn remove_window_and_cleanup(&mut self, target_id: &WindowId) -> Option<WindowId> {
+        let idx = self
+            .window_order
+            .iter()
+            .position(|id| id == target_id)
+            .unwrap_or(0);
+
+        let window_tabs: Vec<TabId> = self
+            .tab_window
+            .iter()
+            .filter(|(_, wid)| *wid == target_id)
+            .map(|(tid, _)| tid.clone())
+            .collect();
+        for tid in window_tabs {
+            self.tab_window.remove(&tid);
+            if let Some(tab) = self.tabs.remove(&tid) {
+                for leaf in tab.root.leaves() {
+                    if let Some(ls) = self.live_splits.remove(&leaf.id) {
+                        if let Some(pty) = ls.pty {
+                            pty.send_sighup();
+                        }
+                    }
+                }
+            }
+            let _ = self.store.delete_tab(&tid);
+        }
+
+        self.windows.remove(target_id);
+        self.window_order.retain(|id| id != target_id);
+        let _ = self.store.delete_window(target_id);
+        for (pos, wid) in self.window_order.iter().enumerate() {
+            if let Some(w) = self.windows.get(wid) {
+                let _ = self.store.upsert_window(w, pos);
+            }
+        }
+
+        if self.window_order.is_empty() {
+            return None;
+        }
+        let fallback_win_id = self.window_order[idx.min(self.window_order.len() - 1)].clone();
+
+        let migrated_clients: Vec<(u64, u16, u16)> = self
+            .clients
+            .values()
+            .filter(|c| c.window_id.as_ref() == Some(target_id))
+            .map(|c| (c.id, c.cols, c.rows))
+            .collect();
+        for (cid, c_cols, c_rows) in migrated_clients {
+            if let Some(c) = self.clients.get_mut(&cid) {
+                c.window_id = Some(fallback_win_id.clone());
+            }
+            if let Some(active_tab) = self
+                .windows
+                .get(&fallback_win_id)
+                .map(|w| w.active_tab.clone())
+            {
+                if !active_tab.as_str().is_empty() {
+                    let area = self.content_area(c_cols, c_rows);
+                    self.ensure_tab_hydrated(&active_tab, area);
+                    self.resize_tab_splits(&active_tab, c_cols, c_rows);
+                    self.mark_tab_full_redraw(&active_tab);
+                }
+            }
+        }
+
+        Some(fallback_win_id)
+    }
+
+    async fn close_empty_window(&mut self, target_id: &WindowId) {
+        if self.remove_window_and_cleanup(target_id).is_some() {
+            self.broadcast_all_windows().await;
+            return;
+        }
+
+        // Last window closed: detach interactive clients cleanly and stop the daemon.
+        let interactive_ids: Vec<u64> = self
+            .clients
+            .values()
+            .filter(|c| c.interactive)
+            .map(|c| c.id)
+            .collect();
+        for cid in interactive_ids {
+            if let Some(client) = self.clients.remove(&cid) {
+                let _ = client.tx.try_send(ServerMsg::Detached);
+            }
+        }
+        self.shutdown_requested = true;
+    }
+
+    async fn apply_tab_bar_layout_change(&mut self) {
+        let win_ids = self.window_order.clone();
+        for wid in win_ids {
+            let Some(active_tab) = self.windows.get(&wid).map(|w| w.active_tab.clone()) else {
+                continue;
+            };
+            if active_tab.as_str().is_empty() {
+                continue;
+            }
+            let (cols, rows) = self.window_dimensions(&wid);
+            self.resize_tab_splits(&active_tab, cols, rows);
+            self.mark_tab_full_redraw(&active_tab);
+        }
     }
 
     pub fn build_ui_snapshot(&self, window_id: &WindowId, cols: u16, rows: u16) -> UiSnapshot {
@@ -861,7 +1046,7 @@ impl ServerState {
                     .get(&client_id)
                     .and_then(|c| c.window_id.clone())
                     .filter(|wid| self.windows.contains_key(wid))
-                    .unwrap_or_else(|| self.resolve_or_create_window(None));
+                    .unwrap_or_else(|| self.preferred_oneshot_target().0);
                 let snap = self.build_ui_snapshot(&win_id, 80, 24);
                 self.try_send_to_client(client_id, ServerMsg::StatusDump(Box::new(snap)));
             }
@@ -938,9 +1123,12 @@ impl ServerState {
             return;
         };
 
-        let _ = self
+        if let Err(err) = self
             .handle_action_inner(Some(client_id), win_id, cols, rows, action, false)
-            .await;
+            .await
+        {
+            self.notify_client(client_id, NoticeLevel::Warning, &err).await;
+        }
     }
 
     async fn handle_action_inner(
@@ -983,6 +1171,7 @@ impl ServerState {
                     return Ok(());
                 };
                 if active_tab_id.as_str().is_empty() {
+                    self.close_empty_window(&win_id).await;
                     return Ok(());
                 }
                 let Some(mut tab) = self.tabs.get(&active_tab_id).cloned() else {
@@ -1034,25 +1223,22 @@ impl ServerState {
                 self.tab_window.remove(&active_tab_id);
                 let _ = self.store.delete_tab(&active_tab_id);
 
+                let mut became_empty = false;
                 if let Some(win) = self.windows.get_mut(&win_id) {
                     let idx = win.tabs.iter().position(|t| t == &active_tab_id);
                     win.tabs.retain(|t| t != &active_tab_id);
                     if win.tabs.is_empty() {
-                        // Create a fresh tab so the window always remains usable.
-                        let fresh = Self::create_new_tab_model(None, Self::default_cwd());
-                        let fresh_id = fresh.id.clone();
-                        win.tabs.push(fresh_id.clone());
-                        win.active_tab = fresh_id.clone();
-                        self.tab_window.insert(fresh_id.clone(), win_id.clone());
-                        self.tabs.insert(fresh_id.clone(), fresh);
-                        let area = self.content_area(cols, rows);
-                        self.ensure_tab_hydrated(&fresh_id, area);
+                        became_empty = true;
                     } else if let Some(i) = idx {
                         let next_idx = i.min(win.tabs.len() - 1);
                         win.active_tab = win.tabs[next_idx].clone();
                     } else {
                         win.active_tab = win.tabs[0].clone();
                     }
+                }
+                if became_empty {
+                    self.close_empty_window(&win_id).await;
+                    return Ok(());
                 }
                 let next_active = self.windows.get(&win_id).map(|w| w.active_tab.clone());
                 if let Some(tid) = next_active {
@@ -1461,23 +1647,102 @@ impl ServerState {
                     return Err("window name cannot be empty".to_string());
                 }
                 let new_win_id = self.resolve_or_create_window(Some(trimmed));
+                self.switch_window_and_hydrate(
+                    client_id,
+                    &win_id,
+                    &new_win_id,
+                    cols,
+                    rows,
+                    is_oneshot,
+                );
+                self.broadcast_all_windows().await;
+            }
+            CommandAction::CreateWindow { name } => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Err("window name cannot be empty".to_string());
+                }
+                if self.windows.values().any(|w| w.name == trimmed) {
+                    return Err(format!("window '{trimmed}' already exists"));
+                }
+                let new_win_id = self.resolve_or_create_window(Some(trimmed));
                 if let Some(cid) = client_id.filter(|_| !is_oneshot) {
                     if let Some(client) = self.clients.get_mut(&cid) {
                         client.window_id = Some(new_win_id.clone());
                     }
-                }
-                let area = self.content_area(cols, rows);
-                if let Some(active_tab) = self
-                    .windows
-                    .get(&new_win_id)
-                    .map(|w| w.active_tab.clone())
-                {
-                    if !active_tab.as_str().is_empty() {
-                        self.ensure_tab_hydrated(&active_tab, area);
-                        self.resize_tab_splits(&active_tab, cols, rows);
-                        self.mark_tab_full_redraw(&active_tab);
+                    let area = self.content_area(cols, rows);
+                    if let Some(active_tab) = self
+                        .windows
+                        .get(&new_win_id)
+                        .map(|w| w.active_tab.clone())
+                    {
+                        if !active_tab.as_str().is_empty() {
+                            self.ensure_tab_hydrated(&active_tab, area);
+                            self.resize_tab_splits(&active_tab, cols, rows);
+                            self.mark_tab_full_redraw(&active_tab);
+                        }
                     }
                 }
+                self.broadcast_all_windows().await;
+            }
+            CommandAction::SwitchWindow(name) => {
+                let target_win_id = self.resolve_window_id(Some(&name), &win_id)?;
+                self.switch_window_and_hydrate(
+                    client_id,
+                    &win_id,
+                    &target_win_id,
+                    cols,
+                    rows,
+                    is_oneshot,
+                );
+                self.broadcast_all_windows().await;
+            }
+            CommandAction::RenameWindow { window, new_name } => {
+                let trimmed = new_name.trim();
+                if trimmed.is_empty() {
+                    return Err("window name cannot be empty".to_string());
+                }
+                let target_id = self.resolve_window_id(window.as_deref(), &win_id)?;
+                if self
+                    .windows
+                    .values()
+                    .any(|w| w.id != target_id && w.name == trimmed)
+                {
+                    return Err(format!("window '{trimmed}' already exists"));
+                }
+                let pos = self
+                    .window_order
+                    .iter()
+                    .position(|id| id == &target_id)
+                    .unwrap_or(0);
+                if let Some(win) = self.windows.get_mut(&target_id) {
+                    win.name = trimmed.to_string();
+                    let _ = self.store.upsert_window(win, pos);
+                }
+                self.broadcast_all_windows().await;
+            }
+            CommandAction::DeleteWindow { window, force } => {
+                let target_id = self.resolve_window_id(window.as_deref(), &win_id)?;
+                if self.window_order.len() <= 1 {
+                    return Err("cannot delete the last remaining window".to_string());
+                }
+                if !force {
+                    let has_pinned = self
+                        .windows
+                        .get(&target_id)
+                        .is_some_and(|w| {
+                            w.tabs
+                                .iter()
+                                .any(|tid| self.tabs.get(tid).is_some_and(|t| t.pinned))
+                        });
+                    if has_pinned {
+                        return Err(
+                            "window has pinned tabs — unpin them or use --force to delete"
+                                .to_string(),
+                        );
+                    }
+                }
+                let _ = self.remove_window_and_cleanup(&target_id);
                 self.broadcast_all_windows().await;
             }
             CommandAction::LaunchSsh { alias } => {
@@ -1532,6 +1797,28 @@ impl ServerState {
                     ls.dirty = true;
                     ls.force_full = true;
                 }
+            }
+            CommandAction::SetTabBarPosition(pos) => {
+                if self.config.tab_bar_position != pos {
+                    self.config.tab_bar_position = pos;
+                    self.apply_tab_bar_layout_change().await;
+                }
+                let client_ids: Vec<u64> = self
+                    .clients
+                    .values()
+                    .filter(|c| c.interactive)
+                    .map(|c| c.id)
+                    .collect();
+                for cid in client_ids {
+                    self.try_send_to_client(
+                        cid,
+                        ServerMsg::ConfigUpdated {
+                            config: Box::new(self.config.clone()),
+                            ssh_hosts: self.ssh_hosts.clone(),
+                        },
+                    );
+                }
+                self.broadcast_all_windows().await;
             }
             CommandAction::ReloadConfig => {
                 self.reload_config().await?;
@@ -1747,22 +2034,27 @@ impl ServerState {
         self.tab_window.remove(&tab_id);
         let _ = self.store.delete_tab(&tab_id);
 
+        let mut became_empty = false;
         let mut active_changed = false;
         if let Some(win) = self.windows.get_mut(&win_id) {
             win.tabs.retain(|t| t != &tab_id);
             if win.active_tab == tab_id {
-                active_changed = true;
                 if win.tabs.is_empty() {
-                    let fresh = Self::create_new_tab_model(None, Self::default_cwd());
-                    let fresh_id = fresh.id.clone();
-                    win.tabs.push(fresh_id.clone());
-                    win.active_tab = fresh_id.clone();
-                    self.tab_window.insert(fresh_id.clone(), win_id.clone());
-                    self.tabs.insert(fresh_id.clone(), fresh);
+                    if was_archived {
+                        win.active_tab = TabId::from("");
+                        active_changed = true;
+                    } else {
+                        became_empty = true;
+                    }
                 } else {
+                    active_changed = true;
                     win.active_tab = win.tabs[0].clone();
                 }
             }
+        }
+        if became_empty {
+            self.close_empty_window(&win_id).await;
+            return;
         }
         if active_changed {
             self.activate_and_hydrate_window_tab(&win_id);
@@ -2205,7 +2497,8 @@ impl ServerState {
             }
         };
 
-        let tab_bar_changed = self.config.tab_bar_position != new_config.tab_bar_position;
+        let tab_bar_changed = self.config.tab_bar_position != new_config.tab_bar_position
+            || self.config.tab_bar_width != new_config.tab_bar_width;
         self.config = new_config;
         self.pending_archive_secs = Some(self.config.archive.idle_timeout_secs().clamp(1, 60));
         self.ssh_hosts = if self.config.ssh.index_ssh_config_in_switcher {
@@ -2215,15 +2508,7 @@ impl ServerState {
         };
 
         if tab_bar_changed {
-            let active_tabs: Vec<TabId> = self
-                .windows
-                .values()
-                .map(|w| w.active_tab.clone())
-                .filter(|tid| !tid.as_str().is_empty())
-                .collect();
-            for tid in active_tabs {
-                self.mark_tab_full_redraw(&tid);
-            }
+            self.apply_tab_bar_layout_change().await;
         }
 
         let client_ids: Vec<u64> = self
@@ -2773,6 +3058,260 @@ mod tests {
             .handle_client_msg(c1, ClientMsg::Action(CommandAction::TogglePin(Some(main_tab.clone()))))
             .await;
         assert!(!state.tabs[&main_tab].pinned);
+
+        state.sighup_all_ptys();
+    }
+
+    #[tokio::test]
+    async fn window_crud_create_rename_switch_and_delete() {
+        let store = Store::open_in_memory().unwrap();
+        let mut state = make_test_state(store, Config::default());
+
+        let (cid, mut rx) = register_client(&mut state, 64);
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    cols: 80,
+                    rows: 24,
+                    window: None,
+                    create_if_missing: true,
+                },
+            )
+            .await;
+        while rx.try_recv().is_ok() {}
+
+        // 1. Delete last remaining window -> rejected with Warn notification.
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::DeleteWindow {
+                    window: None,
+                    force: true,
+                }),
+            )
+            .await;
+        assert_eq!(state.windows.len(), 1);
+        let mut saw_warn = false;
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(msg, ServerMsg::Notification { level: NoticeLevel::Warning, .. }) {
+                saw_warn = true;
+            }
+        }
+        assert!(saw_warn, "deleting last window must notify warning");
+
+        // 2. CreateWindow "work", reject duplicate "work".
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::CreateWindow {
+                    name: "work".into(),
+                }),
+            )
+            .await;
+        assert_eq!(state.windows.len(), 2);
+        let work_id = state.windows.values().find(|w| w.name == "work").unwrap().id.clone();
+        assert_eq!(state.clients[&cid].window_id.as_ref(), Some(&work_id));
+
+        let (oneshot1, mut os_rx1) = register_client(&mut state, 16);
+        state
+            .handle_client_msg(
+                oneshot1,
+                ClientMsg::OneShot {
+                    action: CommandAction::CreateWindow {
+                        name: "work".into(),
+                    },
+                },
+            )
+            .await;
+        match os_rx1.try_recv().unwrap() {
+            ServerMsg::ActionAck { ok, error } => {
+                assert!(!ok);
+                assert!(error.unwrap().contains("already exists"));
+            }
+            other => panic!("expected ActionAck error, got {other:?}"),
+        }
+
+        // 3. RenameWindow "work" -> "dev", reject collision with "main".
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::RenameWindow {
+                    window: Some("work".into()),
+                    new_name: "dev".into(),
+                }),
+            )
+            .await;
+        assert_eq!(state.windows[&work_id].name, "dev");
+
+        let (oneshot2, mut os_rx2) = register_client(&mut state, 16);
+        state
+            .handle_client_msg(
+                oneshot2,
+                ClientMsg::OneShot {
+                    action: CommandAction::RenameWindow {
+                        window: Some("dev".into()),
+                        new_name: "main".into(),
+                    },
+                },
+            )
+            .await;
+        assert!(matches!(
+            os_rx2.try_recv().unwrap(),
+            ServerMsg::ActionAck { ok: false, .. }
+        ));
+        assert_eq!(state.windows[&work_id].name, "dev");
+
+        // 4. Pin tab in "dev", verify DeleteWindow(force: false) refuses, then force: true succeeds & migrates client.
+        let dev_tab = state.windows[&work_id].active_tab.clone();
+        state
+            .handle_client_msg(cid, ClientMsg::Action(CommandAction::TogglePin(Some(dev_tab))))
+            .await;
+
+        let (oneshot3, mut os_rx3) = register_client(&mut state, 16);
+        state
+            .handle_client_msg(
+                oneshot3,
+                ClientMsg::OneShot {
+                    action: CommandAction::DeleteWindow {
+                        window: Some("dev".into()),
+                        force: false,
+                    },
+                },
+            )
+            .await;
+        assert!(matches!(
+            os_rx3.try_recv().unwrap(),
+            ServerMsg::ActionAck { ok: false, .. }
+        ));
+        assert!(state.windows.contains_key(&work_id));
+
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::DeleteWindow {
+                    window: Some("dev".into()),
+                    force: true,
+                }),
+            )
+            .await;
+        assert!(!state.windows.contains_key(&work_id));
+        assert_eq!(state.windows.len(), 1);
+        let main_id = state.windows.values().find(|w| w.name == "main").unwrap().id.clone();
+        assert_eq!(state.clients[&cid].window_id.as_ref(), Some(&main_id));
+
+        state.sighup_all_ptys();
+    }
+
+    #[tokio::test]
+    async fn quit_last_session_closes_window_and_detaches_on_last_window() {
+        let store = Store::open_in_memory().unwrap();
+        let mut state = make_test_state(store, Config::default());
+
+        let (cid, mut rx) = register_client(&mut state, 64);
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    cols: 100,
+                    rows: 30,
+                    window: None,
+                    create_if_missing: true,
+                },
+            )
+            .await;
+
+        // Create a second window "work" (client switches to "work")
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::CreateWindow {
+                    name: "work".into(),
+                }),
+            )
+            .await;
+        let main_id = state.windows.values().find(|w| w.name == "main").unwrap().id.clone();
+        let work_id = state.windows.values().find(|w| w.name == "work").unwrap().id.clone();
+        let work_tab = state.windows[&work_id].active_tab.clone();
+        let work_split = state.tabs[&work_tab].focused_split.clone();
+        let work_pty = state.live_splits[&work_split].pty_id;
+
+        // Exit last PTY in "work" -> "work" closes and client migrates to "main", daemon stays alive
+        state.handle_pty_exited(&work_split, work_pty).await;
+        assert!(!state.windows.contains_key(&work_id));
+        assert_eq!(state.windows.len(), 1);
+        assert_eq!(state.clients[&cid].window_id.as_ref(), Some(&main_id));
+        assert!(!state.shutdown_requested);
+
+        // Close last active tab in "main" via CloseSplitOrTab -> "main" closes, client gets Detached, shutdown requested
+        while rx.try_recv().is_ok() {}
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::CloseSplitOrTab { force: false }),
+            )
+            .await;
+        assert!(state.windows.is_empty());
+        assert!(state.shutdown_requested);
+        let mut saw_detached = false;
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(msg, ServerMsg::Detached) {
+                saw_detached = true;
+            }
+        }
+        assert!(saw_detached, "closing last window must send ServerMsg::Detached");
+    }
+
+    #[tokio::test]
+    async fn set_tab_bar_position_updates_layout_for_all_four_sides() {
+        use termul_core::TabBarPosition;
+        let store = Store::open_in_memory().unwrap();
+        let mut state = make_test_state(store, Config::default());
+        assert_eq!(state.config.tab_bar_position, TabBarPosition::Bottom);
+
+        let (cid, mut rx) = register_client(&mut state, 64);
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    cols: 100,
+                    rows: 30,
+                    window: None,
+                    create_if_missing: true,
+                },
+            )
+            .await;
+        let win_id = state.window_order[0].clone();
+        let snap_bottom = state.build_ui_snapshot(&win_id, 100, 30);
+        assert_eq!(snap_bottom.splits[0].rect, Rect::new(0, 0, 100, 29));
+
+        for (pos, expected_rect) in [
+            (TabBarPosition::Top, Rect::new(0, 1, 100, 29)),
+            (TabBarPosition::Left, Rect::new(24, 0, 76, 30)),
+            (TabBarPosition::Right, Rect::new(0, 0, 76, 30)),
+            (TabBarPosition::Bottom, Rect::new(0, 0, 100, 29)),
+        ] {
+            while rx.try_recv().is_ok() {}
+            state
+                .handle_client_msg(
+                    cid,
+                    ClientMsg::Action(CommandAction::SetTabBarPosition(pos)),
+                )
+                .await;
+            let snap = state.build_ui_snapshot(&win_id, 100, 30);
+            assert_eq!(snap.splits[0].rect, expected_rect, "position {pos:?}");
+            let mut saw_cfg = false;
+            while let Ok(msg) = rx.try_recv() {
+                if matches!(msg, ServerMsg::ConfigUpdated { ref config, .. } if config.tab_bar_position == pos)
+                {
+                    saw_cfg = true;
+                }
+            }
+            assert!(saw_cfg, "expected ConfigUpdated for {pos:?}");
+        }
 
         state.sighup_all_ptys();
     }
