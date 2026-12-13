@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use termul_core::{
-    config_path, db_path, now_unix_secs, pid_path_for_socket, socket_path, Config,
+    config_path, db_path, now_unix_secs, pid_path_for_socket, socket_path,
+    socket_path_within_limit, Config,
 };
 use termul_proto::framing::{read_frame, write_frame};
 use termul_proto::{ClientMsg, ServerMsg};
@@ -84,6 +85,14 @@ fn bind_socket_private(sock: &Path) -> Result<UnixListener> {
 /// Runs the termul Unix-socket daemon until `Shutdown` or `SIGTERM`/`SIGINT`.
 pub async fn run_daemon() -> Result<()> {
     let sock = socket_path();
+    if !socket_path_within_limit(&sock) {
+        anyhow::bail!(
+            "socket path is {} bytes, exceeding this platform's {}-byte Unix socket limit: {}",
+            sock.as_os_str().as_encoded_bytes().len(),
+            termul_core::paths::MAX_SOCKET_PATH_BYTES,
+            sock.display()
+        );
+    }
     let db = db_path();
     let cfg_path = config_path();
     let pid_file = pid_path_for_socket(&sock);

@@ -11,6 +11,10 @@ fn default_tab_bar_width() -> u16 {
     DEFAULT_SIDEBAR_WIDTH
 }
 
+fn default_dim_inactive_splits() -> bool {
+    true
+}
+
 #[derive(Debug)]
 pub enum ConfigError {
     Io(std::io::Error),
@@ -44,6 +48,8 @@ pub struct Config {
     #[serde(default = "default_tab_bar_width", alias = "status_bar_width")]
     pub tab_bar_width: u16,
     pub nerd_fonts: NerdFontsMode,
+    #[serde(default = "default_dim_inactive_splits")]
+    pub dim_inactive_splits: bool,
     pub keys: KeysConfig,
     pub archive: ArchiveConfig,
     pub persistence: PersistenceConfig,
@@ -53,10 +59,11 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            theme: "tokyo-night".to_string(),
+            theme: "obsidian".to_string(),
             tab_bar_position: TabBarPosition::Bottom,
             tab_bar_width: DEFAULT_SIDEBAR_WIDTH,
             nerd_fonts: NerdFontsMode::Auto,
+            dim_inactive_splits: true,
             keys: KeysConfig::default(),
             archive: ArchiveConfig::default(),
             persistence: PersistenceConfig::default(),
@@ -86,6 +93,32 @@ impl Config {
                 Self::default()
             }
         }
+    }
+
+    /// Serializes configuration to TOML and writes it atomically to `path`.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), std::io::Error> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::paths::ensure_dir_mode(parent, 0o700)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+        }
+        let body =
+            toml::to_string_pretty(self).map_err(|e| std::io::Error::other(e.to_string()))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp = parent.join(format!(".config.toml.tmp.{}", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -222,6 +255,8 @@ pub struct KeysConfig {
     pub next_tab: String,
     pub prev_window: String,
     pub next_window: String,
+    pub last_window: String,
+    pub settings: String,
 }
 
 impl Default for KeysConfig {
@@ -235,6 +270,8 @@ impl Default for KeysConfig {
             next_tab: "shift+right".to_string(),
             prev_window: "ctrl+shift+left".to_string(),
             next_window: "ctrl+shift+right".to_string(),
+            last_window: "alt+tab".to_string(),
+            settings: "cmd+,".to_string(),
         }
     }
 }
@@ -368,9 +405,10 @@ mod tests {
     #[test]
     fn defaults_and_duration_parsing() {
         let cfg = Config::default();
-        assert_eq!(cfg.theme, "tokyo-night");
+        assert_eq!(cfg.theme, "obsidian");
         assert_eq!(cfg.tab_bar_position, TabBarPosition::Bottom);
         assert_eq!(cfg.tab_bar_width, DEFAULT_SIDEBAR_WIDTH);
+        assert!(cfg.dim_inactive_splits);
         assert_eq!(cfg.archive.idle_timeout_secs(), 7200);
         assert_eq!(cfg.archive.retention_secs(), Some(14 * 86400));
         assert_eq!(cfg.ssh.styles.len(), 2);
@@ -402,8 +440,10 @@ status_bar_width = 20
         assert_eq!(alias_cfg.tab_bar_position, TabBarPosition::Left);
         assert_eq!(alias_cfg.tab_bar_width, 20);
 
-        let right_cfg: Config = toml::from_str("tab_bar_position = \"right\"\n").unwrap();
+        let right_cfg: Config =
+            toml::from_str("tab_bar_position = \"right\"\ndim_inactive_splits = false\n").unwrap();
         assert_eq!(right_cfg.tab_bar_position, TabBarPosition::Right);
+        assert!(!right_cfg.dim_inactive_splits);
     }
 
     #[test]
@@ -486,6 +526,17 @@ retention = "999999999999y"
         let missing = dir.join("missing.toml");
         assert!(matches!(Config::load_checked(&missing), Err(ConfigError::Io(_))));
         assert_eq!(Config::load_from_path(&missing), Config::default());
+
+        // Round-trip save_to_path and new key defaults
+        let mut custom = Config::default();
+        assert_eq!(custom.keys.last_window, "alt+tab");
+        assert_eq!(custom.keys.settings, "cmd+,");
+        custom.theme = "rose-pine".to_string();
+        custom.tab_bar_position = TabBarPosition::Left;
+        let saved = dir.join("nested").join("config.toml");
+        custom.save_to_path(&saved).unwrap();
+        let reloaded = Config::load_checked(&saved).unwrap();
+        assert_eq!(reloaded, custom);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -5,7 +5,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Maximum usable Unix socket path length excluding trailing NUL (`sun_path` is 104 on macOS, 108 on Linux).
-const MAX_SOCKET_PATH_BYTES: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+pub const MAX_SOCKET_PATH_BYTES: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
 
 fn current_uid() -> u32 {
     unsafe { libc::geteuid() }
@@ -18,7 +18,11 @@ fn abs_env_path(var: &str) -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
 }
 
-fn socket_path_fits(path: &Path) -> bool {
+/// True when `path` is short enough to be bound as a Unix domain socket on this
+/// platform. Exposed so callers that choose a socket path (notably tests and
+/// anyone honoring a `TERMUL_SOCKET` override) can validate before `bind` fails
+/// with an opaque OS error.
+pub fn socket_path_within_limit(path: &Path) -> bool {
     path.as_os_str().as_encoded_bytes().len() <= MAX_SOCKET_PATH_BYTES
 }
 
@@ -45,7 +49,7 @@ pub fn socket_path() -> PathBuf {
 
     if let Some(runtime) = abs_env_path("XDG_RUNTIME_DIR") {
         let candidate = runtime.join("termul.sock");
-        if socket_path_fits(&candidate) {
+        if socket_path_within_limit(&candidate) {
             return candidate;
         }
     }
@@ -53,7 +57,7 @@ pub fn socket_path() -> PathBuf {
     let uid = current_uid();
     let tmp = abs_env_path("TMPDIR").unwrap_or_else(std::env::temp_dir);
     let candidate = tmp.join(format!("termul-{uid}")).join("termul.sock");
-    if socket_path_fits(&candidate) {
+    if socket_path_within_limit(&candidate) {
         return candidate;
     }
 
@@ -220,10 +224,10 @@ mod tests {
     }
 
     #[test]
-    fn socket_path_fits_checks_limit() {
+    fn socket_path_within_limit_checks_limit() {
         let short = PathBuf::from("/tmp/termul-501/termul.sock");
-        assert!(socket_path_fits(&short));
+        assert!(socket_path_within_limit(&short));
         let long = PathBuf::from(format!("/{}/termul.sock", "a".repeat(120)));
-        assert!(!socket_path_fits(&long));
+        assert!(!socket_path_within_limit(&long));
     }
 }

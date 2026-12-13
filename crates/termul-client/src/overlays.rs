@@ -7,6 +7,10 @@ use termul_proto::{CommandAction, SearchHit, UiSnapshot};
 pub enum PromptKind {
     RenameTab(TabId),
     SaveFavorite(TabId),
+    RenameFavorite {
+        id: FavoriteId,
+        current_name: String,
+    },
     CreateWindow,
     RenameWindow {
         id: WindowId,
@@ -19,7 +23,6 @@ pub enum QuickItemKind {
     Favorite(FavoriteId),
     ActiveTab(TabId),
     ArchivedTab(TabId),
-    SshHost(String),
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +55,9 @@ pub enum PaletteAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayTrigger {
     QuickSwitcher,
+    SshPicker,
+    FavoriteManager,
+    Settings,
     ArchiveDrawer,
     ScrollbackSearch,
     WindowSwitcher,
@@ -62,11 +68,25 @@ pub enum OverlayTrigger {
     SaveCurrentFavorite,
 }
 
+pub const SETTINGS_ROW_COUNT: usize = 9;
+
 #[derive(Debug, Clone)]
 pub enum OverlayState {
     None,
     QuickSwitcher {
         query: String,
+        selected: usize,
+        cmd_hold_cycling: bool,
+    },
+    SshPicker {
+        query: String,
+        selected: usize,
+    },
+    FavoriteManager {
+        query: String,
+        selected: usize,
+    },
+    Settings {
         selected: usize,
     },
     CommandPalette {
@@ -125,6 +145,16 @@ pub fn all_palette_entries() -> Vec<PaletteEntry> {
             action: PaletteAction::FocusRelativeTab(-1),
         },
         PaletteEntry {
+            name: "Last Used Tab",
+            shortcut: "Ctrl+Space Tab",
+            action: PaletteAction::Command(CommandAction::FocusLastTab),
+        },
+        PaletteEntry {
+            name: "Pin All Tabs",
+            shortcut: "",
+            action: PaletteAction::Command(CommandAction::PinAllTabs),
+        },
+        PaletteEntry {
             name: "Split Right",
             shortcut: "Ctrl+Space \\",
             action: PaletteAction::Command(CommandAction::Split(Axis::Horizontal)),
@@ -170,9 +200,24 @@ pub fn all_palette_entries() -> Vec<PaletteEntry> {
             action: PaletteAction::OpenOverlay(OverlayTrigger::ArchiveDrawer),
         },
         PaletteEntry {
-            name: "Quick Switcher (Tabs, Favorites, Archive, SSH)",
+            name: "Quick Switcher (Tabs, Favorites, Archive)",
             shortcut: "Cmd+P / Ctrl+Space p",
             action: PaletteAction::OpenOverlay(OverlayTrigger::QuickSwitcher),
+        },
+        PaletteEntry {
+            name: "Pick SSH Host",
+            shortcut: "",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::SshPicker),
+        },
+        PaletteEntry {
+            name: "Manage Favorites (Spawn / Rename / Delete)",
+            shortcut: "",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::FavoriteManager),
+        },
+        PaletteEntry {
+            name: "Open Settings",
+            shortcut: "Cmd+,",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::Settings),
         },
         PaletteEntry {
             name: "Search Scrollback",
@@ -193,6 +238,11 @@ pub fn all_palette_entries() -> Vec<PaletteEntry> {
             name: "Previous Window",
             shortcut: "Ctrl+Shift+Left / Ctrl+Space (",
             action: PaletteAction::FocusRelativeWindow(-1),
+        },
+        PaletteEntry {
+            name: "Last Used Window",
+            shortcut: "Opt+Tab",
+            action: PaletteAction::Command(CommandAction::SwitchLastWindow),
         },
         PaletteEntry {
             name: "Create New Window",
@@ -319,19 +369,6 @@ pub fn filter_quick_items(snapshot: &UiSnapshot, query: &str) -> Vec<QuickItem> 
         }
     }
 
-    for host in &snapshot.ssh_hosts {
-        let hay = format!("{host} ssh");
-        if let Some(score) = score_str(&hay, &mut matcher, &mut buf) {
-            rest.push(QuickItem {
-                label: host.clone(),
-                detail: "ssh host".to_string(),
-                group: "SSH",
-                kind: QuickItemKind::SshHost(host.clone()),
-                score,
-            });
-        }
-    }
-
     if pat.is_some() {
         rest.sort_by_key(|a| std::cmp::Reverse(a.score));
     }
@@ -339,6 +376,51 @@ pub fn filter_quick_items(snapshot: &UiSnapshot, query: &str) -> Vec<QuickItem> 
     // Favorites remain pinned at top of Quick Switcher.
     favs.extend(rest);
     favs
+}
+
+pub fn filter_ssh_hosts<'a>(snapshot: &'a UiSnapshot, query: &str) -> Vec<&'a str> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return snapshot.ssh_hosts.iter().map(String::as_str).collect();
+    }
+    let mut matcher = Matcher::new(NucleoConfig::DEFAULT);
+    let pat = Pattern::parse(trimmed, CaseMatching::Ignore, Normalization::Smart);
+    let mut buf = Vec::new();
+    let mut scored: Vec<(u32, &'a str)> = snapshot
+        .ssh_hosts
+        .iter()
+        .filter_map(|host| {
+            buf.clear();
+            pat.score(Utf32Str::new(host, &mut buf), &mut matcher)
+                .map(|s| (s, host.as_str()))
+        })
+        .collect();
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    scored.into_iter().map(|(_, h)| h).collect()
+}
+
+pub fn filter_favorites<'a>(
+    snapshot: &'a UiSnapshot,
+    query: &str,
+) -> Vec<&'a termul_proto::FavoriteSummary> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return snapshot.favorites.iter().collect();
+    }
+    let mut matcher = Matcher::new(NucleoConfig::DEFAULT);
+    let pat = Pattern::parse(trimmed, CaseMatching::Ignore, Normalization::Smart);
+    let mut buf = Vec::new();
+    let mut scored: Vec<(u32, &'a termul_proto::FavoriteSummary)> = snapshot
+        .favorites
+        .iter()
+        .filter_map(|fav| {
+            buf.clear();
+            pat.score(Utf32Str::new(&fav.name, &mut buf), &mut matcher)
+                .map(|s| (s, fav))
+        })
+        .collect();
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    scored.into_iter().map(|(_, f)| f).collect()
 }
 
 pub fn filter_palette_entries(query: &str) -> Vec<PaletteEntry> {
@@ -420,6 +502,28 @@ pub fn format_age(secs: i64) -> String {
     }
 }
 
+/// Returns sorted, deduplicated UTF-32 char indices in `label` that match `query`.
+pub fn fuzzy_match_indices(label: &str, query: &str) -> Vec<u32> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || label.is_empty() {
+        return Vec::new();
+    }
+    let mut matcher = Matcher::new(NucleoConfig::DEFAULT);
+    let pat = Pattern::parse(trimmed, CaseMatching::Ignore, Normalization::Smart);
+    let mut buf = Vec::new();
+    let mut indices = Vec::new();
+    if pat
+        .indices(Utf32Str::new(label, &mut buf), &mut matcher, &mut indices)
+        .is_some()
+    {
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    } else {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,6 +544,7 @@ mod tests {
                 is_favorite: false,
                 split_count: 1,
                 is_active: true,
+                preview: None,
             }],
             focused_split: SplitId::from("s1"),
             zoomed: false,
@@ -456,11 +561,14 @@ mod tests {
                 archived_at: 100,
                 status_label: "● running: cargo".into(),
                 ssh_alias: None,
+                split_count: 1,
+                preview: None,
             }],
             favorites: vec![FavoriteSummary {
                 id: FavoriteId::from("f1"),
                 name: "api-stack".into(),
                 split_count: 3,
+                preview: None,
             }],
             ssh_hosts: vec!["prod-api".into(), "staging-db".into()],
         };
@@ -471,8 +579,11 @@ mod tests {
 
         let filtered = filter_quick_items(&snap, "api");
         assert_eq!(filtered[0].group, "★ Favorite");
-        assert!(filtered.iter().any(|i| i.label == "prod-api"));
+        assert!(!filtered.iter().any(|i| i.label == "prod-api"));
         assert!(!filtered.iter().any(|i| i.label == "staging-db"));
+
+        let ssh_filtered = filter_ssh_hosts(&snap, "prod");
+        assert_eq!(ssh_filtered, vec!["prod-api"]);
     }
 
     #[test]
@@ -480,5 +591,19 @@ mod tests {
         let entries = filter_palette_entries("spl r");
         assert!(!entries.is_empty());
         assert_eq!(entries[0].name, "Split Right");
+    }
+
+    #[test]
+    fn fuzzy_match_indices_extracts_char_positions_safely() {
+        assert!(fuzzy_match_indices("api-server", "").is_empty());
+        assert!(fuzzy_match_indices("api-server", "   ").is_empty());
+        let idxs = fuzzy_match_indices("Split Right", "sr");
+        assert!(!idxs.is_empty());
+        assert!(idxs.contains(&0));
+        assert!(idxs.contains(&6));
+
+        // Multibyte UTF-8 label stays bounded by char count
+        let utf8 = fuzzy_match_indices("日本語-api", "api");
+        assert_eq!(utf8, vec![4, 5, 6]);
     }
 }

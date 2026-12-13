@@ -1,14 +1,19 @@
 use crate::overlays::{
-    filter_archived_tabs, filter_palette_entries, filter_quick_items, OverlayState, OverlayTrigger,
-    PaletteAction, PromptKind, QuickItemKind,
+    filter_archived_tabs, filter_favorites, filter_palette_entries, filter_quick_items,
+    filter_ssh_hosts, OverlayState, OverlayTrigger, PaletteAction, PromptKind, QuickItem,
+    QuickItemKind, SETTINGS_ROW_COUNT,
 };
-use crate::renderer::{HitRegions, SelectionOverlay, SplitGrid};
+use crate::renderer::{HitRegions, SelectionOverlay, SplitGrid, TabDragOverlay};
 use crossterm::event::{
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use termul_core::{Axis, BorderSegment, Config, Direction, Rect, SplitId, TabId, WindowId};
+use termul_core::{
+    Axis, BorderSegment, Config, Direction, NerdFontsMode, Rect, SplitId, TabBarPosition, TabId,
+    Theme, WindowId,
+};
 use termul_proto::{ClientMsg, CommandAction, MouseMode, UiSnapshot, FLAG_WIDE_CHAR_SPACER};
 
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(450);
@@ -41,10 +46,17 @@ struct LastClick {
     count: u8,
 }
 
+#[derive(Debug, Clone)]
+pub struct TabDragState {
+    pub tab_id: TabId,
+    pub target_index: Option<usize>,
+    pub moved: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct MouseDragState {
     pub dragging_border: Option<BorderSegment>,
-    pub dragging_tab: Option<TabId>,
+    pub dragging_tab: Option<TabDragState>,
     pub selecting: Option<TextSelection>,
     pub mouse_capture: Option<(SplitId, Rect, MouseMode)>,
     last_click: Option<LastClick>,
@@ -57,6 +69,14 @@ impl MouseDragState {
         self.selecting = None;
         self.mouse_capture = None;
         self.last_click = None;
+    }
+
+    pub fn tab_drag_overlay(&self) -> Option<TabDragOverlay> {
+        let drag = self.dragging_tab.as_ref().filter(|d| d.moved)?;
+        Some(TabDragOverlay {
+            dragged_tab: drag.tab_id.clone(),
+            target_index: drag.target_index,
+        })
     }
 
     pub fn selection_overlay(&self) -> Option<SelectionOverlay> {
@@ -187,6 +207,8 @@ pub struct ResolvedKeys {
     pub next_tab: Option<KeyCombo>,
     pub prev_window: Option<KeyCombo>,
     pub next_window: Option<KeyCombo>,
+    pub last_window: Option<KeyCombo>,
+    pub settings: Option<KeyCombo>,
 }
 
 impl Default for ResolvedKeys {
@@ -223,6 +245,14 @@ impl ResolvedKeys {
                 &config.keys.next_window,
                 KeyCombo::new(KeyModifiers::CONTROL | KeyModifiers::SHIFT, KeyCode::Right),
             ),
+            last_window: resolve_optional_combo(
+                &config.keys.last_window,
+                KeyCombo::new(KeyModifiers::ALT, KeyCode::Tab),
+            ),
+            settings: resolve_optional_combo(
+                &config.keys.settings,
+                KeyCombo::new(KeyModifiers::SUPER, KeyCode::Char(',')),
+            ),
         }
     }
 }
@@ -232,21 +262,26 @@ pub struct InputController {
     pub overlay: OverlayState,
     pub mouse: MouseDragState,
     pub keys: ResolvedKeys,
+    pub config: Config,
 }
 
 impl Default for InputController {
     fn default() -> Self {
+        let config = Config::default();
+        let keys = ResolvedKeys::from_config(&config);
         Self {
             prefix_active: false,
             overlay: OverlayState::None,
             mouse: MouseDragState::default(),
-            keys: ResolvedKeys::default(),
+            keys,
+            config,
         }
     }
 }
 
 impl InputController {
     pub fn apply_config(&mut self, config: &Config) {
+        self.config = config.clone();
         self.keys = ResolvedKeys::from_config(config);
     }
 
@@ -272,7 +307,9 @@ impl InputController {
                     input.push_str(&clean);
                     return InputOutcome::Redraw;
                 }
-                OverlayState::QuickSwitcher { query, selected }
+                OverlayState::QuickSwitcher { query, selected, .. }
+                | OverlayState::SshPicker { query, selected }
+                | OverlayState::FavoriteManager { query, selected }
                 | OverlayState::CommandPalette { query, selected }
                 | OverlayState::ArchiveDrawer { query, selected }
                 | OverlayState::WindowSwitcher { query, selected } => {
@@ -294,6 +331,7 @@ impl InputController {
                     });
                 }
                 OverlayState::None
+                | OverlayState::Settings { .. }
                 | OverlayState::PinnedCloseConfirm
                 | OverlayState::DeleteWindowConfirm { .. } => {
                     return InputOutcome::None;
@@ -313,7 +351,35 @@ impl InputController {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, snap: Option<&UiSnapshot>) -> InputOutcome {
-        if key.kind == KeyEventKind::Release || matches!(key.code, KeyCode::Modifier(_)) {
+        if key.kind == KeyEventKind::Release {
+            if is_super_modifier(key.code)
+                && matches!(
+                    self.overlay,
+                    OverlayState::QuickSwitcher {
+                        cmd_hold_cycling: true,
+                        ..
+                    }
+                )
+            {
+                if let OverlayState::QuickSwitcher {
+                    query,
+                    selected,
+                    cmd_hold_cycling: true,
+                } = std::mem::replace(&mut self.overlay, OverlayState::None)
+                {
+                    if let Some(s) = snap {
+                        let items = filter_quick_items(s, &query);
+                        if !items.is_empty() {
+                            let idx = selected.min(items.len() - 1);
+                            return activate_quick_item(&items[idx]);
+                        }
+                    }
+                    return InputOutcome::Redraw;
+                }
+            }
+            return InputOutcome::None;
+        }
+        if matches!(key.code, KeyCode::Modifier(_)) {
             return InputOutcome::None;
         }
         self.mouse.selecting = None;
@@ -324,6 +390,11 @@ impl InputController {
         }
 
         // 2. Direct configured shortcuts (CSI u / Super / custom combos).
+        if self.keys.settings.as_ref().is_some_and(|k| k.matches(&key)) {
+            self.prefix_active = false;
+            self.set_overlay(OverlayState::Settings { selected: 0 });
+            return InputOutcome::Redraw;
+        }
         if self.keys.command_palette.matches(&key) {
             self.prefix_active = false;
             self.set_overlay(OverlayState::CommandPalette {
@@ -337,6 +408,7 @@ impl InputController {
             self.set_overlay(OverlayState::QuickSwitcher {
                 query: String::new(),
                 selected: 0,
+                cmd_hold_cycling: false,
             });
             return InputOutcome::Redraw;
         }
@@ -370,6 +442,10 @@ impl InputController {
         if self.keys.next_tab.as_ref().is_some_and(|k| k.matches(&key)) {
             self.prefix_active = false;
             return focus_relative_tab(snap, 1);
+        }
+        if self.keys.last_window.as_ref().is_some_and(|k| k.matches(&key)) {
+            self.prefix_active = false;
+            return InputOutcome::Send(ClientMsg::Action(CommandAction::SwitchLastWindow));
         }
 
         // 3. Universal prefix chord (default Ctrl+Space) — checked before hardcoded Cmd+T
@@ -438,10 +514,12 @@ impl InputController {
 
     fn handle_prefix_chord(&mut self, key: KeyEvent, snap: Option<&UiSnapshot>) -> InputOutcome {
         match key.code {
+            KeyCode::Tab => InputOutcome::Send(ClientMsg::Action(CommandAction::FocusLastTab)),
             KeyCode::Char('p') => {
                 self.set_overlay(OverlayState::QuickSwitcher {
                     query: String::new(),
                     selected: 0,
+                    cmd_hold_cycling: false,
                 });
                 InputOutcome::Redraw
             }
@@ -598,6 +676,62 @@ impl InputController {
         }
     }
 
+    fn apply_settings_step(&mut self, row: usize, delta: isize) -> InputOutcome {
+        let mut next = self.config.clone();
+        match row {
+            0 => {
+                let themes = Theme::AVAILABLE_NAMES;
+                let cur = themes.iter().position(|t| *t == next.theme).unwrap_or(0) as isize;
+                let next_idx = (cur + delta).rem_euclid(themes.len() as isize) as usize;
+                next.theme = themes[next_idx].to_string();
+            }
+            1 => {
+                let positions = [
+                    TabBarPosition::Bottom,
+                    TabBarPosition::Top,
+                    TabBarPosition::Left,
+                    TabBarPosition::Right,
+                ];
+                let cur = positions
+                    .iter()
+                    .position(|p| *p == next.tab_bar_position)
+                    .unwrap_or(0) as isize;
+                let next_idx = (cur + delta).rem_euclid(positions.len() as isize) as usize;
+                next.tab_bar_position = positions[next_idx];
+            }
+            2 => {
+                let cur = next.tab_bar_width as isize;
+                next.tab_bar_width = (cur + delta * 2).clamp(8, 48) as u16;
+            }
+            3 => {
+                let modes = [NerdFontsMode::Auto, NerdFontsMode::True, NerdFontsMode::False];
+                let cur = modes
+                    .iter()
+                    .position(|m| *m == next.nerd_fonts)
+                    .unwrap_or(0) as isize;
+                let next_idx = (cur + delta).rem_euclid(modes.len() as isize) as usize;
+                next.nerd_fonts = modes[next_idx];
+            }
+            4 => {
+                next.dim_inactive_splits = !next.dim_inactive_splits;
+            }
+            5 => {
+                next.archive.enabled = !next.archive.enabled;
+            }
+            6 => {
+                next.persistence.restore_on_reboot = !next.persistence.restore_on_reboot;
+            }
+            7 => {
+                next.ssh.enabled = !next.ssh.enabled;
+            }
+            _ => return InputOutcome::Redraw,
+        }
+        self.apply_config(&next);
+        InputOutcome::Send(ClientMsg::Action(CommandAction::UpdateConfig(Box::new(
+            next,
+        ))))
+    }
+
     fn trigger_delete_window(
         &mut self,
         window_id: WindowId,
@@ -709,6 +843,22 @@ impl InputController {
                                 }))
                             }
                         }
+                        PromptKind::RenameFavorite { id, current_name } => {
+                            if trimmed.is_empty() {
+                                self.overlay = OverlayState::TextPrompt {
+                                    kind: PromptKind::RenameFavorite { id, current_name },
+                                    input,
+                                };
+                                InputOutcome::Redraw
+                            } else {
+                                InputOutcome::Send(ClientMsg::Action(
+                                    CommandAction::RenameFavorite {
+                                        favorite_id: id,
+                                        new_name: trimmed.to_string(),
+                                    },
+                                ))
+                            }
+                        }
                         PromptKind::CreateWindow => {
                             if trimmed.is_empty() {
                                 self.overlay = OverlayState::TextPrompt {
@@ -760,59 +910,285 @@ impl InputController {
             OverlayState::QuickSwitcher {
                 mut query,
                 mut selected,
+                mut cmd_hold_cycling,
             } => {
                 let Some(s) = snap else {
                     return InputOutcome::Redraw;
                 };
                 let items = filter_quick_items(s, &query);
                 selected = selected.min(items.len().saturating_sub(1));
+                let step_forward = self.keys.quick_switcher.matches(&key);
+                let step_backward = (key.modifiers == (KeyModifiers::SUPER | KeyModifiers::SHIFT)
+                    && matches!(key.code, KeyCode::Char('p' | 'P')))
+                    || (cmd_hold_cycling
+                        && key.modifiers == KeyModifiers::SHIFT
+                        && matches!(key.code, KeyCode::Char('p' | 'P')));
+
+                if step_forward {
+                    cmd_hold_cycling = true;
+                    if !items.is_empty() {
+                        selected = (selected + 1) % items.len();
+                    }
+                    self.overlay = OverlayState::QuickSwitcher {
+                        query,
+                        selected,
+                        cmd_hold_cycling,
+                    };
+                    return InputOutcome::Redraw;
+                }
+                if step_backward {
+                    cmd_hold_cycling = true;
+                    if !items.is_empty() {
+                        selected = if selected == 0 {
+                            items.len() - 1
+                        } else {
+                            selected - 1
+                        };
+                    }
+                    self.overlay = OverlayState::QuickSwitcher {
+                        query,
+                        selected,
+                        cmd_hold_cycling,
+                    };
+                    return InputOutcome::Redraw;
+                }
+
                 match key.code {
                     KeyCode::Down => {
                         if !items.is_empty() {
                             selected = (selected + 1).min(items.len() - 1);
                         }
-                        self.overlay = OverlayState::QuickSwitcher { query, selected };
+                        self.overlay = OverlayState::QuickSwitcher {
+                            query,
+                            selected,
+                            cmd_hold_cycling,
+                        };
                         InputOutcome::Redraw
                     }
                     KeyCode::Up => {
                         selected = selected.saturating_sub(1);
-                        self.overlay = OverlayState::QuickSwitcher { query, selected };
+                        self.overlay = OverlayState::QuickSwitcher {
+                            query,
+                            selected,
+                            cmd_hold_cycling,
+                        };
                         InputOutcome::Redraw
                     }
                     KeyCode::Enter => {
                         if let Some(item) = items.get(selected) {
-                            match &item.kind {
-                                QuickItemKind::Favorite(fid) => InputOutcome::Send(
-                                    ClientMsg::Action(CommandAction::SpawnFavorite(fid.clone())),
-                                ),
-                                QuickItemKind::ActiveTab(tid) => InputOutcome::Send(
-                                    ClientMsg::Action(CommandAction::FocusTab(tid.clone())),
-                                ),
-                                QuickItemKind::ArchivedTab(tid) => InputOutcome::Send(
-                                    ClientMsg::Action(CommandAction::RestoreTab(tid.clone())),
-                                ),
-                                QuickItemKind::SshHost(alias) => InputOutcome::Send(
-                                    ClientMsg::Action(CommandAction::LaunchSsh {
-                                        alias: alias.clone(),
-                                    }),
-                                ),
-                            }
+                            activate_quick_item(item)
                         } else {
                             InputOutcome::Redraw
                         }
                     }
                     KeyCode::Backspace => {
                         query.pop();
-                        self.overlay = OverlayState::QuickSwitcher { query, selected: 0 };
+                        self.overlay = OverlayState::QuickSwitcher {
+                            query,
+                            selected: 0,
+                            cmd_hold_cycling: false,
+                        };
                         InputOutcome::Redraw
                     }
                     KeyCode::Char(c) if is_plain_text_mod => {
-                        query.push(c);
-                        self.overlay = OverlayState::QuickSwitcher { query, selected: 0 };
+                        query.push(typed_char(c, key.modifiers));
+                        self.overlay = OverlayState::QuickSwitcher {
+                            query,
+                            selected: 0,
+                            cmd_hold_cycling: false,
+                        };
                         InputOutcome::Redraw
                     }
                     _ => {
-                        self.overlay = OverlayState::QuickSwitcher { query, selected };
+                        self.overlay = OverlayState::QuickSwitcher {
+                            query,
+                            selected,
+                            cmd_hold_cycling,
+                        };
+                        InputOutcome::None
+                    }
+                }
+            }
+            OverlayState::SshPicker {
+                mut query,
+                mut selected,
+            } => {
+                let Some(s) = snap else {
+                    return InputOutcome::Redraw;
+                };
+                let hosts = filter_ssh_hosts(s, &query);
+                selected = selected.min(hosts.len().saturating_sub(1));
+                match key.code {
+                    KeyCode::Down => {
+                        if !hosts.is_empty() {
+                            selected = (selected + 1).min(hosts.len() - 1);
+                        }
+                        self.overlay = OverlayState::SshPicker { query, selected };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                        self.overlay = OverlayState::SshPicker { query, selected };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Enter => {
+                        if let Some(host) = hosts.get(selected) {
+                            InputOutcome::Send(ClientMsg::Action(CommandAction::LaunchSsh {
+                                alias: (*host).to_string(),
+                            }))
+                        } else {
+                            InputOutcome::Redraw
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        query.pop();
+                        self.overlay = OverlayState::SshPicker { query, selected: 0 };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Char(c) if is_plain_text_mod => {
+                        query.push(typed_char(c, key.modifiers));
+                        self.overlay = OverlayState::SshPicker { query, selected: 0 };
+                        InputOutcome::Redraw
+                    }
+                    _ => {
+                        self.overlay = OverlayState::SshPicker { query, selected };
+                        InputOutcome::None
+                    }
+                }
+            }
+            OverlayState::FavoriteManager {
+                mut query,
+                mut selected,
+            } => {
+                let Some(s) = snap else {
+                    return InputOutcome::Redraw;
+                };
+                let favs = filter_favorites(s, &query);
+                selected = selected.min(favs.len().saturating_sub(1));
+                match key.code {
+                    KeyCode::Down => {
+                        if !favs.is_empty() {
+                            selected = (selected + 1).min(favs.len() - 1);
+                        }
+                        self.overlay = OverlayState::FavoriteManager { query, selected };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                        self.overlay = OverlayState::FavoriteManager { query, selected };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Enter => {
+                        if let Some(fav) = favs.get(selected) {
+                            InputOutcome::Send(ClientMsg::Action(CommandAction::SpawnFavorite(
+                                fav.id.clone(),
+                            )))
+                        } else {
+                            InputOutcome::Redraw
+                        }
+                    }
+                    KeyCode::Char('n' | 'N') if key.modifiers == KeyModifiers::CONTROL => {
+                        if !s.active_tab.as_str().is_empty() {
+                            self.set_overlay(OverlayState::TextPrompt {
+                                kind: PromptKind::SaveFavorite(s.active_tab.clone()),
+                                input: query,
+                            });
+                        } else {
+                            self.overlay = OverlayState::FavoriteManager { query, selected };
+                        }
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Char('r' | 'R') if key.modifiers == KeyModifiers::CONTROL => {
+                        if let Some(fav) = favs.get(selected) {
+                            let id = fav.id.clone();
+                            let name = fav.name.clone();
+                            self.set_overlay(OverlayState::TextPrompt {
+                                kind: PromptKind::RenameFavorite {
+                                    id,
+                                    current_name: name.clone(),
+                                },
+                                input: name,
+                            });
+                        } else {
+                            self.overlay = OverlayState::FavoriteManager { query, selected };
+                        }
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Delete | KeyCode::Char('d' | 'D')
+                        if key.code == KeyCode::Delete || key.modifiers == KeyModifiers::CONTROL =>
+                    {
+                        if let Some(fav) = favs.get(selected) {
+                            let fid = fav.id.clone();
+                            self.overlay = OverlayState::FavoriteManager {
+                                query,
+                                selected: selected.saturating_sub(1),
+                            };
+                            InputOutcome::Send(ClientMsg::Action(CommandAction::DeleteFavorite(
+                                fid,
+                            )))
+                        } else {
+                            self.overlay = OverlayState::FavoriteManager { query, selected };
+                            InputOutcome::Redraw
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        query.pop();
+                        self.overlay = OverlayState::FavoriteManager { query, selected: 0 };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Char(c) if is_plain_text_mod => {
+                        query.push(typed_char(c, key.modifiers));
+                        self.overlay = OverlayState::FavoriteManager { query, selected: 0 };
+                        InputOutcome::Redraw
+                    }
+                    _ => {
+                        self.overlay = OverlayState::FavoriteManager { query, selected };
+                        InputOutcome::None
+                    }
+                }
+            }
+            OverlayState::Settings { mut selected } => {
+                selected = selected.min(SETTINGS_ROW_COUNT.saturating_sub(1));
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') if is_plain_text_mod => {
+                        selected = selected.saturating_sub(1);
+                        self.overlay = OverlayState::Settings { selected };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if is_plain_text_mod => {
+                        selected = (selected + 1).min(SETTINGS_ROW_COUNT.saturating_sub(1));
+                        self.overlay = OverlayState::Settings { selected };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Char('o' | 'O') if is_plain_text_mod => {
+                        InputOutcome::Send(ClientMsg::Action(CommandAction::OpenConfigFile))
+                    }
+                    KeyCode::Left | KeyCode::Char('h') if is_plain_text_mod => {
+                        self.overlay = OverlayState::Settings { selected };
+                        if selected == SETTINGS_ROW_COUNT - 1 {
+                            InputOutcome::Redraw
+                        } else {
+                            self.apply_settings_step(selected, -1)
+                        }
+                    }
+                    KeyCode::Right | KeyCode::Char('l') if is_plain_text_mod => {
+                        self.overlay = OverlayState::Settings { selected };
+                        if selected == SETTINGS_ROW_COUNT - 1 {
+                            InputOutcome::Redraw
+                        } else {
+                            self.apply_settings_step(selected, 1)
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        if selected == SETTINGS_ROW_COUNT - 1 {
+                            InputOutcome::Send(ClientMsg::Action(CommandAction::OpenConfigFile))
+                        } else {
+                            self.overlay = OverlayState::Settings { selected };
+                            self.apply_settings_step(selected, 1)
+                        }
+                    }
+                    _ => {
+                        self.overlay = OverlayState::Settings { selected };
                         InputOutcome::None
                     }
                 }
@@ -1188,7 +1564,26 @@ impl InputController {
                 self.set_overlay(OverlayState::QuickSwitcher {
                     query: String::new(),
                     selected: 0,
+                    cmd_hold_cycling: false,
                 });
+                InputOutcome::Redraw
+            }
+            OverlayTrigger::SshPicker => {
+                self.set_overlay(OverlayState::SshPicker {
+                    query: String::new(),
+                    selected: 0,
+                });
+                InputOutcome::Redraw
+            }
+            OverlayTrigger::FavoriteManager => {
+                self.set_overlay(OverlayState::FavoriteManager {
+                    query: String::new(),
+                    selected: 0,
+                });
+                InputOutcome::Redraw
+            }
+            OverlayTrigger::Settings => {
+                self.set_overlay(OverlayState::Settings { selected: 0 });
                 InputOutcome::Redraw
             }
             OverlayTrigger::ArchiveDrawer => {
@@ -1276,6 +1671,35 @@ impl InputController {
         now: Instant,
     ) -> InputOutcome {
         if self.overlay.is_open() {
+            if matches!(self.overlay, OverlayState::Settings { .. }) {
+                if let MouseEventKind::Down(MouseButton::Left) = ev.kind {
+                    if hits
+                        .settings_config_btn_rect
+                        .is_some_and(|r| r.contains(ev.column, ev.row))
+                    {
+                        self.overlay = OverlayState::None;
+                        return InputOutcome::Send(ClientMsg::Action(
+                            CommandAction::OpenConfigFile,
+                        ));
+                    }
+                    if let Some((idx, _)) = hits
+                        .settings_row_rects
+                        .iter()
+                        .enumerate()
+                        .find(|(_, r)| r.contains(ev.column, ev.row))
+                    {
+                        if idx == SETTINGS_ROW_COUNT - 1 {
+                            self.overlay = OverlayState::None;
+                            return InputOutcome::Send(ClientMsg::Action(
+                                CommandAction::OpenConfigFile,
+                            ));
+                        }
+                        self.overlay = OverlayState::Settings { selected: idx };
+                        return self.apply_settings_step(idx, 1);
+                    }
+                }
+                return InputOutcome::None;
+            }
             self.mouse.clear();
             return InputOutcome::None;
         }
@@ -1306,12 +1730,17 @@ impl InputController {
                         self.set_overlay(OverlayState::QuickSwitcher {
                             query: String::new(),
                             selected: 0,
+                            cmd_hold_cycling: false,
                         });
                         return InputOutcome::Redraw;
                     }
-                    for (tid, rect) in &hits.tab_rects {
+                    for (idx, (tid, rect)) in hits.tab_rects.iter().enumerate() {
                         if rect.contains(ev.column, ev.row) {
-                            self.mouse.dragging_tab = Some(tid.clone());
+                            self.mouse.dragging_tab = Some(TabDragState {
+                                tab_id: tid.clone(),
+                                target_index: Some(idx),
+                                moved: false,
+                            });
                             return InputOutcome::Send(ClientMsg::Action(
                                 CommandAction::FocusTab(tid.clone()),
                             ));
@@ -1438,8 +1867,17 @@ impl InputController {
                     ));
                 }
 
-                if self.mouse.dragging_tab.is_some() {
-                    return InputOutcome::None;
+                if let Some(ref mut drag) = self.mouse.dragging_tab {
+                    drag.moved = true;
+                    if hits.tab_bar_rect.contains(ev.column, ev.row) {
+                        drag.target_index = hits
+                            .tab_rects
+                            .iter()
+                            .position(|(_, rect)| rect.contains(ev.column, ev.row));
+                    } else {
+                        drag.target_index = None;
+                    }
+                    return InputOutcome::Redraw;
                 }
 
                 // Route drag to the split that captured the initial MouseDown.
@@ -1510,20 +1948,24 @@ impl InputController {
                     return InputOutcome::None;
                 }
 
-                if let Some(drag_tid) = self.mouse.dragging_tab.take() {
+                if let Some(drag) = self.mouse.dragging_tab.take() {
                     if hits.tab_bar_rect.contains(ev.column, ev.row) {
                         for (idx, (tid, rect)) in hits.tab_rects.iter().enumerate() {
-                            if rect.contains(ev.column, ev.row) && tid != &drag_tid {
+                            if rect.contains(ev.column, ev.row) && tid != &drag.tab_id {
                                 return InputOutcome::Send(ClientMsg::Action(
                                     CommandAction::ReorderTab {
-                                        tab_id: drag_tid,
+                                        tab_id: drag.tab_id,
                                         target_index: idx,
                                     },
                                 ));
                             }
                         }
                     }
-                    return InputOutcome::None;
+                    return if drag.moved {
+                        InputOutcome::Redraw
+                    } else {
+                        InputOutcome::None
+                    };
                 }
 
                 if let Some(ref mut sel) = self.mouse.selecting {
@@ -1745,6 +2187,40 @@ fn focus_relative_window(snap: Option<&UiSnapshot>, delta: isize) -> InputOutcom
     InputOutcome::Send(ClientMsg::Action(CommandAction::SwitchWindow(
         s.windows[next_idx].name.clone(),
     )))
+}
+
+fn is_super_modifier(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::Modifier(
+            ModifierKeyCode::LeftSuper
+                | ModifierKeyCode::RightSuper
+                | ModifierKeyCode::LeftMeta
+                | ModifierKeyCode::RightMeta
+        )
+    )
+}
+
+fn typed_char(c: char, modifiers: KeyModifiers) -> char {
+    if modifiers.contains(KeyModifiers::SHIFT) && c.is_ascii_lowercase() {
+        c.to_ascii_uppercase()
+    } else {
+        c
+    }
+}
+
+fn activate_quick_item(item: &QuickItem) -> InputOutcome {
+    match &item.kind {
+        QuickItemKind::Favorite(fid) => {
+            InputOutcome::Send(ClientMsg::Action(CommandAction::SpawnFavorite(fid.clone())))
+        }
+        QuickItemKind::ActiveTab(tid) => {
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(tid.clone())))
+        }
+        QuickItemKind::ArchivedTab(tid) => {
+            InputOutcome::Send(ClientMsg::Action(CommandAction::RestoreTab(tid.clone())))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2029,7 +2505,7 @@ fn csi_tilde(code: u8, mod_mask: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use termul_core::WindowId;
+    use termul_core::{FavoriteId, WindowId};
     use termul_proto::SplitLayoutInfo;
 
     fn sample_snapshot() -> UiSnapshot {
@@ -2116,6 +2592,7 @@ mod tests {
                 is_favorite: false,
                 split_count: 1,
                 is_active: true,
+                preview: None,
             },
             TabSummary {
                 id: TabId::from("t2"),
@@ -2124,6 +2601,7 @@ mod tests {
                 is_favorite: false,
                 split_count: 1,
                 is_active: false,
+                preview: None,
             },
             TabSummary {
                 id: TabId::from("t3"),
@@ -2132,6 +2610,7 @@ mod tests {
                 is_favorite: false,
                 split_count: 1,
                 is_active: false,
+                preview: None,
             },
         ];
 
@@ -2300,6 +2779,8 @@ mod tests {
             archived_at: 100,
             status_label: "cold".into(),
             ssh_alias: None,
+            split_count: 1,
+            preview: None,
         });
 
         let mut ctrl = InputController {
@@ -2339,13 +2820,20 @@ mod tests {
 
     #[test]
     fn overlay_selected_clamps_on_shrink_empty_prompt_rejected_and_paste_works() {
+        use termul_proto::FavoriteSummary;
         let mut snap = sample_snapshot();
-        snap.ssh_hosts = vec!["prod-1".into()];
+        snap.favorites = vec![FavoriteSummary {
+            id: FavoriteId::from("f1"),
+            name: "prod-stack".into(),
+            split_count: 2,
+            preview: None,
+        }];
 
         let mut ctrl = InputController {
             overlay: OverlayState::QuickSwitcher {
                 query: String::new(),
                 selected: 10, // OOB after snapshot shrink
+                cmd_hold_cycling: false,
             },
             ..Default::default()
         };
@@ -2353,7 +2841,7 @@ mod tests {
         let out = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
         assert!(matches!(
             out,
-            InputOutcome::Send(ClientMsg::Action(CommandAction::LaunchSsh { ref alias })) if alias == "prod-1"
+            InputOutcome::Send(ClientMsg::Action(CommandAction::SpawnFavorite(ref id))) if id == &FavoriteId::from("f1")
         ));
 
         // TextPrompt rejects empty/whitespace SaveFavorite
@@ -2838,6 +3326,7 @@ mod tests {
             is_favorite: false,
             split_count: 1,
             is_active: false,
+            preview: None,
         });
         // Simulated Left sidebar HitRegions (bar at cols 0..24, rows 0..30)
         let hits = HitRegions {
@@ -2848,6 +3337,7 @@ mod tests {
             ],
             archive_badge_rect: Some(Rect::new(16, 29, 7, 1)),
             favorite_badge_rect: Some(Rect::new(0, 29, 4, 1)),
+            ..Default::default()
         };
 
         let grids = HashMap::new();
@@ -2918,6 +3408,7 @@ mod tests {
                 is_favorite: false,
                 split_count: 1,
                 is_active: true,
+                preview: None,
             },
             TabSummary {
                 id: TabId::from("t2"),
@@ -2926,6 +3417,7 @@ mod tests {
                 is_favorite: false,
                 split_count: 1,
                 is_active: false,
+                preview: None,
             },
         ];
         snap.windows = vec![
@@ -2999,5 +3491,294 @@ mod tests {
             passthrough,
             InputOutcome::Send(ClientMsg::InputBytes { ref bytes, .. }) if bytes == b"\x1b[1;2D"
         ));
+    }
+
+    #[test]
+    fn prefix_tab_opt_tab_cmd_comma_and_cmd_p_cycling_and_ssh_fav_drag_feedback() {
+        use termul_proto::{FavoriteSummary, TabSummary, WindowSummary};
+        let mut snap = sample_snapshot();
+        snap.tabs = vec![
+            TabSummary {
+                id: TabId::from("t1"),
+                title: "shell".into(),
+                pinned: false,
+                is_favorite: false,
+                split_count: 1,
+                is_active: true,
+                preview: None,
+            },
+            TabSummary {
+                id: TabId::from("t2"),
+                title: "logs".into(),
+                pinned: false,
+                is_favorite: false,
+                split_count: 1,
+                is_active: false,
+                preview: None,
+            },
+        ];
+        snap.windows = vec![
+            WindowSummary {
+                id: WindowId::from("w1"),
+                name: "main".into(),
+                tab_count: 2,
+                is_current: true,
+            },
+            WindowSummary {
+                id: WindowId::from("w2"),
+                name: "work".into(),
+                tab_count: 1,
+                is_current: false,
+            },
+        ];
+        snap.favorites = vec![FavoriteSummary {
+            id: FavoriteId::from("f1"),
+            name: "api".into(),
+            split_count: 2,
+            preview: None,
+        }];
+        snap.ssh_hosts = vec!["prod-1".into()];
+
+        let mut ctrl = InputController::default();
+
+        // 1. Prefix + Tab -> FocusLastTab
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        let out_last_tab = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            Some(&snap),
+        );
+        assert!(matches!(
+            out_last_tab,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusLastTab))
+        ));
+
+        // 2. Opt + Tab (Alt+Tab) -> SwitchLastWindow
+        let out_last_win = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::ALT),
+            Some(&snap),
+        );
+        assert!(matches!(
+            out_last_win,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::SwitchLastWindow))
+        ));
+
+        // 3. Single Cmd+P + release Super stays open in normal search mode
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::QuickSwitcher {
+                selected: 0,
+                cmd_hold_cycling: false,
+                ..
+            }
+        ));
+        let rel_single = ctrl.handle_key(
+            KeyEvent {
+                code: KeyCode::Modifier(ModifierKeyCode::LeftSuper),
+                modifiers: KeyModifiers::NONE,
+                kind: KeyEventKind::Release,
+                state: crossterm::event::KeyEventState::NONE,
+            },
+            Some(&snap),
+        );
+        assert!(matches!(rel_single, InputOutcome::None));
+        assert!(matches!(ctrl.overlay, OverlayState::QuickSwitcher { .. }));
+
+        // 4. Tapping P while holding Cmd cycles forward & back, releasing Super commits selected tab
+        // Quick items order: [Favorite("api") -> 0, ActiveTab("t1") -> 1, ActiveTab("t2") -> 2]
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::QuickSwitcher {
+                selected: 2,
+                cmd_hold_cycling: true,
+                ..
+            }
+        ));
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SUPER | KeyModifiers::SHIFT),
+            Some(&snap),
+        );
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::QuickSwitcher {
+                selected: 1,
+                cmd_hold_cycling: true,
+                ..
+            }
+        ));
+        let rel_commit = ctrl.handle_key(
+            KeyEvent {
+                code: KeyCode::Modifier(ModifierKeyCode::LeftSuper),
+                modifiers: KeyModifiers::NONE,
+                kind: KeyEventKind::Release,
+                state: crossterm::event::KeyEventState::NONE,
+            },
+            Some(&snap),
+        );
+        assert!(matches!(
+            rel_commit,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t1")
+        ));
+        assert!(!ctrl.overlay.is_open());
+
+        // 5. SshPicker launches SSH host
+        ctrl.overlay = OverlayState::SshPicker {
+            query: String::new(),
+            selected: 0,
+        };
+        let ssh_out = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            ssh_out,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::LaunchSsh { ref alias })) if alias == "prod-1"
+        ));
+        ctrl.overlay = OverlayState::None;
+
+        // 6. FavoriteManager Ctrl+R -> RenameFavorite, Del -> DeleteFavorite
+        ctrl.overlay = OverlayState::FavoriteManager {
+            query: String::new(),
+            selected: 0,
+        };
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::TextPrompt {
+                kind: PromptKind::RenameFavorite { ref current_name, .. },
+                ..
+            } if current_name == "api"
+        ));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), Some(&snap));
+        let fav_ren = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            fav_ren,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::RenameFavorite {
+                ref favorite_id,
+                ref new_name,
+            })) if favorite_id == &FavoriteId::from("f1") && new_name == "api2"
+        ));
+        ctrl.overlay = OverlayState::FavoriteManager {
+            query: String::new(),
+            selected: 0,
+        };
+        let fav_del = ctrl.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            fav_del,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::DeleteFavorite(ref id))) if id == &FavoriteId::from("f1")
+        ));
+        ctrl.overlay = OverlayState::None;
+
+        // 7. Cmd+, opens Settings GUI; changing setting emits UpdateConfig; clicking button emits OpenConfigFile
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(','), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        assert!(matches!(ctrl.overlay, OverlayState::Settings { selected: 0 }));
+        let theme_step =
+            ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            theme_step,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::UpdateConfig(ref c))) if c.theme == "terminal"
+        ));
+        // Toggle dim_inactive_splits (row 4)
+        ctrl.overlay = OverlayState::Settings { selected: 4 };
+        let dim_step =
+            ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            dim_step,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::UpdateConfig(ref c))) if !c.dim_inactive_splits
+        ));
+        let hits_settings = HitRegions {
+            settings_row_rects: vec![Rect::new(10, 5, 40, 1); SETTINGS_ROW_COUNT],
+            settings_config_btn_rect: Some(Rect::new(10, 12, 40, 1)),
+            ..Default::default()
+        };
+        let btn_out = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 15,
+                row: 12,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits_settings,
+            &HashMap::new(),
+        );
+        assert!(matches!(
+            btn_out,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::OpenConfigFile))
+        ));
+        assert!(!ctrl.overlay.is_open());
+
+        // 8. Dragging a tab exposes TabDragOverlay with target index
+        let tab_hits = HitRegions {
+            tab_bar_rect: Rect::new(0, 29, 80, 1),
+            tab_rects: vec![
+                (TabId::from("t1"), Rect::new(10, 29, 10, 1)),
+                (TabId::from("t2"), Rect::new(20, 29, 10, 1)),
+            ],
+            ..Default::default()
+        };
+        ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 12,
+                row: 29,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &tab_hits,
+            &HashMap::new(),
+        );
+        assert!(ctrl.mouse.tab_drag_overlay().is_none());
+        let drag_out = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 24,
+                row: 29,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &tab_hits,
+            &HashMap::new(),
+        );
+        assert!(matches!(drag_out, InputOutcome::Redraw));
+        let ov = ctrl.mouse.tab_drag_overlay().expect("drag overlay must show");
+        assert_eq!(ov.dragged_tab, TabId::from("t1"));
+        assert_eq!(ov.target_index, Some(1));
+        let up_reorder = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 24,
+                row: 29,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &tab_hits,
+            &HashMap::new(),
+        );
+        assert!(matches!(
+            up_reorder,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::ReorderTab {
+                ref tab_id,
+                target_index: 1,
+            })) if tab_id == &TabId::from("t1")
+        ));
+        assert!(ctrl.mouse.tab_drag_overlay().is_none());
     }
 }

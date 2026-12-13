@@ -3,15 +3,15 @@ use crate::pty::{spawn_pty, PtyHandle};
 use crate::vt::VtSplit;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use termul_core::{
-    compute_tab_title, load_user_ssh_config_hosts, now_unix_secs, BlueprintNode, Config,
-    ConfigError, FavoriteBlueprint, FavoriteId, HydrateStrategy, PtyId, Rect, RemoveResult,
-    SplitId, SplitLeaf, SplitNode, Tab, TabId, TabLifecycle, Window, WindowId,
+    compute_tab_title, load_user_ssh_config_hosts, now_unix_secs, parse_ssh_argv, BlueprintNode,
+    Config, ConfigError, FavoriteBlueprint, FavoriteId, HydrateStrategy, PtyId, Rect,
+    RemoveResult, SplitId, SplitLeaf, SplitNode, Tab, TabId, TabLifecycle, Window, WindowId,
 };
 use termul_proto::{
-    ArchivedTabSummary, CommandAction, FavoriteSummary, NoticeLevel, SearchHit, ServerMsg,
-    SplitLayoutInfo, TabSummary, UiSnapshot, WindowSummary, PROTOCOL_VERSION,
+    ArchivedTabSummary, CommandAction, FavoriteSummary, NoticeLevel, PreviewNode, SearchHit,
+    ServerMsg, SplitLayoutInfo, TabSummary, UiSnapshot, WindowSummary, PROTOCOL_VERSION,
 };
 use termul_store::Store;
 use tokio::sync::mpsc;
@@ -85,6 +85,9 @@ pub struct ServerState {
     pub event_tx: mpsc::Sender<DaemonEvent>,
     pub shutdown_requested: bool,
     pub pending_archive_secs: Option<u64>,
+    previous_tab: HashMap<WindowId, TabId>,
+    previous_window: HashMap<u64, WindowId>,
+    last_window: Option<WindowId>,
     next_pty_id: u64,
     next_client_id: u64,
 }
@@ -120,6 +123,9 @@ impl ServerState {
             event_tx,
             shutdown_requested: false,
             pending_archive_secs: None,
+            previous_tab: HashMap::new(),
+            previous_window: HashMap::new(),
+            last_window: None,
             next_pty_id: 1,
             next_client_id: 1,
         };
@@ -473,6 +479,39 @@ impl ServerState {
         }
     }
 
+    fn record_active_tab_change(&mut self, win_id: &WindowId, new_tab: &TabId) {
+        if let Some(old_tab) = self.windows.get(win_id).map(|w| w.active_tab.clone()) {
+            if !old_tab.as_str().is_empty() && &old_tab != new_tab {
+                self.previous_tab.insert(win_id.clone(), old_tab);
+            }
+        }
+    }
+
+    fn record_window_switch(&mut self, client_id: u64, old_win: &WindowId, new_win: &WindowId) {
+        if old_win != new_win && self.windows.contains_key(old_win) {
+            self.previous_window.insert(client_id, old_win.clone());
+            self.last_window = Some(old_win.clone());
+        }
+    }
+
+    fn broadcast_config_updated(&mut self) {
+        let client_ids: Vec<u64> = self
+            .clients
+            .values()
+            .filter(|c| c.interactive)
+            .map(|c| c.id)
+            .collect();
+        for cid in client_ids {
+            self.try_send_to_client(
+                cid,
+                ServerMsg::ConfigUpdated {
+                    config: Box::new(self.config.clone()),
+                    ssh_hosts: self.ssh_hosts.clone(),
+                },
+            );
+        }
+    }
+
     fn switch_window_and_hydrate(
         &mut self,
         client_id: Option<u64>,
@@ -483,8 +522,12 @@ impl ServerState {
         is_oneshot: bool,
     ) {
         if let Some(cid) = client_id.filter(|_| !is_oneshot) {
+            let old_win = self.clients.get(&cid).and_then(|c| c.window_id.clone());
             if let Some(client) = self.clients.get_mut(&cid) {
                 client.window_id = Some(target_win_id.clone());
+            }
+            if let Some(prev) = old_win {
+                self.record_window_switch(cid, &prev, target_win_id);
             }
             let area = self.content_area(cols, rows);
             if let Some(active_tab) = self
@@ -512,6 +555,7 @@ impl ServerState {
                 if let Some(c) = self.clients.get_mut(&cid) {
                     c.window_id = Some(target_win_id.clone());
                 }
+                self.record_window_switch(cid, source_win_id, target_win_id);
                 if let Some(active_tab) = self
                     .windows
                     .get(target_win_id)
@@ -524,6 +568,9 @@ impl ServerState {
                         self.mark_tab_full_redraw(&active_tab);
                     }
                 }
+            }
+            if source_win_id != target_win_id && self.windows.contains_key(source_win_id) {
+                self.last_window = Some(source_win_id.clone());
             }
         }
     }
@@ -589,6 +636,11 @@ impl ServerState {
 
         self.windows.remove(target_id);
         self.window_order.retain(|id| id != target_id);
+        self.previous_tab.remove(target_id);
+        self.previous_window.retain(|_, wid| wid != target_id);
+        if self.last_window.as_ref() == Some(target_id) {
+            self.last_window = None;
+        }
         let _ = self.store.delete_window(target_id);
         for (pos, wid) in self.window_order.iter().enumerate() {
             if let Some(w) = self.windows.get(wid) {
@@ -699,6 +751,7 @@ impl ServerState {
                     is_favorite: t.favorite_id.is_some(),
                     split_count: t.root.leaf_count(),
                     is_active: t.id == win.active_tab,
+                    preview: Some(preview_from_split_node(&t.root, &t.focused_split)),
                 }
             })
             .collect();
@@ -797,6 +850,8 @@ impl ServerState {
                 archived_at,
                 status_label,
                 ssh_alias,
+                split_count: tab.root.leaf_count(),
+                preview: Some(preview_from_split_node(&tab.root, &tab.focused_split)),
             });
         }
         archived_tabs.sort_by_key(|a| std::cmp::Reverse(a.archived_at));
@@ -809,6 +864,7 @@ impl ServerState {
                 id: f.id.clone(),
                 name: f.name.clone(),
                 split_count: count_blueprint_leaves(&f.layout),
+                preview: Some(preview_from_blueprint(&f.layout)),
             })
             .collect();
 
@@ -1051,6 +1107,7 @@ impl ServerState {
                 self.try_send_to_client(client_id, ServerMsg::StatusDump(Box::new(snap)));
             }
             ClientMsg::Detach => {
+                self.previous_window.remove(&client_id);
                 if let Some(client) = self.clients.remove(&client_id) {
                     if client.interactive {
                         self.checkpoint_all_scrollbacks();
@@ -1065,6 +1122,7 @@ impl ServerState {
     }
 
     pub fn handle_client_disconnected(&mut self, client_id: u64) {
+        self.previous_window.remove(&client_id);
         if let Some(client) = self.clients.remove(&client_id) {
             if client.interactive {
                 self.checkpoint_all_scrollbacks();
@@ -1147,6 +1205,7 @@ impl ServerState {
                 let tab_id = tab.id.clone();
                 let split_id = tab.focused_split.clone();
 
+                self.record_active_tab_change(&win_id, &tab_id);
                 if let Some(win) = self.windows.get_mut(&win_id) {
                     win.tabs.push(tab_id.clone());
                     win.active_tab = tab_id.clone();
@@ -1223,6 +1282,9 @@ impl ServerState {
                 self.tab_window.remove(&active_tab_id);
                 let _ = self.store.delete_tab(&active_tab_id);
 
+                if self.previous_tab.get(&win_id) == Some(&active_tab_id) {
+                    self.previous_tab.remove(&win_id);
+                }
                 let mut became_empty = false;
                 if let Some(win) = self.windows.get_mut(&win_id) {
                     let idx = win.tabs.iter().position(|t| t == &active_tab_id);
@@ -1258,6 +1320,7 @@ impl ServerState {
                 if !belongs {
                     return Err("tab does not belong to active window".to_string());
                 }
+                self.record_active_tab_change(&win_id, &tab_id);
                 if let Some(win) = self.windows.get_mut(&win_id) {
                     win.active_tab = tab_id.clone();
                 }
@@ -1451,6 +1514,66 @@ impl ServerState {
                 self.persist_window_and_tabs(&target_win);
                 self.broadcast_window_state(&target_win).await;
             }
+            CommandAction::PinAllTabs => {
+                let tab_ids = self
+                    .windows
+                    .get(&win_id)
+                    .map(|w| w.tabs.clone())
+                    .unwrap_or_default();
+                for tid in tab_ids {
+                    if let Some(tab) = self.tabs.get_mut(&tid) {
+                        tab.pinned = true;
+                    }
+                }
+                self.persist_window_and_tabs(&win_id);
+                self.broadcast_window_state(&win_id).await;
+                if let Some(cid) = client_id.filter(|_| !is_oneshot) {
+                    self.notify_client(cid, NoticeLevel::Info, "Pinned all tabs")
+                        .await;
+                }
+            }
+            CommandAction::FocusLastTab => {
+                let current_active = self
+                    .windows
+                    .get(&win_id)
+                    .map(|w| w.active_tab.clone())
+                    .unwrap_or_else(|| TabId::from(""));
+                let prev = self
+                    .previous_tab
+                    .get(&win_id)
+                    .filter(|tid| {
+                        *tid != &current_active
+                            && self
+                                .windows
+                                .get(&win_id)
+                                .is_some_and(|w| w.tabs.contains(*tid))
+                    })
+                    .cloned()
+                    .or_else(|| {
+                        let win = self.windows.get(&win_id)?;
+                        win.tabs
+                            .iter()
+                            .filter(|tid| *tid != &current_active)
+                            .max_by_key(|tid| self.tabs.get(*tid).map_or(0, |t| t.last_focused_at))
+                            .cloned()
+                    });
+                let Some(target_tid) = prev else {
+                    return Ok(());
+                };
+                self.record_active_tab_change(&win_id, &target_tid);
+                if let Some(win) = self.windows.get_mut(&win_id) {
+                    win.active_tab = target_tid.clone();
+                }
+                if let Some(tab) = self.tabs.get_mut(&target_tid) {
+                    tab.last_focused_at = now_unix_secs();
+                }
+                let area = self.content_area(cols, rows);
+                self.ensure_tab_hydrated(&target_tid, area);
+                self.resize_tab_splits(&target_tid, cols, rows);
+                self.mark_tab_full_redraw(&target_tid);
+                self.persist_window_and_tabs(&win_id);
+                self.broadcast_window_state(&win_id).await;
+            }
             CommandAction::SaveFavorite { tab_id, name } => {
                 let tid = tab_id
                     .or_else(|| self.windows.get(&win_id).map(|w| w.active_tab.clone()))
@@ -1528,6 +1651,7 @@ impl ServerState {
                 };
                 let tab_id = tab.id.clone();
 
+                self.record_active_tab_change(&win_id, &tab_id);
                 if let Some(win) = self.windows.get_mut(&win_id) {
                     win.tabs.push(tab_id.clone());
                     win.active_tab = tab_id.clone();
@@ -1548,7 +1672,34 @@ impl ServerState {
                 self.broadcast_window_state(&win_id).await;
                 self.mark_tab_full_redraw(&tab_id);
             }
+            CommandAction::RenameFavorite {
+                favorite_id,
+                new_name,
+            } => {
+                let trimmed = new_name.trim();
+                if trimmed.is_empty() {
+                    return Err("favorite name cannot be empty".to_string());
+                }
+                if !self.favorites.contains_key(&favorite_id) {
+                    return Err("favorite not found".to_string());
+                }
+                if self
+                    .favorites
+                    .values()
+                    .any(|f| f.id != favorite_id && f.name == trimmed)
+                {
+                    return Err(format!("favorite '{trimmed}' already exists"));
+                }
+                if let Some(bp) = self.favorites.get_mut(&favorite_id) {
+                    bp.name = trimmed.to_string();
+                    let _ = self.store.upsert_favorite(bp);
+                }
+                self.broadcast_all_windows().await;
+            }
             CommandAction::DeleteFavorite(fav_id) => {
+                if !self.favorites.contains_key(&fav_id) {
+                    return Err("favorite not found".to_string());
+                }
                 self.favorites.remove(&fav_id);
                 self.favorite_order.retain(|f| f != &fav_id);
                 for tab in self.tabs.values_mut() {
@@ -1604,6 +1755,9 @@ impl ServerState {
                 if let Some(win) = self.windows.get_mut(&target_win) {
                     if !win.tabs.contains(&tid) {
                         win.tabs.push(tid.clone());
+                    }
+                    if !win.active_tab.as_str().is_empty() && win.active_tab != tid {
+                        self.previous_tab.insert(target_win.clone(), win.active_tab.clone());
                     }
                     win.active_tab = tid.clone();
                     let tabs_ref = &self.tabs;
@@ -1666,27 +1820,43 @@ impl ServerState {
                     return Err(format!("window '{trimmed}' already exists"));
                 }
                 let new_win_id = self.resolve_or_create_window(Some(trimmed));
-                if let Some(cid) = client_id.filter(|_| !is_oneshot) {
-                    if let Some(client) = self.clients.get_mut(&cid) {
-                        client.window_id = Some(new_win_id.clone());
-                    }
-                    let area = self.content_area(cols, rows);
-                    if let Some(active_tab) = self
-                        .windows
-                        .get(&new_win_id)
-                        .map(|w| w.active_tab.clone())
-                    {
-                        if !active_tab.as_str().is_empty() {
-                            self.ensure_tab_hydrated(&active_tab, area);
-                            self.resize_tab_splits(&active_tab, cols, rows);
-                            self.mark_tab_full_redraw(&active_tab);
-                        }
-                    }
-                }
+                self.switch_window_and_hydrate(
+                    client_id,
+                    &win_id,
+                    &new_win_id,
+                    cols,
+                    rows,
+                    is_oneshot,
+                );
                 self.broadcast_all_windows().await;
             }
             CommandAction::SwitchWindow(name) => {
                 let target_win_id = self.resolve_window_id(Some(&name), &win_id)?;
+                self.switch_window_and_hydrate(
+                    client_id,
+                    &win_id,
+                    &target_win_id,
+                    cols,
+                    rows,
+                    is_oneshot,
+                );
+                self.broadcast_all_windows().await;
+            }
+            CommandAction::SwitchLastWindow => {
+                let candidate = client_id
+                    .filter(|_| !is_oneshot)
+                    .and_then(|cid| self.previous_window.get(&cid).cloned())
+                    .or_else(|| self.last_window.clone())
+                    .filter(|wid| wid != &win_id && self.windows.contains_key(wid))
+                    .or_else(|| {
+                        self.window_order
+                            .iter()
+                            .find(|wid| *wid != &win_id && self.windows.contains_key(*wid))
+                            .cloned()
+                    });
+                let Some(target_win_id) = candidate else {
+                    return Ok(());
+                };
                 self.switch_window_and_hydrate(
                     client_id,
                     &win_id,
@@ -1755,6 +1925,7 @@ impl ServerState {
                 let tab_id = tab.id.clone();
                 let split_id = tab.focused_split.clone();
 
+                self.record_active_tab_change(&win_id, &tab_id);
                 if let Some(win) = self.windows.get_mut(&win_id) {
                     win.tabs.push(tab_id.clone());
                     win.active_tab = tab_id.clone();
@@ -1803,22 +1974,75 @@ impl ServerState {
                     self.config.tab_bar_position = pos;
                     self.apply_tab_bar_layout_change().await;
                 }
-                let client_ids: Vec<u64> = self
-                    .clients
-                    .values()
-                    .filter(|c| c.interactive)
-                    .map(|c| c.id)
-                    .collect();
-                for cid in client_ids {
-                    self.try_send_to_client(
-                        cid,
-                        ServerMsg::ConfigUpdated {
-                            config: Box::new(self.config.clone()),
-                            ssh_hosts: self.ssh_hosts.clone(),
-                        },
-                    );
-                }
+                self.broadcast_config_updated();
                 self.broadcast_all_windows().await;
+            }
+            CommandAction::UpdateConfig(boxed_cfg) => {
+                let new_config = *boxed_cfg;
+                let tab_bar_changed = self.config.tab_bar_position != new_config.tab_bar_position
+                    || self.config.tab_bar_width != new_config.tab_bar_width;
+                let ssh_cfg_changed = self.config.ssh.index_ssh_config_in_switcher
+                    != new_config.ssh.index_ssh_config_in_switcher;
+                self.config = new_config;
+                self.pending_archive_secs =
+                    Some(self.config.archive.idle_timeout_secs().clamp(1, 60));
+                if ssh_cfg_changed {
+                    self.ssh_hosts = if self.config.ssh.index_ssh_config_in_switcher {
+                        load_user_ssh_config_hosts()
+                    } else {
+                        Vec::new()
+                    };
+                }
+                let path = termul_core::config_path();
+                if let Err(err) = self.config.save_to_path(&path) {
+                    let msg = format!("Saved in memory; failed writing {}: {err}", path.display());
+                    if let Some(cid) = client_id.filter(|_| !is_oneshot) {
+                        self.notify_client(cid, NoticeLevel::Warning, &msg).await;
+                    }
+                }
+                if tab_bar_changed {
+                    self.apply_tab_bar_layout_change().await;
+                }
+                self.broadcast_config_updated();
+                self.broadcast_all_windows().await;
+            }
+            CommandAction::OpenConfigFile => {
+                let path = termul_core::config_path();
+                if !path.exists() {
+                    if let Err(err) = self.config.save_to_path(&path) {
+                        return Err(format!("failed to create {}: {err}", path.display()));
+                    }
+                }
+                let editor = std::env::var("VISUAL")
+                    .or_else(|_| std::env::var("EDITOR"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "vi".to_string());
+                let cwd = self.focused_cwd_for_window(&win_id);
+                let tab = Self::create_new_tab_model(Some("config.toml".to_string()), cwd);
+                let tab_id = tab.id.clone();
+                let split_id = tab.focused_split.clone();
+
+                self.record_active_tab_change(&win_id, &tab_id);
+                if let Some(win) = self.windows.get_mut(&win_id) {
+                    win.tabs.push(tab_id.clone());
+                    win.active_tab = tab_id.clone();
+                    let tabs_ref = &self.tabs;
+                    win.enforce_pinned_prefix(|id| tabs_ref.get(id).is_some_and(|t| t.pinned));
+                }
+                self.tab_window.insert(tab_id.clone(), win_id.clone());
+                self.tabs.insert(tab_id.clone(), tab);
+
+                let area = self.content_area(cols, rows);
+                self.ensure_tab_hydrated(&tab_id, area);
+                self.write_command_to_pty(
+                    &split_id,
+                    &[editor, path.to_string_lossy().into_owned()],
+                );
+                self.persist_window_and_tabs(&win_id);
+                self.broadcast_window_state(&win_id).await;
+                self.mark_tab_full_redraw(&tab_id);
             }
             CommandAction::ReloadConfig => {
                 self.reload_config().await?;
@@ -2030,6 +2254,9 @@ impl ServerState {
 
         // Single split exited: close tab.
         let was_archived = tab.is_archived();
+        if self.previous_tab.get(&win_id) == Some(&tab_id) {
+            self.previous_tab.remove(&win_id);
+        }
         self.tabs.remove(&tab_id);
         self.tab_window.remove(&tab_id);
         let _ = self.store.delete_tab(&tab_id);
@@ -2335,6 +2562,9 @@ impl ServerState {
             return None;
         }
         let win_id = self.tab_window.get(tid)?.clone();
+        if self.previous_tab.get(&win_id) == Some(tid) {
+            self.previous_tab.remove(&win_id);
+        }
 
         let any_busy = self.tab_has_live_busy_split(&tab);
 
@@ -2378,6 +2608,9 @@ impl ServerState {
 
     fn demote_to_cold(&mut self, tid: &TabId, now: i64) -> Option<WindowId> {
         let win_id = self.tab_window.get(tid)?.clone();
+        if self.previous_tab.get(&win_id) == Some(tid) {
+            self.previous_tab.remove(&win_id);
+        }
 
         // Update lifecycle and upsert splits first so split rows exist before scrollback updates.
         if let Some(t) = self.tabs.get_mut(tid) {
@@ -2511,21 +2744,7 @@ impl ServerState {
             self.apply_tab_bar_layout_change().await;
         }
 
-        let client_ids: Vec<u64> = self
-            .clients
-            .values()
-            .filter(|c| c.interactive)
-            .map(|c| c.id)
-            .collect();
-        for cid in client_ids {
-            self.try_send_to_client(
-                cid,
-                ServerMsg::ConfigUpdated {
-                    config: Box::new(self.config.clone()),
-                    ssh_hosts: self.ssh_hosts.clone(),
-                },
-            );
-        }
+        self.broadcast_config_updated();
         self.broadcast_all_windows().await;
         Ok(())
     }
@@ -2680,6 +2899,99 @@ fn shell_quote_arg(arg: &str) -> String {
     } else {
         let escaped = arg.replace('\'', "'\"'\"'");
         format!("'{escaped}'")
+    }
+}
+
+fn shorten_home_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            if raw == home {
+                return "~".to_string();
+            }
+            if let Some(rest) = raw.strip_prefix(&home) {
+                if rest.starts_with('/') {
+                    return format!("~{rest}");
+                }
+            }
+        }
+    }
+    raw.into_owned()
+}
+
+fn dir_basename(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "shell".to_string())
+}
+
+fn preview_from_split_node(node: &SplitNode, focused: &SplitId) -> PreviewNode {
+    match node {
+        SplitNode::Branch {
+            axis,
+            ratio,
+            first,
+            second,
+        } => PreviewNode::Branch {
+            axis: *axis,
+            ratio: *ratio,
+            first: Box::new(preview_from_split_node(first, focused)),
+            second: Box::new(preview_from_split_node(second, focused)),
+        },
+        SplitNode::Leaf(leaf) => {
+            let ssh_alias = leaf.ssh.as_ref().map(|s| s.alias.clone());
+            let label = ssh_alias
+                .clone()
+                .or_else(|| {
+                    (!leaf.process_name.is_empty()).then(|| leaf.process_name.clone())
+                })
+                .unwrap_or_else(|| dir_basename(&leaf.cwd));
+            PreviewNode::Leaf {
+                label,
+                cwd: shorten_home_path(&leaf.cwd),
+                ssh_alias,
+                focused: &leaf.id == focused,
+            }
+        }
+    }
+}
+
+fn preview_from_blueprint(node: &BlueprintNode) -> PreviewNode {
+    match node {
+        BlueprintNode::Branch {
+            axis,
+            ratio,
+            first,
+            second,
+        } => PreviewNode::Branch {
+            axis: *axis,
+            ratio: *ratio,
+            first: Box::new(preview_from_blueprint(first)),
+            second: Box::new(preview_from_blueprint(second)),
+        },
+        BlueprintNode::Leaf { cwd, startup_cmd } => {
+            let ssh_alias = startup_cmd
+                .as_ref()
+                .and_then(|argv| parse_ssh_argv(argv))
+                .map(|ctx| ctx.alias);
+            let label = ssh_alias
+                .clone()
+                .or_else(|| {
+                    startup_cmd
+                        .as_ref()
+                        .and_then(|cmd| cmd.first())
+                        .and_then(|s| Path::new(s).file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| dir_basename(cwd));
+            PreviewNode::Leaf {
+                label,
+                cwd: shorten_home_path(cwd),
+                ssh_alias,
+                focused: false,
+            }
+        }
     }
 }
 
@@ -3312,6 +3624,153 @@ mod tests {
             }
             assert!(saw_cfg, "expected ConfigUpdated for {pos:?}");
         }
+
+        state.sighup_all_ptys();
+    }
+
+    #[tokio::test]
+    async fn focus_last_tab_pin_all_switch_last_window_and_favorite_rename() {
+        let store = Store::open_in_memory().unwrap();
+        let mut state = make_test_state(store, Config::default());
+        let (cid, _rx) = register_client(&mut state, 64);
+
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    cols: 100,
+                    rows: 30,
+                    window: None,
+                    create_if_missing: true,
+                },
+            )
+            .await;
+
+        let main_id = state.window_order[0].clone();
+        let tab1 = state.windows[&main_id].active_tab.clone();
+
+        // Create tab2 and tab3, then FocusLastTab toggles back to tab2 -> tab3
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::NewTab {
+                    title: Some("t2".into()),
+                    cmd: None,
+                }),
+            )
+            .await;
+        let tab2 = state.windows[&main_id].active_tab.clone();
+
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::NewTab {
+                    title: Some("t3".into()),
+                    cmd: None,
+                }),
+            )
+            .await;
+        let tab3 = state.windows[&main_id].active_tab.clone();
+        assert_ne!(tab1, tab2);
+        assert_ne!(tab2, tab3);
+
+        state
+            .handle_client_msg(cid, ClientMsg::Action(CommandAction::FocusLastTab))
+            .await;
+        assert_eq!(state.windows[&main_id].active_tab, tab2);
+
+        state
+            .handle_client_msg(cid, ClientMsg::Action(CommandAction::FocusLastTab))
+            .await;
+        assert_eq!(state.windows[&main_id].active_tab, tab3);
+
+        // PinAllTabs pins all 3 tabs in main window
+        state
+            .handle_client_msg(cid, ClientMsg::Action(CommandAction::PinAllTabs))
+            .await;
+        assert!(state.tabs[&tab1].pinned);
+        assert!(state.tabs[&tab2].pinned);
+        assert!(state.tabs[&tab3].pinned);
+
+        // Create second window "work", then SwitchLastWindow jumps back to "main" and back to "work"
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::CreateWindow {
+                    name: "work".into(),
+                }),
+            )
+            .await;
+        let work_id = state.windows.values().find(|w| w.name == "work").unwrap().id.clone();
+        assert_eq!(state.clients[&cid].window_id.as_ref(), Some(&work_id));
+
+        state
+            .handle_client_msg(cid, ClientMsg::Action(CommandAction::SwitchLastWindow))
+            .await;
+        assert_eq!(state.clients[&cid].window_id.as_ref(), Some(&main_id));
+
+        state
+            .handle_client_msg(cid, ClientMsg::Action(CommandAction::SwitchLastWindow))
+            .await;
+        assert_eq!(state.clients[&cid].window_id.as_ref(), Some(&work_id));
+
+        // Favorite CRUD: SaveFavorite -> RenameFavorite (and reject duplicate/empty) -> DeleteFavorite
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::SaveFavorite {
+                    tab_id: None,
+                    name: "fav1".into(),
+                }),
+            )
+            .await;
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::SaveFavorite {
+                    tab_id: None,
+                    name: "fav2".into(),
+                }),
+            )
+            .await;
+        let fav1_id = state
+            .favorites
+            .values()
+            .find(|f| f.name == "fav1")
+            .unwrap()
+            .id
+            .clone();
+
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::RenameFavorite {
+                    favorite_id: fav1_id.clone(),
+                    new_name: "fav-renamed".into(),
+                }),
+            )
+            .await;
+        assert_eq!(state.favorites[&fav1_id].name, "fav-renamed");
+
+        // Duplicate name rejected via OneShot
+        let (os_cid, mut os_rx) = register_client(&mut state, 16);
+        state
+            .handle_client_msg(
+                os_cid,
+                ClientMsg::OneShot {
+                    action: CommandAction::RenameFavorite {
+                        favorite_id: fav1_id.clone(),
+                        new_name: "fav2".into(),
+                    },
+                },
+            )
+            .await;
+        assert!(matches!(
+            os_rx.try_recv().unwrap(),
+            ServerMsg::ActionAck { ok: false, .. }
+        ));
+        assert_eq!(state.favorites[&fav1_id].name, "fav-renamed");
 
         state.sighup_all_ptys();
     }

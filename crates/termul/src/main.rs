@@ -46,7 +46,7 @@ enum Commands {
     SetupKeys {
         #[arg(value_enum)]
         terminal: TerminalKind,
-        /// Append bindings directly to the terminal's config file where supported
+        /// Apply bindings to the terminal's config file where supported (creates the file if missing)
         #[arg(long)]
         apply: bool,
     },
@@ -60,6 +60,7 @@ enum Commands {
     /// Archive the active tab
     Archive,
     /// Manage saved favorite blueprints
+    #[command(alias = "fav")]
     Favorite(FavoriteArgs),
     /// Launch a new tab connected to an SSH host alias
     Ssh { alias: String },
@@ -109,6 +110,8 @@ enum TabCmd {
         #[arg(long, num_args = 1.., allow_hyphen_values = true)]
         cmd: Option<Vec<String>>,
     },
+    /// Pin all active tabs in the current window
+    PinAll,
 }
 
 #[derive(Debug, Args)]
@@ -157,6 +160,8 @@ enum WindowCmd {
         #[arg(long)]
         force: bool,
     },
+    /// Switch to the last used window
+    Last,
 }
 
 #[derive(Debug, Args)]
@@ -178,9 +183,18 @@ struct FavoriteArgs {
 #[derive(Debug, Subcommand)]
 enum FavoriteCmd {
     /// List saved favorite blueprints
+    #[command(alias = "ls")]
     List,
+    /// Save the active tab layout as a favorite blueprint
+    #[command(aliases = ["new", "create"])]
+    Save { name: String },
     /// Spawn a saved favorite blueprint by name
     Spawn { name: String },
+    /// Rename a saved favorite blueprint
+    Rename { old_name: String, new_name: String },
+    /// Delete a saved favorite blueprint
+    #[command(alias = "rm")]
+    Delete { name: String },
 }
 
 #[tokio::main]
@@ -262,9 +276,12 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Commands::SetupKeys { terminal, apply }) => run_setup_keys(terminal, apply),
-        Some(Commands::Tab(TabArgs {
-            cmd: TabCmd::New { title, cmd },
-        })) => send_action(CommandAction::NewTab { title, cmd }).await,
+        Some(Commands::Tab(TabArgs { cmd })) => match cmd {
+            TabCmd::New { title, cmd } => {
+                send_action(CommandAction::NewTab { title, cmd }).await
+            }
+            TabCmd::PinAll => send_action(CommandAction::PinAllTabs).await,
+        },
         Some(Commands::Window(WindowArgs { cmd })) => match cmd {
             WindowCmd::List => {
                 let Some(snap) = query_status().await? else {
@@ -319,6 +336,7 @@ async fn main() -> Result<()> {
             WindowCmd::Delete { window, force } => {
                 send_action(CommandAction::DeleteWindow { window, force }).await
             }
+            WindowCmd::Last => send_action(CommandAction::SwitchLastWindow).await,
         },
         Some(Commands::Split(args)) => {
             let axis = if args.vertical {
@@ -341,16 +359,24 @@ async fn main() -> Result<()> {
                 }
                 Ok(())
             }
+            FavoriteCmd::Save { name } => {
+                send_action(CommandAction::SaveFavorite { tab_id: None, name }).await
+            }
             FavoriteCmd::Spawn { name } => {
-                let Some(snap) = query_status().await? else {
-                    anyhow::bail!("no termul server running");
-                };
-                if let Some(fav) = snap.favorites.iter().find(|f| f.name == name) {
-                    send_action(CommandAction::SpawnFavorite(fav.id.clone())).await?;
-                    Ok(())
-                } else {
-                    anyhow::bail!("favorite '{name}' not found");
-                }
+                let id = resolve_favorite_id(&name).await?;
+                send_action(CommandAction::SpawnFavorite(id)).await
+            }
+            FavoriteCmd::Rename { old_name, new_name } => {
+                let favorite_id = resolve_favorite_id(&old_name).await?;
+                send_action(CommandAction::RenameFavorite {
+                    favorite_id,
+                    new_name,
+                })
+                .await
+            }
+            FavoriteCmd::Delete { name } => {
+                let id = resolve_favorite_id(&name).await?;
+                send_action(CommandAction::DeleteFavorite(id)).await
             }
         },
         Some(Commands::Ssh { alias }) => send_action(CommandAction::LaunchSsh { alias }).await,
@@ -364,6 +390,17 @@ async fn main() -> Result<()> {
             send_action(CommandAction::SetTabBarPosition(position.into())).await
         }
     }
+}
+
+async fn resolve_favorite_id(name: &str) -> Result<termul_core::FavoriteId> {
+    let Some(snap) = query_status().await? else {
+        anyhow::bail!("no termul server running");
+    };
+    snap.favorites
+        .iter()
+        .find(|f| f.name == name)
+        .map(|f| f.id.clone())
+        .ok_or_else(|| anyhow::anyhow!("favorite '{name}' not found"))
 }
 
 fn is_truthy_env(val: Option<&std::ffi::OsStr>) -> bool {
@@ -482,6 +519,52 @@ mod tests {
         assert!(matches!(
             named.command,
             Some(Commands::Attach { window: Some(ref w) }) if w == "work"
+        ));
+    }
+
+    #[test]
+    fn cli_favorite_crud_pin_all_and_window_last_parse() {
+        let pin_all = Cli::try_parse_from(["termul", "tab", "pin-all"]).unwrap();
+        assert!(matches!(
+            pin_all.command,
+            Some(Commands::Tab(TabArgs {
+                cmd: TabCmd::PinAll
+            }))
+        ));
+
+        let win_last = Cli::try_parse_from(["termul", "win", "last"]).unwrap();
+        assert!(matches!(
+            win_last.command,
+            Some(Commands::Window(WindowArgs {
+                cmd: WindowCmd::Last
+            }))
+        ));
+
+        let fav_save = Cli::try_parse_from(["termul", "fav", "save", "api"]).unwrap();
+        assert!(matches!(
+            fav_save.command,
+            Some(Commands::Favorite(FavoriteArgs {
+                cmd: FavoriteCmd::Save { ref name }
+            })) if name == "api"
+        ));
+
+        let fav_rename = Cli::try_parse_from(["termul", "fav", "rename", "api", "api2"]).unwrap();
+        assert!(matches!(
+            fav_rename.command,
+            Some(Commands::Favorite(FavoriteArgs {
+                cmd: FavoriteCmd::Rename {
+                    ref old_name,
+                    ref new_name,
+                }
+            })) if old_name == "api" && new_name == "api2"
+        ));
+
+        let fav_rm = Cli::try_parse_from(["termul", "fav", "rm", "api2"]).unwrap();
+        assert!(matches!(
+            fav_rm.command,
+            Some(Commands::Favorite(FavoriteArgs {
+                cmd: FavoriteCmd::Delete { ref name }
+            })) if name == "api2"
         ));
     }
 }

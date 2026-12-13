@@ -348,6 +348,7 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                 }
                 if dirty_render {
                     let sel = input.mouse.selection_overlay();
+                    let drag = input.mouse.tab_drag_overlay();
                     let notice_str = notification.as_ref().map(|(t, _)| t.as_str());
                     hits = renderer.render(
                         cols,
@@ -357,6 +358,7 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                         &input.overlay,
                         input.prefix_active,
                         sel.as_ref(),
+                        drag.as_ref(),
                         notice_str,
                     )?;
                     dirty_render = false;
@@ -567,6 +569,11 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                 }
             }
         }
+
+        terminal::set_kitty_modifier_release_tracking(matches!(
+            input.overlay,
+            OverlayState::QuickSwitcher { .. }
+        ));
 
         if dirty_render && next_render_at.is_none() {
             next_render_at = Some(tokio::time::Instant::now() + Duration::from_millis(8));

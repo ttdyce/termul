@@ -6,7 +6,7 @@ use termul_core::{
     TabId, WindowId,
 };
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 5;
 
 pub const FLAG_BOLD: u16 = 1 << 0;
 pub const FLAG_ITALIC: u16 = 1 << 1;
@@ -93,11 +93,17 @@ pub enum CommandAction {
     },
     ToggleZoom,
     TogglePin(Option<TabId>),
+    PinAllTabs,
+    FocusLastTab,
     SaveFavorite {
         tab_id: Option<TabId>,
         name: String,
     },
     SpawnFavorite(FavoriteId),
+    RenameFavorite {
+        favorite_id: FavoriteId,
+        new_name: String,
+    },
     DeleteFavorite(FavoriteId),
     ArchiveTab(Option<TabId>),
     RestoreTab(TabId),
@@ -107,6 +113,7 @@ pub enum CommandAction {
         name: String,
     },
     SwitchWindow(String),
+    SwitchLastWindow,
     RenameWindow {
         window: Option<String>,
         new_name: String,
@@ -124,6 +131,8 @@ pub enum CommandAction {
         line_offset: i32,
     },
     SetTabBarPosition(TabBarPosition),
+    UpdateConfig(Box<Config>),
+    OpenConfigFile,
     ReloadConfig,
 }
 
@@ -236,6 +245,22 @@ pub struct UiSnapshot {
     pub ssh_hosts: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PreviewNode {
+    Branch {
+        axis: Axis,
+        ratio: f32,
+        first: Box<PreviewNode>,
+        second: Box<PreviewNode>,
+    },
+    Leaf {
+        label: String,
+        cwd: String,
+        ssh_alias: Option<String>,
+        focused: bool,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowSummary {
     pub id: WindowId,
@@ -244,7 +269,7 @@ pub struct WindowSummary {
     pub is_current: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TabSummary {
     pub id: TabId,
     pub title: String,
@@ -252,9 +277,10 @@ pub struct TabSummary {
     pub is_favorite: bool,
     pub split_count: usize,
     pub is_active: bool,
+    pub preview: Option<PreviewNode>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArchivedTabSummary {
     pub id: TabId,
     pub window_id: WindowId,
@@ -264,13 +290,16 @@ pub struct ArchivedTabSummary {
     pub archived_at: i64,
     pub status_label: String,
     pub ssh_alias: Option<String>,
+    pub split_count: usize,
+    pub preview: Option<PreviewNode>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FavoriteSummary {
     pub id: FavoriteId,
     pub name: String,
     pub split_count: usize,
+    pub preview: Option<PreviewNode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

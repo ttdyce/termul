@@ -1363,6 +1363,7 @@ dependencies = [
  "termul-server",
  "termul-store",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "uuid",

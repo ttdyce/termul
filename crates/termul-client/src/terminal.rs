@@ -19,6 +19,7 @@ pub const MAX_OSC52_RAW_BYTES: usize = 100 * 1024;
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static KITTY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static KITTY_CYCLING_PUSHED: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_ONCE: Once = Once::new();
 
 fn install_panic_hook() {
@@ -38,6 +39,9 @@ pub fn restore_terminal() {
         return;
     }
     let mut out = stdout();
+    if KITTY_CYCLING_PUSHED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
     if KITTY_ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
@@ -126,6 +130,32 @@ impl TerminalGuard {
         }
 
         Ok(Self)
+    }
+}
+
+/// Temporarily enables Kitty modifier-release tracking while cycling inside Quick Switcher
+/// so releasing `Cmd` commits the highlighted item cleanly without affecting normal typing.
+pub fn set_kitty_modifier_release_tracking(enabled: bool) {
+    if !KITTY_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    let mut out = stdout();
+    if enabled {
+        if !KITTY_CYCLING_PUSHED.swap(true, Ordering::SeqCst) {
+            let _ = execute!(
+                out,
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                        | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+                )
+            );
+            let _ = out.flush();
+        }
+    } else if KITTY_CYCLING_PUSHED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+        let _ = out.flush();
     }
 }
 

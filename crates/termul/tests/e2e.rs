@@ -21,6 +21,22 @@ fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_termul")
 }
 
+/// Create a fresh temp directory for the daemon harness.
+///
+/// On platforms where `$TMPDIR` is a long per-user path (notably macOS
+/// `/var/folders/.../T/`), appending `termul-e2e-<uuid>` can push the Unix socket
+/// path (`<dir>/termul.sock`) past the platform's `sun_path` limit, so `bind`
+/// fails with "path must be shorter than SUN_LEN". Fall back to a short `/tmp`
+/// base in that case so the suite is bindable on both macOS and Linux.
+fn harness_temp_dir() -> PathBuf {
+    let candidate = std::env::temp_dir().join(format!("termul-e2e-{}", Uuid::new_v4()));
+    if termul_core::socket_path_within_limit(&candidate.join("termul.sock")) {
+        candidate
+    } else {
+        PathBuf::from("/tmp").join(format!("termul-e2e-{}", Uuid::new_v4()))
+    }
+}
+
 struct DaemonHarness {
     dir: PathBuf,
     sock: PathBuf,
@@ -31,7 +47,7 @@ struct DaemonHarness {
 
 impl DaemonHarness {
     fn new(config_toml: Option<&str>) -> Self {
-        let dir = std::env::temp_dir().join(format!("termul-e2e-{}", Uuid::new_v4()));
+        let dir = harness_temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("termul.sock");
         let db = dir.join("state.db");
@@ -51,14 +67,21 @@ impl DaemonHarness {
     }
 
     fn start_daemon(&mut self) {
+        // Capture the daemon's output so startup failures (socket path over the
+        // sun_path limit, SQLite errors, lock contention, …) surface as the real
+        // error instead of an opaque "socket did not come up" timeout.
+        let log_path = self.dir.join("daemon.log");
+        let log = std::fs::File::create(&log_path).expect("create daemon log");
+        let log_out = log.try_clone().expect("clone daemon log for stdout");
+        let log_err = log.try_clone().expect("clone daemon log for stderr");
         let child = Command::new(bin_path())
             .arg("daemon")
             .env("TERMUL_SOCKET", &self.sock)
             .env("TERMUL_DB", &self.db)
             .env("TERMUL_CONFIG", &self.cfg)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(log_out))
+            .stderr(Stdio::from(log_err))
             .spawn()
             .expect("spawn daemon");
         self.child = Some(child);
@@ -70,7 +93,12 @@ impl DaemonHarness {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        panic!("daemon socket did not come up at {}", self.sock.display());
+        let status = self.child.as_mut().unwrap().try_wait().ok().flatten();
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        panic!(
+            "daemon socket did not come up at {} (exit={status:?})\n--- daemon output ---\n{log}",
+            self.sock.display()
+        );
     }
 
     fn stop_daemon_wait(&mut self) {
@@ -244,7 +272,21 @@ impl TestClient {
         while !pred(self) {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                panic!("condition timed out after {max_wait:?}");
+                let mut dump = String::new();
+                for (sid, grid) in &self.grids {
+                    dump.push_str(&format!("[split {sid}]\n"));
+                    for row in grid {
+                        let line: String = row.iter().collect();
+                        let trimmed = line.trim_end();
+                        if !trimmed.is_empty() {
+                            dump.push_str(trimmed);
+                            dump.push('\n');
+                        }
+                    }
+                }
+                panic!(
+                    "condition timed out after {max_wait:?}\n--- screen content at timeout ---\n{dump}"
+                );
             }
             let _ = self.pump_once(rem.min(Duration::from_millis(50))).await;
         }
@@ -438,8 +480,8 @@ async fn m3_scrollback_search_and_setup_keys() {
     assert!(!hits.is_empty());
     assert!(hits.iter().any(|h| h.line_offset < 0));
 
-    // Verify setup-keys CLI for all 4 terminals
-    for term in ["ghostty", "kitty", "wezterm", "iterm2"] {
+    // Verify setup-keys CLI for all 5 terminals
+    for term in ["ghostty", "kitty", "wezterm", "alacritty", "iterm2"] {
         let out = Command::new(bin_path())
             .args(["setup-keys", term])
             .output()
@@ -448,6 +490,24 @@ async fn m3_scrollback_search_and_setup_keys() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("[112;9u"));
     }
+
+    // Verify setup-keys --apply creates missing alacritty.toml cleanly
+    let xdg_dir = h.dir.join("xdg_cfg");
+    let apply_out = Command::new(bin_path())
+        .args(["setup-keys", "alacritty", "--apply"])
+        .env("HOME", &h.dir)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .output()
+        .unwrap();
+    assert!(
+        apply_out.status.success(),
+        "setup-keys alacritty --apply failed: {}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    let alacritty_cfg = xdg_dir.join("alacritty").join("alacritty.toml");
+    assert!(alacritty_cfg.exists(), "alacritty.toml should be created");
+    let raw = std::fs::read_to_string(&alacritty_cfg).unwrap();
+    assert!(raw.contains("[112;9u") && raw.contains(r"\u001b"));
 }
 
 #[tokio::test]
@@ -786,7 +846,9 @@ async fn m6_paste_scroll_bottom_mouse_mode_and_interactive_tui() {
     // 2. Bracketed paste on -> Paste wraps in \x1b[200~...\x1b[201~]
     c.send(ClientMsg::InputBytes {
         split_id: sid.clone(),
-        bytes: b"printf '\\033[?2004hREADY_BP\\n'; cat -v\n".to_vec(),
+        // Split the marker across shell quotes so the terminal's echoed command
+        // cannot satisfy the wait before `printf` enables bracketed paste.
+        bytes: b"printf '\\033[?2004hREADY''_BP\\n'; cat -v\n".to_vec(),
     })
     .await;
     c.wait_until(Duration::from_secs(3), |cl| {
@@ -881,6 +943,7 @@ async fn m6_paste_scroll_bottom_mouse_mode_and_interactive_tui() {
 
     let mut cmd = Command::new(bin_path());
     cmd.env("TERM", "xterm-256color")
+        .env_remove("TERMUL")
         .env("TERMUL_SOCKET", &h.sock)
         .env("TERMUL_DB", &h.db)
         .env("TERMUL_CONFIG", &h.cfg)
@@ -1025,6 +1088,7 @@ async fn spawn_interactive_pty_client(
 
     let mut cmd = Command::new(bin_path());
     cmd.env("TERM", "xterm-256color")
+        .env_remove("TERMUL")
         .env("TERMUL_SOCKET", &h.sock)
         .env("TERMUL_DB", &h.db)
         .env("TERMUL_CONFIG", &h.cfg)
@@ -1081,7 +1145,14 @@ async fn spawn_interactive_pty_client(
         if ok {
             break;
         }
-        assert!(Instant::now() < deadline, "TUI did not render tab bar");
+        if Instant::now() >= deadline {
+            let guard = captured.lock().unwrap();
+            panic!(
+                "TUI did not render tab bar; captured {} bytes: {:?}",
+                guard.len(),
+                String::from_utf8_lossy(&guard)
+            );
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
@@ -1471,4 +1542,135 @@ async fn quit_last_session_closes_window_and_status_bar_four_positions() {
     }
     assert!(detached, "exiting last shell in last window must detach client");
     h.stop_daemon_wait();
+}
+
+#[tokio::test]
+async fn favorite_crud_pin_all_window_last_and_settings_config_file_e2e() {
+    use termul_core::Config;
+
+    let h = DaemonHarness::new(None);
+    let mut c = h.connect(100, 30).await;
+
+    let run_cli = |args: &[&str]| {
+        Command::new(bin_path())
+            .args(args)
+            .env("TERMUL", "1")
+            .env("TERMUL_SOCKET", &h.sock)
+            .env("TERMUL_DB", &h.db)
+            .env("TERMUL_CONFIG", &h.cfg)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Create a second tab, run `termul tab pin-all`, confirm both pinned
+    c.send(ClientMsg::Action(CommandAction::NewTab {
+        title: Some("second".into()),
+        cmd: None,
+    }))
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.tabs.len() == 2)
+    })
+    .await;
+    let pin_out = run_cli(&["tab", "pin-all"]);
+    assert!(
+        pin_out.status.success(),
+        "tab pin-all failed: {}",
+        String::from_utf8_lossy(&pin_out.stderr)
+    );
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.tabs.len() == 2 && s.tabs.iter().all(|t| t.pinned))
+    })
+    .await;
+
+    // 2. Favorite CLI CRUD: save -> list -> rename -> delete
+    let fav_save = run_cli(&["fav", "save", "my-fav"]);
+    assert!(
+        fav_save.status.success(),
+        "fav save failed: {}",
+        String::from_utf8_lossy(&fav_save.stderr)
+    );
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.favorites.iter().any(|f| f.name == "my-fav"))
+    })
+    .await;
+
+    let fav_list = run_cli(&["fav", "list"]);
+    assert!(fav_list.status.success());
+    assert!(String::from_utf8_lossy(&fav_list.stdout).contains("my-fav"));
+
+    let fav_ren = run_cli(&["fav", "rename", "my-fav", "renamed-fav"]);
+    assert!(
+        fav_ren.status.success(),
+        "fav rename failed: {}",
+        String::from_utf8_lossy(&fav_ren.stderr)
+    );
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.favorites.iter().any(|f| f.name == "renamed-fav"))
+    })
+    .await;
+
+    let fav_del = run_cli(&["fav", "delete", "renamed-fav"]);
+    assert!(
+        fav_del.status.success(),
+        "fav delete failed: {}",
+        String::from_utf8_lossy(&fav_del.stderr)
+    );
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.favorites.is_empty())
+    })
+    .await;
+
+    // 3. Create window "ops", switch to "ops", then `termul window last` jumps back to "main"
+    let wnew = run_cli(&["window", "new", "ops"]);
+    assert!(wnew.status.success());
+    let wswitch = run_cli(&["window", "switch", "ops"]);
+    assert!(wswitch.status.success());
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.window_name == "ops")
+    })
+    .await;
+
+    let wlast = run_cli(&["window", "last"]);
+    assert!(
+        wlast.status.success(),
+        "window last failed: {}",
+        String::from_utf8_lossy(&wlast.stderr)
+    );
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.window_name == "main")
+    })
+    .await;
+
+    // 4. UpdateConfig saves to isolated TERMUL_CONFIG and OpenConfigFile opens a "config.toml" tab
+    let updated_cfg = Config {
+        theme: "rose-pine".to_string(),
+        ..Default::default()
+    };
+    c.send(ClientMsg::Action(CommandAction::UpdateConfig(Box::new(
+        updated_cfg,
+    ))))
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline
+        && !Config::load_checked(&h.cfg).is_ok_and(|cfg| cfg.theme == "rose-pine")
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(h.cfg.exists(), "UpdateConfig must write TERMUL_CONFIG");
+    assert_eq!(Config::load_checked(&h.cfg).unwrap().theme, "rose-pine");
+
+    c.send(ClientMsg::Action(CommandAction::OpenConfigFile)).await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.tabs.iter().any(|t| t.title == "config.toml"))
+    })
+    .await;
 }
