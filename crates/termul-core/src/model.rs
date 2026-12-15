@@ -149,7 +149,51 @@ pub enum Direction {
     Down,
 }
 
+/// Predefined split layout arrangements for a tab's BSP tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LayoutPreset {
+    EvenHorizontal,
+    EvenVertical,
+    MainHorizontal,
+    MainVertical,
+    Tiled,
+}
+
+impl LayoutPreset {
+    pub const ALL: &'static [LayoutPreset] = &[
+        Self::EvenHorizontal,
+        Self::EvenVertical,
+        Self::MainHorizontal,
+        Self::MainVertical,
+        Self::Tiled,
+    ];
+
+    /// Advances to the next layout preset in cycle order.
+    pub fn next(self) -> Self {
+        match self {
+            Self::EvenHorizontal => Self::EvenVertical,
+            Self::EvenVertical => Self::MainHorizontal,
+            Self::MainHorizontal => Self::MainVertical,
+            Self::MainVertical => Self::Tiled,
+            Self::Tiled => Self::EvenHorizontal,
+        }
+    }
+
+    /// Returns the human-readable kebab-case name of this layout preset.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EvenHorizontal => "even-horizontal",
+            Self::EvenVertical => "even-vertical",
+            Self::MainHorizontal => "main-horizontal",
+            Self::MainVertical => "main-vertical",
+            Self::Tiled => "tiled",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum SplitNode {
     Branch {
         axis: Axis,
@@ -169,6 +213,9 @@ pub struct SplitLeaf {
     pub pty_id: Option<PtyId>,
     /// Set on post-reboot SSH hydrate so the user presses Enter to reconnect explicitly.
     pub pending_reconnect_cmd: Option<Vec<String>>,
+    /// Latest title emitted by the inner application via OSC 0/2.
+    #[serde(default)]
+    pub pane_title: Option<String>,
 }
 
 impl SplitLeaf {
@@ -180,6 +227,7 @@ impl SplitLeaf {
             ssh: None,
             pty_id: None,
             pending_reconnect_cmd: None,
+            pane_title: None,
         }
     }
 }

@@ -230,10 +230,11 @@ fn ensure_fd_above_stdio(fd: OwnedFd) -> std::io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(duped) })
 }
 
-/// Spawns a POSIX PTY running `command` (or `$SHELL`) in `cwd` and streams its output.
+/// Spawns a POSIX PTY running `command` (or `default_shell` / `$SHELL`) in `cwd` and streams its output.
 pub fn spawn_pty(
     cwd: &Path,
     command: Option<&[String]>,
+    default_shell: Option<&str>,
     cols: u16,
     rows: u16,
     split_id: &SplitId,
@@ -268,7 +269,17 @@ pub fn spawn_pty(
             .unwrap_or_else(|| std::path::PathBuf::from("/"))
     };
 
-    let default_shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    let resolved_shell = default_shell
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("SHELL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "/bin/sh".to_string());
     let mut cmd = match command {
         Some(parts) if !parts.is_empty() => {
             let mut c = Command::new(&parts[0]);
@@ -277,7 +288,7 @@ pub fn spawn_pty(
             }
             c
         }
-        _ => Command::new(&default_shell),
+        _ => Command::new(&resolved_shell),
     };
 
     cmd.current_dir(&effective_cwd)
@@ -598,7 +609,7 @@ mod tests {
     fn pty_master_has_cloexec_and_nonblock_and_clean_shutdown() {
         let sid = SplitId::from("test-pty-cloexec");
         let cmd = vec!["/bin/sh".to_string(), "-c".to_string(), "trap '' HUP; sleep 30".to_string()];
-        let (pty, _rx) = spawn_pty(Path::new("/tmp"), Some(&cmd), 80, 24, &sid).unwrap();
+        let (pty, _rx) = spawn_pty(Path::new("/tmp"), Some(&cmd), None, 80, 24, &sid).unwrap();
 
         let fd_flags = unsafe { libc::fcntl(pty.master_raw_fd(), libc::F_GETFD) };
         assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0);
@@ -629,5 +640,30 @@ mod tests {
         assert!(q.push(&big).is_ok());
         let err = q.push(b"x").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn default_shell_override_spawns_configured_shell() {
+        let sid = SplitId::from("test-default-shell");
+        let (pty, mut rx) =
+            spawn_pty(Path::new("/tmp"), None, Some("/bin/sh"), 80, 24, &sid).unwrap();
+        pty.write(b"echo TERMUL_SHELL_OK\nexit\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut captured = Vec::new();
+        while Instant::now() < deadline {
+            if let Ok(chunk) = rx.try_recv() {
+                captured.extend_from_slice(&chunk);
+                if String::from_utf8_lossy(&captured).contains("TERMUL_SHELL_OK") {
+                    break;
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&captured).contains("TERMUL_SHELL_OK"),
+            "expected output from configured default_shell /bin/sh, got: {:?}",
+            String::from_utf8_lossy(&captured)
+        );
     }
 }

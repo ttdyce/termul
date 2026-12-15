@@ -1420,6 +1420,7 @@ dependencies = [
  "libc",
  "nix",
  "notify",
+ "regex-automata",
  "termul-core",
  "termul-proto",
  "termul-store",

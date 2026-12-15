@@ -11,14 +11,17 @@ use crossterm::terminal::{
     LeaveAlternateScreen,
 };
 use std::io::{stdout, Write};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
+use std::time::{Duration, Instant};
 
 /// Maximum raw UTF-8 bytes encoded into an OSC 52 clipboard sequence (~133 KiB base64).
 pub const MAX_OSC52_RAW_BYTES: usize = 100 * 1024;
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static KITTY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TITLE_SET: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_ONCE: Once = Once::new();
 
 fn install_panic_hook() {
@@ -38,6 +41,9 @@ pub fn restore_terminal() {
         return;
     }
     let mut out = stdout();
+    if TITLE_SET.swap(false, Ordering::SeqCst) {
+        let _ = write!(out, "\x1b]0;\x07");
+    }
     if KITTY_ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
@@ -173,6 +179,197 @@ pub fn write_osc52_clipboard(text: &str) -> std::io::Result<bool> {
     Ok(truncated)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipboardWriteResult {
+    pub osc52_ok: bool,
+    pub osc52_truncated: bool,
+    pub native_tool: Option<&'static str>,
+}
+
+/// Sanitizes an outer terminal title string for safe OSC 0 emission.
+pub fn sanitize_osc_title(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .collect();
+    clean.trim().chars().take(120).collect()
+}
+
+/// Sets the outer terminal window/tab title via OSC 0.
+pub fn write_outer_terminal_title(title: &str) -> std::io::Result<()> {
+    let clean = sanitize_osc_title(title);
+    let mut out = stdout();
+    write!(out, "\x1b]0;{clean}\x07")?;
+    out.flush()?;
+    TITLE_SET.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Clears any outer terminal title previously set by termul.
+pub fn clear_outer_terminal_title() -> std::io::Result<()> {
+    if TITLE_SET.swap(false, Ordering::SeqCst) {
+        let mut out = stdout();
+        write!(out, "\x1b]0;\x07")?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+/// Attempts to write `text` to the native OS clipboard (`pbcopy`, `wl-copy`, `xclip`, `xsel`).
+/// Returns the tool name on success, or `None` if unavailable or disabled via `TERMUL_NO_NATIVE_CLIPBOARD=1`.
+pub fn write_native_clipboard(text: &str) -> Option<&'static str> {
+    if std::env::var_os("TERMUL_NO_NATIVE_CLIPBOARD").is_some_and(|v| v == "1") {
+        return None;
+    }
+
+    let mut candidates: Vec<(&'static str, &[&str])> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(("pbcopy", &[]));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+            candidates.push(("wl-copy", &[]));
+        }
+        if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+            candidates.push(("xclip", &["-selection", "clipboard"]));
+            candidates.push(("xsel", &["--clipboard", "--input"]));
+        }
+    }
+
+    for (bin, args) in candidates {
+        let mut child = match Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let wrote = if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes()).is_ok()
+        } else {
+            false
+        };
+        if !wrote {
+            let _ = child.kill();
+            let _ = child.wait();
+            continue;
+        }
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Some(bin),
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        // Tool is staying resident to serve X11/Wayland clipboard selections.
+                        return Some(bin);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    None
+}
+
+/// Copies `text` using both OSC 52 and native clipboard tools where available.
+pub fn write_clipboard(text: &str) -> std::io::Result<ClipboardWriteResult> {
+    let osc_res = write_osc52_clipboard(text);
+    let native_tool = write_native_clipboard(text);
+    match osc_res {
+        Ok(osc52_truncated) => Ok(ClipboardWriteResult {
+            osc52_ok: true,
+            osc52_truncated,
+            native_tool,
+        }),
+        Err(err) => {
+            if native_tool.is_some() {
+                Ok(ClipboardWriteResult {
+                    osc52_ok: false,
+                    osc52_truncated: false,
+                    native_tool,
+                })
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Opens an `http://` or `https://` URL in the system browser (`open` / `xdg-open`).
+pub fn open_url_in_browser(url: &str) -> std::io::Result<()> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "only http:// and https:// URLs can be opened",
+        ));
+    }
+    if std::env::var_os("TERMUL_NO_OPEN_URL").is_some_and(|v| v == "1") {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(not(target_os = "macos"))]
+    let opener = "xdg-open";
+
+    Command::new(opener)
+        .arg(trimmed)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
+/// Polls physical OS modifier key state on macOS (`CGEventSourceFlagsState`) when running locally
+/// so `Cmd+P` hold-cycling can detect modifier release even when the outer terminal intercepts
+/// `Cmd+P` via custom CSI u bindings and does not emit modifier release events.
+pub fn query_os_modifier_state() -> Option<crossterm::event::KeyModifiers> {
+    #[cfg(target_os = "macos")]
+    {
+        if std::env::var_os("TERMUL_NO_OS_MODIFIER_POLL").is_some_and(|v| v == "1") {
+            return None;
+        }
+        if std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("SSH_TTY").is_some_and(|v| !v.is_empty())
+        {
+            return None;
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGEventSourceFlagsState(state_id: i32) -> u64;
+        }
+        // kCGEventSourceStateCombinedSessionState = 0
+        let raw = unsafe { CGEventSourceFlagsState(0) };
+        let mut mods = crossterm::event::KeyModifiers::empty();
+        if raw & (1u64 << 17) != 0 {
+            mods |= crossterm::event::KeyModifiers::SHIFT;
+        }
+        if raw & (1u64 << 18) != 0 {
+            mods |= crossterm::event::KeyModifiers::CONTROL;
+        }
+        if raw & (1u64 << 19) != 0 {
+            mods |= crossterm::event::KeyModifiers::ALT;
+        }
+        if raw & (1u64 << 20) != 0 {
+            mods |= crossterm::event::KeyModifiers::SUPER;
+        }
+        Some(mods)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +384,27 @@ mod tests {
         assert_eq!(truncate_utf8_bytes(s, 4), ("a€", true));
         assert_eq!(truncate_utf8_bytes(s, 3), ("a", true));
         assert_eq!(truncate_utf8_bytes(s, 0), ("", true));
+    }
+
+    #[test]
+    fn sanitize_osc_title_strips_controls_and_caps_length() {
+        let dirty = " \x1b]0;evil\x07\tmy\r\ntitle  ";
+        assert_eq!(sanitize_osc_title(dirty), "]0;evil my  title");
+        let long = "a".repeat(200);
+        assert_eq!(sanitize_osc_title(&long).chars().count(), 120);
+    }
+
+    #[test]
+    fn native_clipboard_respects_disable_env_and_url_validation() {
+        std::env::set_var("TERMUL_NO_NATIVE_CLIPBOARD", "1");
+        assert_eq!(write_native_clipboard("hello"), None);
+
+        let err = open_url_in_browser("file:///etc/passwd").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let err2 = open_url_in_browser("javascript:alert(1)").unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::InvalidInput);
+
+        std::env::set_var("TERMUL_NO_OPEN_URL", "1");
+        assert!(open_url_in_browser("https://example.com").is_ok());
     }
 }

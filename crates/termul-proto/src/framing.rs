@@ -82,9 +82,12 @@ mod tests {
     use super::*;
     use crate::{
         CellColor, CharFindKind, ClientMsg, CommandAction, CursorShape, CursorState, DirtyCell,
-        ScrollbackAction, ScrollbackMotion, ServerMsg, FLAG_BOLD, PROTOCOL_VERSION,
+        ExtractedItem, ExtractedItemKind, ScrollbackAction, ScrollbackMotion, SearchHit,
+        SearchMode, SearchPreset, ServerMsg, FLAG_BOLD, PROTOCOL_VERSION,
     };
-    use termul_core::{Axis, Config, NerdFontsMode, SplitId};
+    use termul_core::{
+        Axis, Config, KeyBindingList, LayoutPreset, NerdFontsMode, PaddingConfig, SplitId, TabId,
+    };
 
     #[tokio::test]
     async fn round_trip_client_and_server_frames() {
@@ -176,12 +179,26 @@ mod tests {
         let decoded_copy: ClientMsg = read_frame(&mut server_stream).await.unwrap().unwrap();
         assert_eq!(copy_sel, decoded_copy);
 
-        // Verify Config with custom NerdFontsMode serde round-trips via binary postcard.
+        // Verify Config with custom NerdFontsMode, PaddingConfig, KeyBindingList, and PrefixChordsConfig
+        // round-trips cleanly via binary postcard.
         for mode in [NerdFontsMode::Auto, NerdFontsMode::True, NerdFontsMode::False] {
-            let cfg = Config {
+            let mut cfg = Config {
                 nerd_fonts: mode,
+                default_shell: Some("/usr/local/bin/fish".into()),
+                set_titles: true,
+                use_pane_title: true,
+                vim_navigator: true,
+                repeat_timeout_ms: 500,
+                padding: PaddingConfig {
+                    left: 2,
+                    right: 3,
+                    bottom: 2,
+                    top: 1,
+                },
                 ..Config::default()
             };
+            cfg.keys.prev_tab = KeyBindingList::from_slice(&["shift+left", "alt+H"]);
+            cfg.keys.prefix_chords.join_pane = KeyBindingList::from_slice(&["j", "@"]);
             let upd = ServerMsg::ConfigUpdated {
                 config: Box::new(cfg),
                 ssh_hosts: vec!["prod-db".into()],
@@ -189,6 +206,107 @@ mod tests {
             write_frame(&mut server_stream, &upd).await.unwrap();
             let dec: ServerMsg = read_frame(&mut client_stream).await.unwrap().unwrap();
             assert_eq!(upd, dec);
+        }
+
+        let search_req = ClientMsg::SearchScrollback {
+            split_id: SplitId::from("s1"),
+            query: "https://.*".into(),
+            mode: SearchMode::Preset(SearchPreset::Url),
+        };
+        write_frame(&mut client_stream, &search_req).await.unwrap();
+        assert_eq!(
+            read_frame::<_, ClientMsg>(&mut server_stream)
+                .await
+                .unwrap()
+                .unwrap(),
+            search_req
+        );
+
+        let search_res = ServerMsg::SearchResults {
+            split_id: SplitId::from("s1"),
+            matches: vec![SearchHit {
+                line_offset: -5,
+                start_col: 2,
+                end_col: 22,
+                preview: "see https://example.com".into(),
+                matched_text: "https://example.com".into(),
+            }],
+            error: None,
+        };
+        write_frame(&mut server_stream, &search_res).await.unwrap();
+        assert_eq!(
+            read_frame::<_, ServerMsg>(&mut client_stream)
+                .await
+                .unwrap()
+                .unwrap(),
+            search_res
+        );
+
+        let ext_req = ClientMsg::ExtractPaneItems {
+            split_id: SplitId::from("s1"),
+        };
+        write_frame(&mut client_stream, &ext_req).await.unwrap();
+        assert_eq!(
+            read_frame::<_, ClientMsg>(&mut server_stream)
+                .await
+                .unwrap()
+                .unwrap(),
+            ext_req
+        );
+
+        let ext_res = ServerMsg::ExtractedItems {
+            split_id: SplitId::from("s1"),
+            items: vec![ExtractedItem {
+                kind: ExtractedItemKind::FilePath,
+                display: "src/main.rs:42".into(),
+                target: "/tmp/src/main.rs".into(),
+                line: Some(42),
+                exists: true,
+                context: "error at src/main.rs:42".into(),
+            }],
+        };
+        write_frame(&mut server_stream, &ext_res).await.unwrap();
+        assert_eq!(
+            read_frame::<_, ServerMsg>(&mut client_stream)
+                .await
+                .unwrap()
+                .unwrap(),
+            ext_res
+        );
+
+        for action in [
+            CommandAction::JoinPane {
+                source_tab: TabId::from("t1"),
+                source_split: None,
+                axis: Axis::Horizontal,
+            },
+            CommandAction::SendPane {
+                target_tab: TabId::from("t2"),
+                axis: Axis::Vertical,
+            },
+            CommandAction::BreakPane,
+            CommandAction::MoveTabToWindow {
+                tab_id: None,
+                target_window: "ops".into(),
+                follow: true,
+            },
+            CommandAction::NextLayout,
+            CommandAction::ApplyLayout(LayoutPreset::Tiled),
+            CommandAction::FocusLastSplit,
+            CommandAction::OpenPathInEditor {
+                path: "/tmp/foo.rs".into(),
+                line: Some(10),
+            },
+        ] {
+            let msg = ClientMsg::Action(action);
+            write_frame(&mut client_stream, &msg).await.unwrap();
+            assert_eq!(
+                read_frame::<_, ClientMsg>(&mut server_stream)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                msg
+            );
         }
 
         let ack = ServerMsg::ActionAck {

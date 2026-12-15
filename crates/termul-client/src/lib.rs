@@ -6,7 +6,10 @@ mod ui_kit;
 
 use crate::input::{InputController, InputOutcome};
 use crate::renderer::{HitRegions, Renderer};
-use crate::terminal::{write_osc52_clipboard, TerminalGuard};
+use crate::terminal::{
+    clear_outer_terminal_title, open_url_in_browser, write_clipboard, write_outer_terminal_title,
+    TerminalGuard,
+};
 use anyhow::{bail, Context, Result};
 use crossterm::event::{Event, EventStream};
 use futures_util::StreamExt;
@@ -317,6 +320,7 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
     let mut snapshot: Option<UiSnapshot> = None;
     let mut hits = HitRegions::default();
     let mut notification: Option<(String, Instant)> = None;
+    let mut last_outer_title: Option<String> = None;
     let mut dirty_render = false;
     let mut next_render_at: Option<tokio::time::Instant> = None;
 
@@ -328,6 +332,12 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                 .map(|(_, exp)| tokio::time::Instant::from_std(*exp)),
             input
                 .next_drag_scroll_at()
+                .map(tokio::time::Instant::from_std),
+            input
+                .next_prefix_repeat_at()
+                .map(tokio::time::Instant::from_std),
+            input
+                .next_quick_switcher_poll_at()
                 .map(tokio::time::Instant::from_std),
         ]
         .into_iter()
@@ -350,22 +360,32 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                         dirty_render = true;
                     }
                 }
-                match input.poll_drag_scroll_at(&renderer.split_grids, now_std) {
-                    InputOutcome::None => {}
-                    InputOutcome::Redraw => {
-                        dirty_render = true;
-                    }
-                    InputOutcome::Send(msg) => {
-                        write_frame(&mut writer, &msg).await?;
-                        dirty_render = true;
-                    }
-                    InputOutcome::SendMany(msgs) => {
-                        for m in msgs {
-                            write_frame(&mut writer, &m).await?;
-                        }
-                        dirty_render = true;
-                    }
-                    InputOutcome::Detach | InputOutcome::Shutdown => break Ok(()),
+                if input.poll_prefix_repeat_at(now_std) {
+                    dirty_render = true;
+                }
+                let qs_out = input.poll_quick_switcher_hold_release_at(snapshot.as_ref(), now_std);
+                if apply_input_outcome(
+                    qs_out,
+                    &mut writer,
+                    &mut dirty_render,
+                    &mut notification,
+                    false,
+                )
+                .await?
+                {
+                    break Ok(());
+                }
+                let drag_out = input.poll_drag_scroll_at(&renderer.split_grids, now_std);
+                if apply_input_outcome(
+                    drag_out,
+                    &mut writer,
+                    &mut dirty_render,
+                    &mut notification,
+                    false,
+                )
+                .await?
+                {
+                    break Ok(());
                 }
                 if next_render_at.is_some_and(|t| now_tokio >= t) {
                     next_render_at = None;
@@ -380,7 +400,7 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                         &config,
                         snapshot.as_ref(),
                         &input.overlay,
-                        input.prefix_active,
+                        input.prefix_active || input.is_repeat_active(),
                         sel.as_ref(),
                         drag.as_ref(),
                         notice_str,
@@ -415,68 +435,50 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                 };
                 match ev {
                     Event::Key(key) => {
-                        match input.handle_key(key, snapshot.as_ref()) {
-                            InputOutcome::None => {}
-                            InputOutcome::Redraw => {
-                                dirty_render = true;
-                            }
-                            InputOutcome::Send(msg) => {
-                                write_frame(&mut writer, &msg).await?;
-                                dirty_render = true;
-                            }
-                            InputOutcome::SendMany(msgs) => {
-                                for m in msgs {
-                                    write_frame(&mut writer, &m).await?;
-                                }
-                                dirty_render = true;
-                            }
-                            InputOutcome::Detach => {
-                                let _ = write_frame(&mut writer, &ClientMsg::Detach).await;
-                                break Ok(());
-                            }
-                            InputOutcome::Shutdown => {
-                                let _ = write_frame(&mut writer, &ClientMsg::Shutdown).await;
-                                break Ok(());
-                            }
+                        let outcome = input.handle_key(key, snapshot.as_ref());
+                        if apply_input_outcome(
+                            outcome,
+                            &mut writer,
+                            &mut dirty_render,
+                            &mut notification,
+                            true,
+                        )
+                        .await?
+                        {
+                            break Ok(());
                         }
                     }
                     Event::Mouse(mev) => {
-                        match input.handle_mouse(mev, snapshot.as_ref(), &hits, &renderer.split_grids)
+                        let outcome = input.handle_mouse(
+                            mev,
+                            snapshot.as_ref(),
+                            &hits,
+                            &renderer.split_grids,
+                        );
+                        if apply_input_outcome(
+                            outcome,
+                            &mut writer,
+                            &mut dirty_render,
+                            &mut notification,
+                            false,
+                        )
+                        .await?
                         {
-                            InputOutcome::None => {}
-                            InputOutcome::Redraw => {
-                                dirty_render = true;
-                            }
-                            InputOutcome::Send(msg) => {
-                                write_frame(&mut writer, &msg).await?;
-                                dirty_render = true;
-                            }
-                            InputOutcome::SendMany(msgs) => {
-                                for m in msgs {
-                                    write_frame(&mut writer, &m).await?;
-                                }
-                                dirty_render = true;
-                            }
-                            InputOutcome::Detach | InputOutcome::Shutdown => break Ok(()),
+                            break Ok(());
                         }
                     }
                     Event::Paste(text) => {
-                        match input.handle_paste(text, snapshot.as_ref()) {
-                            InputOutcome::None => {}
-                            InputOutcome::Redraw => {
-                                dirty_render = true;
-                            }
-                            InputOutcome::Send(msg) => {
-                                write_frame(&mut writer, &msg).await?;
-                                dirty_render = true;
-                            }
-                            InputOutcome::SendMany(msgs) => {
-                                for m in msgs {
-                                    write_frame(&mut writer, &m).await?;
-                                }
-                                dirty_render = true;
-                            }
-                            InputOutcome::Detach | InputOutcome::Shutdown => break Ok(()),
+                        let outcome = input.handle_paste(text, snapshot.as_ref());
+                        if apply_input_outcome(
+                            outcome,
+                            &mut writer,
+                            &mut dirty_render,
+                            &mut notification,
+                            false,
+                        )
+                        .await?
+                        {
+                            break Ok(());
                         }
                     }
                     Event::Resize(nc, nr) => {
@@ -492,7 +494,7 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                     }
                     Event::FocusGained => {}
                     Event::FocusLost => {
-                        input.stop_drag_scroll();
+                        input.on_focus_lost();
                     }
                 }
             }
@@ -506,6 +508,7 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                             if let Some(exit_msg) = input.sync_with_snapshot(&state) {
                                 write_frame(&mut writer, &exit_msg).await?;
                             }
+                            sync_outer_title(&config, Some(&state), &mut last_outer_title);
                             snapshot = Some(*state);
                             dirty_render = true;
                         }
@@ -514,6 +517,7 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                             if let Some(exit_msg) = input.sync_with_snapshot(&state) {
                                 write_frame(&mut writer, &exit_msg).await?;
                             }
+                            sync_outer_title(&config, Some(&state), &mut last_outer_title);
                             snapshot = Some(*state);
                             dirty_render = true;
                         }
@@ -543,33 +547,42 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                             input.on_grid_damage(&split_id, renderer.split_grids.get(&split_id));
                             dirty_render = true;
                         }
-                        ServerMsg::SearchResults { split_id, matches } => {
+                        ServerMsg::SearchResults {
+                            split_id,
+                            matches,
+                            error,
+                        } => {
                             let grid = renderer.split_grids.get(&split_id);
-                            match input.handle_search_results(split_id, matches, grid) {
-                                InputOutcome::Send(msg) => {
-                                    write_frame(&mut writer, &msg).await?;
-                                    dirty_render = true;
-                                }
-                                InputOutcome::SendMany(msgs) => {
-                                    for m in msgs {
-                                        write_frame(&mut writer, &m).await?;
-                                    }
-                                    dirty_render = true;
-                                }
-                                InputOutcome::Redraw | InputOutcome::None => {
-                                    dirty_render = true;
-                                }
-                                InputOutcome::Detach | InputOutcome::Shutdown => break Ok(()),
+                            let outcome =
+                                input.handle_search_results(split_id, matches, error, grid);
+                            if apply_input_outcome(
+                                outcome,
+                                &mut writer,
+                                &mut dirty_render,
+                                &mut notification,
+                                false,
+                            )
+                            .await?
+                            {
+                                break Ok(());
+                            }
+                        }
+                        ServerMsg::ExtractedItems { split_id, items } => {
+                            let outcome = input.handle_extracted_items(split_id, items);
+                            if apply_input_outcome(
+                                outcome,
+                                &mut writer,
+                                &mut dirty_render,
+                                &mut notification,
+                                false,
+                            )
+                            .await?
+                            {
+                                break Ok(());
                             }
                         }
                         ServerMsg::ClipboardText { text } => {
-                            let msg = match write_osc52_clipboard(&text) {
-                                Ok(true) => "Copied to clipboard (truncated at 100 KiB)".to_string(),
-                                Ok(false) => {
-                                    format!("Copied {} chars to clipboard", text.chars().count())
-                                }
-                                Err(err) => format!("Clipboard write failed: {err}"),
-                            };
+                            let msg = copy_with_notice(&text);
                             notification = Some((msg, Instant::now() + Duration::from_secs(2)));
                             dirty_render = true;
                         }
@@ -579,6 +592,7 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                             if let Some(ref mut s) = snapshot {
                                 s.ssh_hosts = ssh_hosts;
                             }
+                            sync_outer_title(&config, snapshot.as_ref(), &mut last_outer_title);
                             renderer.resize(cols, rows);
                             notification = Some((
                                 "Config reloaded".to_string(),
@@ -620,6 +634,122 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
 
     reader_task.abort();
     loop_res
+}
+
+fn copy_with_notice(text: &str) -> String {
+    match write_clipboard(text) {
+        Ok(res) => {
+            let count = text.chars().count();
+            match (res.osc52_truncated, res.native_tool) {
+                (true, Some(tool)) => {
+                    format!("Copied {count} chars ({tool}; OSC 52 capped at 100 KiB)")
+                }
+                (true, None) => "Copied to clipboard (truncated at 100 KiB)".to_string(),
+                (false, Some(tool)) => format!("Copied {count} chars ({tool})"),
+                (false, None) => format!("Copied {count} chars to clipboard"),
+            }
+        }
+        Err(err) => format!("Clipboard write failed: {err}"),
+    }
+}
+
+fn compute_outer_title(snap: &UiSnapshot) -> String {
+    let pane_label = snap
+        .splits
+        .iter()
+        .find(|sp| sp.focused)
+        .and_then(|sp| sp.pane_title.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            snap.tabs
+                .iter()
+                .find(|t| t.is_active)
+                .map(|t| t.title.clone())
+        });
+    match pane_label {
+        Some(label) if !label.is_empty() => format!("{label} — {} · termul", snap.window_name),
+        _ => format!("{} · termul", snap.window_name),
+    }
+}
+
+fn sync_outer_title(
+    config: &Config,
+    snap: Option<&UiSnapshot>,
+    last_title: &mut Option<String>,
+) {
+    if !config.set_titles {
+        if last_title.take().is_some() {
+            let _ = clear_outer_terminal_title();
+        }
+        return;
+    }
+    let Some(s) = snap else {
+        return;
+    };
+    let next = compute_outer_title(s);
+    if last_title.as_deref() != Some(next.as_str()) && write_outer_terminal_title(&next).is_ok() {
+        *last_title = Some(next);
+    }
+}
+
+async fn apply_input_outcome<W: AsyncWriteExt + Unpin>(
+    outcome: InputOutcome,
+    writer: &mut W,
+    dirty_render: &mut bool,
+    notification: &mut Option<(String, Instant)>,
+    send_exit_frame: bool,
+) -> Result<bool> {
+    match outcome {
+        InputOutcome::None => Ok(false),
+        InputOutcome::Redraw => {
+            *dirty_render = true;
+            Ok(false)
+        }
+        InputOutcome::Send(msg) => {
+            write_frame(writer, &msg).await?;
+            *dirty_render = true;
+            Ok(false)
+        }
+        InputOutcome::SendMany(msgs) => {
+            for m in msgs {
+                write_frame(writer, &m).await?;
+            }
+            *dirty_render = true;
+            Ok(false)
+        }
+        InputOutcome::CopyClipboard(text) => {
+            let msg = copy_with_notice(&text);
+            *notification = Some((msg, Instant::now() + Duration::from_secs(2)));
+            *dirty_render = true;
+            Ok(false)
+        }
+        InputOutcome::OpenUrl(url) => {
+            let msg = match open_url_in_browser(&url) {
+                Ok(()) => format!("Opened {url}"),
+                Err(_) => {
+                    let _ = write_clipboard(&url);
+                    "Copied URL (could not open browser)".to_string()
+                }
+            };
+            *notification = Some((msg, Instant::now() + Duration::from_secs(2)));
+            *dirty_render = true;
+            Ok(false)
+        }
+        InputOutcome::Detach => {
+            if send_exit_frame {
+                let _ = write_frame(writer, &ClientMsg::Detach).await;
+            }
+            Ok(true)
+        }
+        InputOutcome::Shutdown => {
+            if send_exit_frame {
+                let _ = write_frame(writer, &ClientMsg::Shutdown).await;
+            }
+            Ok(true)
+        }
+    }
 }
 
 /// Dispatches a headless one-shot `CommandAction` without resizing active interactive clients.

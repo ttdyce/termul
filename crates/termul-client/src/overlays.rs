@@ -2,10 +2,12 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
 use termul_core::{
-    now_unix_secs, Axis, Config, FavoriteId, SplitId, TabBarPosition, TabId, WindowId,
+    now_unix_secs, Axis, Config, FavoriteId, KeyBindingList, LayoutPreset, SplitId, TabBarPosition,
+    TabId, WindowId,
 };
 use termul_proto::{
-    CharFindKind, CommandAction, ScrollbackSelectionKind, SearchHit, UiSnapshot,
+    CharFindKind, CommandAction, ExtractedItem, ScrollbackSelectionKind, SearchHit, SearchMode,
+    SearchPreset, TabSummary, UiSnapshot,
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -482,22 +484,6 @@ pub enum PromptKind {
 }
 
 #[derive(Debug, Clone)]
-pub enum QuickItemKind {
-    Favorite(FavoriteId),
-    ActiveTab(TabId),
-    ArchivedTab(TabId),
-}
-
-#[derive(Debug, Clone)]
-pub struct QuickItem {
-    pub label: String,
-    pub detail: String,
-    pub group: &'static str,
-    pub kind: QuickItemKind,
-    pub score: u32,
-}
-
-#[derive(Debug, Clone)]
 pub struct PaletteEntry {
     pub name: &'static str,
     pub description: &'static str,
@@ -512,29 +498,42 @@ pub enum PaletteAction {
     FocusRelativeWindow(isize),
     OpenOverlay(OverlayTrigger),
     CloseWithGuard,
+    CopyCwd,
     Detach,
     Shutdown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneTransferMode {
+    Join,
+    Send,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayTrigger {
-    QuickSwitcher,
+    RecentTabSwitcher,
     SshPicker,
     FavoriteManager,
     Settings,
     ArchiveDrawer,
     ScrollbackSearch,
+    ScrollbackSearchRegex,
+    ScrollbackSearchPreset(SearchPreset),
     ScrollbackMode,
     WindowSwitcher,
+    MoveTabToWindow,
     CreateWindow,
     RenameCurrentWindow,
     DeleteCurrentWindow,
     RenameCurrentTab,
     SaveCurrentFavorite,
+    JoinPane,
+    SendPane,
+    PathPicker,
     KeyBindings,
 }
 
-pub const SETTINGS_ROW_COUNT: usize = 9;
+pub const SETTINGS_ROW_COUNT: usize = 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollbackSearchDir {
@@ -552,6 +551,8 @@ pub struct ScrollbackState {
     pub pending_yank: bool,
     pub search_input_active: bool,
     pub search_dir: Option<ScrollbackSearchDir>,
+    pub search_mode: SearchMode,
+    pub search_error: Option<String>,
     pub search_query: TextInput,
     pub search_matches: Vec<SearchHit>,
     pub search_selected: Option<usize>,
@@ -570,10 +571,9 @@ impl ScrollbackState {
 #[derive(Debug, Clone)]
 pub enum OverlayState {
     None,
-    QuickSwitcher {
-        query: TextInput,
+    RecentTabSwitcher {
         selected: usize,
-        cmd_hold_cycling: bool,
+        hold_cycling: bool,
     },
     SshPicker {
         query: TextInput,
@@ -593,8 +593,10 @@ pub enum OverlayState {
     ScrollbackSearch {
         split_id: SplitId,
         query: TextInput,
+        mode: SearchMode,
         matches: Vec<SearchHit>,
         selected: usize,
+        error: Option<String>,
     },
     Scrollback(Box<ScrollbackState>),
     ArchiveDrawer {
@@ -604,6 +606,23 @@ pub enum OverlayState {
     WindowSwitcher {
         query: TextInput,
         selected: usize,
+    },
+    MoveTabPicker {
+        query: TextInput,
+        selected: usize,
+    },
+    PanePicker {
+        mode: PaneTransferMode,
+        query: TextInput,
+        selected: usize,
+        axis: Axis,
+    },
+    PathPicker {
+        split_id: SplitId,
+        query: TextInput,
+        items: Vec<ExtractedItem>,
+        selected: usize,
+        loading: bool,
     },
     KeyBindings {
         query: TextInput,
@@ -656,6 +675,12 @@ pub fn all_palette_entries() -> Vec<PaletteEntry> {
             action: PaletteAction::Command(CommandAction::FocusLastTab),
         },
         PaletteEntry {
+            name: "Move Tab to Window",
+            description: "Move active tab to another window",
+            shortcut: "Ctrl+Space m",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::MoveTabToWindow),
+        },
+        PaletteEntry {
             name: "Pin All Tabs",
             description: "",
             shortcut: "",
@@ -684,6 +709,78 @@ pub fn all_palette_entries() -> Vec<PaletteEntry> {
             description: "",
             shortcut: "Ctrl+Space z",
             action: PaletteAction::Command(CommandAction::ToggleZoom),
+        },
+        PaletteEntry {
+            name: "Next Layout",
+            description: "Cycle split layout preset",
+            shortcut: "Ctrl+Space =",
+            action: PaletteAction::Command(CommandAction::NextLayout),
+        },
+        PaletteEntry {
+            name: "Layout: Even Horizontal",
+            description: "",
+            shortcut: "",
+            action: PaletteAction::Command(CommandAction::ApplyLayout(LayoutPreset::EvenHorizontal)),
+        },
+        PaletteEntry {
+            name: "Layout: Even Vertical",
+            description: "",
+            shortcut: "",
+            action: PaletteAction::Command(CommandAction::ApplyLayout(LayoutPreset::EvenVertical)),
+        },
+        PaletteEntry {
+            name: "Layout: Main Horizontal",
+            description: "",
+            shortcut: "",
+            action: PaletteAction::Command(CommandAction::ApplyLayout(LayoutPreset::MainHorizontal)),
+        },
+        PaletteEntry {
+            name: "Layout: Main Vertical",
+            description: "",
+            shortcut: "",
+            action: PaletteAction::Command(CommandAction::ApplyLayout(LayoutPreset::MainVertical)),
+        },
+        PaletteEntry {
+            name: "Layout: Tiled",
+            description: "",
+            shortcut: "",
+            action: PaletteAction::Command(CommandAction::ApplyLayout(LayoutPreset::Tiled)),
+        },
+        PaletteEntry {
+            name: "Join Pane from Tab",
+            description: "Move another tab's pane into current tab",
+            shortcut: "Ctrl+Space @",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::JoinPane),
+        },
+        PaletteEntry {
+            name: "Send Pane to Tab",
+            description: "Move focused pane into another tab",
+            shortcut: "Ctrl+Space >",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::SendPane),
+        },
+        PaletteEntry {
+            name: "Break Pane to New Tab",
+            description: "Split focused pane out into its own tab",
+            shortcut: "Ctrl+Space !",
+            action: PaletteAction::Command(CommandAction::BreakPane),
+        },
+        PaletteEntry {
+            name: "Focus Last Split",
+            description: "",
+            shortcut: "Ctrl+Space ;",
+            action: PaletteAction::Command(CommandAction::FocusLastSplit),
+        },
+        PaletteEntry {
+            name: "Pick File Path / URL (PathPicker)",
+            description: "fpp extract paths and URLs from pane",
+            shortcut: "Ctrl+Space f",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::PathPicker),
+        },
+        PaletteEntry {
+            name: "Copy Current Directory (CWD)",
+            description: "",
+            shortcut: "Ctrl+Space Y",
+            action: PaletteAction::CopyCwd,
         },
         PaletteEntry {
             name: "Pin / Unpin Tab",
@@ -716,10 +813,10 @@ pub fn all_palette_entries() -> Vec<PaletteEntry> {
             action: PaletteAction::OpenOverlay(OverlayTrigger::ArchiveDrawer),
         },
         PaletteEntry {
-            name: "Quick Switcher (Tabs, Favorites, Archive)",
-            description: "",
-            shortcut: "Cmd+P / Ctrl+Space p",
-            action: PaletteAction::OpenOverlay(OverlayTrigger::QuickSwitcher),
+            name: "Recent Tab Switcher",
+            description: "Switch between open tabs in most-recently-used order",
+            shortcut: "Cmd+P / Ctrl+Tab / Ctrl+Space p",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::RecentTabSwitcher),
         },
         PaletteEntry {
             name: "Pick SSH Host",
@@ -750,6 +847,52 @@ pub fn all_palette_entries() -> Vec<PaletteEntry> {
             description: "",
             shortcut: "Cmd+F / Ctrl+Space /",
             action: PaletteAction::OpenOverlay(OverlayTrigger::ScrollbackSearch),
+        },
+        PaletteEntry {
+            name: "Search Scrollback (Regex)",
+            description: "copycat regex search",
+            shortcut: "Ctrl+R in search",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::ScrollbackSearchRegex),
+        },
+        PaletteEntry {
+            name: "Search Scrollback: URLs",
+            description: "copycat URL search",
+            shortcut: "",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::ScrollbackSearchPreset(
+                SearchPreset::Url,
+            )),
+        },
+        PaletteEntry {
+            name: "Search Scrollback: File Paths",
+            description: "copycat path search",
+            shortcut: "",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::ScrollbackSearchPreset(
+                SearchPreset::FilePath,
+            )),
+        },
+        PaletteEntry {
+            name: "Search Scrollback: Git Hashes",
+            description: "copycat SHA search",
+            shortcut: "",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::ScrollbackSearchPreset(
+                SearchPreset::GitHash,
+            )),
+        },
+        PaletteEntry {
+            name: "Search Scrollback: IP Addresses",
+            description: "copycat IPv4 search",
+            shortcut: "",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::ScrollbackSearchPreset(
+                SearchPreset::IpAddress,
+            )),
+        },
+        PaletteEntry {
+            name: "Search Scrollback: Numbers",
+            description: "copycat digit search",
+            shortcut: "",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::ScrollbackSearchPreset(
+                SearchPreset::Digit,
+            )),
         },
         PaletteEntry {
             name: "Enter Scrollback Mode",
@@ -844,85 +987,34 @@ pub fn all_palette_entries() -> Vec<PaletteEntry> {
     ]
 }
 
-/// Builds Quick Switcher items with Favorites always pinned to the top.
-pub fn filter_quick_items(snapshot: &UiSnapshot, query: &str) -> Vec<QuickItem> {
-    let mut matcher = Matcher::new(NucleoConfig::DEFAULT);
-    let pat = if query.trim().is_empty() {
-        None
-    } else {
-        Some(Pattern::parse(
-            query.trim(),
-            CaseMatching::Ignore,
-            Normalization::Smart,
-        ))
-    };
-    let mut buf = Vec::new();
-
-    let score_str = |text: &str, matcher: &mut Matcher, buf: &mut Vec<char>| -> Option<u32> {
-        match &pat {
-            None => Some(0),
-            Some(p) => {
-                buf.clear();
-                p.score(Utf32Str::new(text, buf), matcher)
+/// Returns open tabs in Most Recently Used order (current active tab at index 0,
+/// then previous tabs, appending any remaining open tabs not listed in `snapshot.recent_tabs`).
+pub fn recent_tab_list(snapshot: &UiSnapshot) -> Vec<&termul_proto::TabSummary> {
+    let mut out: Vec<&termul_proto::TabSummary> = Vec::with_capacity(snapshot.tabs.len());
+    for tid in &snapshot.recent_tabs {
+        if let Some(tab) = snapshot.tabs.iter().find(|t| &t.id == tid) {
+            if !out.iter().any(|t| t.id == tab.id) {
+                out.push(tab);
             }
         }
-    };
-
-    let mut favs = Vec::new();
-    for fav in &snapshot.favorites {
-        let hay = format!("{} favorite", fav.name);
-        if let Some(score) = score_str(&hay, &mut matcher, &mut buf) {
-            favs.push(QuickItem {
-                label: fav.name.clone(),
-                detail: format!("{} split(s)", fav.split_count),
-                group: "★ Favorite",
-                kind: QuickItemKind::Favorite(fav.id.clone()),
-                score,
-            });
+    }
+    if out.len() < snapshot.tabs.len() {
+        if let Some(active) = snapshot
+            .tabs
+            .iter()
+            .find(|t| t.id == snapshot.active_tab)
+        {
+            if !out.iter().any(|t| t.id == active.id) {
+                out.push(active);
+            }
+        }
+        for tab in &snapshot.tabs {
+            if !out.iter().any(|t| t.id == tab.id) {
+                out.push(tab);
+            }
         }
     }
-    if pat.is_some() {
-        favs.sort_by_key(|a| std::cmp::Reverse(a.score));
-    }
-
-    let mut rest = Vec::new();
-    for tab in &snapshot.tabs {
-        let hay = format!("{} tab", tab.title);
-        if let Some(score) = score_str(&hay, &mut matcher, &mut buf) {
-            rest.push(QuickItem {
-                label: tab.title.clone(),
-                detail: format!(
-                    "{}{} split(s)",
-                    if tab.pinned { "pinned · " } else { "" },
-                    tab.split_count
-                ),
-                group: "Tab",
-                kind: QuickItemKind::ActiveTab(tab.id.clone()),
-                score,
-            });
-        }
-    }
-
-    for arch in &snapshot.archived_tabs {
-        let hay = format!("{} {} archive", arch.title, arch.status_label);
-        if let Some(score) = score_str(&hay, &mut matcher, &mut buf) {
-            rest.push(QuickItem {
-                label: arch.title.clone(),
-                detail: format!("{} · {}", arch.window_name, arch.status_label),
-                group: "Archive",
-                kind: QuickItemKind::ArchivedTab(arch.id.clone()),
-                score,
-            });
-        }
-    }
-
-    if pat.is_some() {
-        rest.sort_by_key(|a| std::cmp::Reverse(a.score));
-    }
-
-    // Favorites remain pinned at top of Quick Switcher.
-    favs.extend(rest);
-    favs
+    out
 }
 
 pub fn filter_ssh_hosts<'a>(snapshot: &'a UiSnapshot, query: &str) -> Vec<&'a str> {
@@ -1036,6 +1128,67 @@ pub fn filter_archived_tabs<'a>(
     out.into_iter().map(|(_, a, s)| (a, s)).collect()
 }
 
+pub fn filter_pane_picker_tabs<'a>(snapshot: &'a UiSnapshot, query: &str) -> Vec<&'a TabSummary> {
+    let trimmed = query.trim();
+    let candidates: Vec<&'a TabSummary> = snapshot
+        .tabs
+        .iter()
+        .filter(|t| t.id != snapshot.active_tab)
+        .collect();
+    if trimmed.is_empty() {
+        return candidates;
+    }
+    let mut matcher = Matcher::new(NucleoConfig::DEFAULT);
+    let pat = Pattern::parse(trimmed, CaseMatching::Ignore, Normalization::Smart);
+    let mut buf = Vec::new();
+    let mut scored: Vec<(u32, &'a TabSummary)> = candidates
+        .into_iter()
+        .filter_map(|tab| {
+            buf.clear();
+            pat.score(Utf32Str::new(&tab.title, &mut buf), &mut matcher)
+                .map(|s| (s, tab))
+        })
+        .collect();
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    scored.into_iter().map(|(_, t)| t).collect()
+}
+
+pub fn filter_move_tab_windows<'a>(
+    snapshot: &'a UiSnapshot,
+    query: &str,
+) -> Vec<&'a termul_proto::WindowSummary> {
+    let q_lower = query.trim().to_lowercase();
+    snapshot
+        .windows
+        .iter()
+        .filter(|w| !w.is_current && (q_lower.is_empty() || w.name.to_lowercase().contains(&q_lower)))
+        .collect()
+}
+
+pub fn filter_extracted_items<'a>(
+    items: &'a [ExtractedItem],
+    query: &str,
+) -> Vec<&'a ExtractedItem> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return items.iter().collect();
+    }
+    let mut matcher = Matcher::new(NucleoConfig::DEFAULT);
+    let pat = Pattern::parse(trimmed, CaseMatching::Ignore, Normalization::Smart);
+    let mut buf = Vec::new();
+    let mut scored: Vec<(u32, &'a ExtractedItem)> = items
+        .iter()
+        .filter_map(|item| {
+            buf.clear();
+            let hay = format!("{} {} {}", item.display, item.target, item.context);
+            pat.score(Utf32Str::new(&hay, &mut buf), &mut matcher)
+                .map(|s| (s, item))
+        })
+        .collect();
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    scored.into_iter().map(|(_, i)| i).collect()
+}
+
 pub fn format_age(secs: i64) -> String {
     let s = secs.max(0);
     if s < 60 {
@@ -1092,11 +1245,11 @@ pub struct KeyBindingItem {
     pub shortcut: String,
 }
 
-fn fmt_optional_combo(prefix: &str, direct: &str, fallback: Option<String>) -> String {
-    let direct_disp = if direct.trim().is_empty() {
+fn fmt_optional_combo(prefix: &str, direct: &KeyBindingList, fallback: Option<String>) -> String {
+    let direct_disp = if direct.is_empty() {
         None
     } else {
-        Some(format_key_display(direct))
+        Some(format_key_list_display(direct))
     };
     match (direct_disp, fallback) {
         (Some(d), Some(f)) => format!("{d}  /  {f}"),
@@ -1106,11 +1259,53 @@ fn fmt_optional_combo(prefix: &str, direct: &str, fallback: Option<String>) -> S
     }
 }
 
+pub fn format_key_list_display(list: &KeyBindingList) -> String {
+    list.as_slice()
+        .iter()
+        .map(|s| format_key_display(s))
+        .collect::<Vec<_>>()
+        .join("  /  ")
+}
+
+fn format_chord_token(spec: &str) -> String {
+    let trimmed = spec.trim();
+    if trimmed.len() == 1 {
+        return trimmed.to_string();
+    }
+    format_key_display(trimmed)
+}
+
+pub fn format_prefix_chords_display(prefix: &str, list: &KeyBindingList) -> String {
+    if list.is_empty() {
+        return "(unbound)".to_string();
+    }
+    list.as_slice()
+        .iter()
+        .map(|s| format!("{prefix} {}", format_chord_token(s)))
+        .collect::<Vec<_>>()
+        .join("  /  ")
+}
+
+fn join_shortcuts(parts: Vec<String>) -> String {
+    let non_empty: Vec<String> = parts
+        .into_iter()
+        .filter(|s| !s.is_empty() && s != "(unbound)")
+        .collect();
+    if non_empty.is_empty() {
+        "(unbound)".to_string()
+    } else {
+        non_empty.join("  /  ")
+    }
+}
+
 pub fn build_key_bindings(config: &Config) -> Vec<KeyBindingItem> {
-    let p = format_key_display(&config.keys.prefix);
-    let qs = format_key_display(&config.keys.quick_switcher);
-    let cp = format_key_display(&config.keys.command_palette);
-    let sr = format_key_display(&config.keys.search);
+    let p = format_key_list_display(&config.keys.prefix);
+    let p_primary = format_key_display(config.keys.prefix.primary());
+    let qs = format_key_list_display(&config.keys.quick_switcher);
+    let cp = format_key_list_display(&config.keys.command_palette);
+    let sr = format_key_list_display(&config.keys.search);
+    let nt = format_key_list_display(&config.keys.new_tab);
+    let chords = &config.keys.prefix_chords;
 
     let item = |category: &'static str, action: &str, shortcut: String| KeyBindingItem {
         category,
@@ -1118,7 +1313,7 @@ pub fn build_key_bindings(config: &Config) -> Vec<KeyBindingItem> {
         shortcut,
     };
 
-    vec![
+    let mut out = vec![
         item(
             "GENERAL & OVERLAYS",
             "Command Prefix",
@@ -1127,82 +1322,213 @@ pub fn build_key_bindings(config: &Config) -> Vec<KeyBindingItem> {
         item(
             "GENERAL & OVERLAYS",
             "Command Palette",
-            format!("{cp}  /  {p} :  /  {p} Space"),
+            join_shortcuts(vec![cp, format_prefix_chords_display(&p_primary, &chords.command_palette)]),
         ),
         item(
             "GENERAL & OVERLAYS",
-            "Quick Switcher (hold modifier to cycle)",
-            format!("{qs}  /  {p} p"),
+            "Recent Tab Switcher (hold modifier to cycle)",
+            join_shortcuts(vec![qs, format_prefix_chords_display(&p_primary, &chords.quick_switcher)]),
         ),
         item(
             "GENERAL & OVERLAYS",
             "Show Key Bindings (Keyboard Shortcuts)",
-            format!("{p} ?"),
+            format_prefix_chords_display(&p_primary, &chords.key_bindings),
         ),
         item(
             "GENERAL & OVERLAYS",
             "Search Scrollback",
-            format!("{sr}  /  {p} /"),
+            join_shortcuts(vec![sr.clone(), format_prefix_chords_display(&p_primary, &chords.search)]),
+        ),
+        item(
+            "GENERAL & OVERLAYS",
+            "Pick File Path / URL (PathPicker)",
+            format_prefix_chords_display(&p_primary, &chords.path_picker),
+        ),
+        item(
+            "GENERAL & OVERLAYS",
+            "Copy Current Directory (CWD)",
+            format_prefix_chords_display(&p_primary, &chords.copy_cwd),
         ),
         item(
             "GENERAL & OVERLAYS",
             "Open Settings",
-            fmt_optional_combo(&p, &config.keys.settings, None),
+            fmt_optional_combo(&p_primary, &config.keys.settings, None),
         ),
-        item("GENERAL & OVERLAYS", "Detach Client", format!("{p} d")),
-        item("TABS", "New Tab", format!("Cmd+T  /  {p} c")),
+        item(
+            "GENERAL & OVERLAYS",
+            "Detach Client",
+            format_prefix_chords_display(&p_primary, &chords.detach),
+        ),
+        item(
+            "TABS",
+            "New Tab",
+            join_shortcuts(vec![nt, format_prefix_chords_display(&p_primary, &chords.new_tab)]),
+        ),
         item(
             "TABS",
             "Previous Tab",
-            fmt_optional_combo(&p, &config.keys.prev_tab, Some(format!("{p} {{"))),
+            fmt_optional_combo(
+                &p_primary,
+                &config.keys.prev_tab,
+                Some(format_prefix_chords_display(&p_primary, &chords.prev_tab)),
+            ),
         ),
         item(
             "TABS",
             "Next Tab",
-            fmt_optional_combo(&p, &config.keys.next_tab, Some(format!("{p} }}  /  {p} ]"))),
+            fmt_optional_combo(
+                &p_primary,
+                &config.keys.next_tab,
+                Some(format_prefix_chords_display(&p_primary, &chords.next_tab)),
+            ),
         ),
-        item("TABS", "Last Used Tab", format!("{p} Tab")),
-        item("TABS", "Focus Tab 1-9 / Last Tab", format!("{p} 1-9  /  {p} 0")),
-        item("TABS", "Rename Active Tab", format!("{p} r")),
-        item("TABS", "Pin / Unpin Tab", format!("{p} i")),
-        item("TABS", "Save Tab as Favorite", format!("{p} *")),
-        item("TABS", "Archive Active Tab", format!("{p} a")),
-        item("TABS", "Open Archive Drawer", format!("{p} A")),
-        item("TABS", "Close Split / Tab", format!("{p} x")),
-        item("SPLITS", "Split Right (Horizontal)", format!("{p} \\  /  {p} v")),
-        item("SPLITS", "Split Down (Vertical)", format!("{p} -  /  {p} s")),
+        item(
+            "TABS",
+            "Last Used Tab",
+            format_prefix_chords_display(&p_primary, &chords.last_tab),
+        ),
+        item(
+            "TABS",
+            "Focus Tab 1-9 / Last Tab",
+            format!("{p_primary} 1-9  /  {}", format_prefix_chords_display(&p_primary, &chords.focus_last_tab_index)),
+        ),
+        item(
+            "TABS",
+            "Rename Active Tab",
+            format_prefix_chords_display(&p_primary, &chords.rename_tab),
+        ),
+        item(
+            "TABS",
+            "Move Tab to Window",
+            format_prefix_chords_display(&p_primary, &chords.move_tab_to_window),
+        ),
+        item(
+            "TABS",
+            "Pin / Unpin Tab",
+            format_prefix_chords_display(&p_primary, &chords.toggle_pin),
+        ),
+        item(
+            "TABS",
+            "Save Tab as Favorite",
+            format_prefix_chords_display(&p_primary, &chords.save_favorite),
+        ),
+        item(
+            "TABS",
+            "Archive Active Tab",
+            format_prefix_chords_display(&p_primary, &chords.archive_tab),
+        ),
+        item(
+            "TABS",
+            "Open Archive Drawer",
+            format_prefix_chords_display(&p_primary, &chords.archive_drawer),
+        ),
+        item(
+            "TABS",
+            "Close Split / Tab",
+            format_prefix_chords_display(&p_primary, &chords.close_split_or_tab),
+        ),
+        item(
+            "SPLITS",
+            "Split Right (Horizontal)",
+            format_prefix_chords_display(&p_primary, &chords.split_horizontal),
+        ),
+        item(
+            "SPLITS",
+            "Split Down (Vertical)",
+            format_prefix_chords_display(&p_primary, &chords.split_vertical),
+        ),
         item(
             "SPLITS",
             "Focus Split (Left/Down/Up/Right)",
-            format!("{p} h/j/k/l  /  Arrows"),
+            format!(
+                "{} / {} / {} / {}",
+                format_prefix_chords_display(&p_primary, &chords.focus_left),
+                format_prefix_chords_display(&p_primary, &chords.focus_down),
+                format_prefix_chords_display(&p_primary, &chords.focus_up),
+                format_prefix_chords_display(&p_primary, &chords.focus_right),
+            ),
         ),
         item(
             "SPLITS",
-            "Resize Split",
-            format!("{p} H/J/K/L"),
+            "Focus Last Split",
+            format_prefix_chords_display(&p_primary, &chords.focus_last_split),
         ),
-        item("SPLITS", "Zoom / Unzoom Active Split", format!("{p} z")),
-        item("WINDOWS", "Window Switcher", format!("{p} w")),
+        item(
+            "SPLITS",
+            "Resize Split (repeatable)",
+            format!(
+                "{} / {} / {} / {}",
+                format_prefix_chords_display(&p_primary, &chords.resize_left),
+                format_prefix_chords_display(&p_primary, &chords.resize_down),
+                format_prefix_chords_display(&p_primary, &chords.resize_up),
+                format_prefix_chords_display(&p_primary, &chords.resize_right),
+            ),
+        ),
+        item(
+            "SPLITS",
+            "Cycle Split Layout (repeatable)",
+            format_prefix_chords_display(&p_primary, &chords.next_layout),
+        ),
+        item(
+            "SPLITS",
+            "Join Pane from Tab / Send Pane to Tab / Break Pane",
+            format!(
+                "{}  /  {}  /  {}",
+                format_prefix_chords_display(&p_primary, &chords.join_pane),
+                format_prefix_chords_display(&p_primary, &chords.send_pane),
+                format_prefix_chords_display(&p_primary, &chords.break_pane),
+            ),
+        ),
+        item(
+            "SPLITS",
+            "Zoom / Unzoom Active Split",
+            format_prefix_chords_display(&p_primary, &chords.toggle_zoom),
+        ),
+        item(
+            "WINDOWS",
+            "Window Switcher",
+            format_prefix_chords_display(&p_primary, &chords.window_switcher),
+        ),
         item(
             "WINDOWS",
             "Previous Window",
-            fmt_optional_combo(&p, &config.keys.prev_window, Some(format!("{p} ("))),
+            fmt_optional_combo(
+                &p_primary,
+                &config.keys.prev_window,
+                Some(format_prefix_chords_display(&p_primary, &chords.prev_window)),
+            ),
         ),
         item(
             "WINDOWS",
             "Next Window",
-            fmt_optional_combo(&p, &config.keys.next_window, Some(format!("{p} )"))),
+            fmt_optional_combo(
+                &p_primary,
+                &config.keys.next_window,
+                Some(format_prefix_chords_display(&p_primary, &chords.next_window)),
+            ),
         ),
         item(
             "WINDOWS",
             "Last Used Window",
-            fmt_optional_combo(&p, &config.keys.last_window, None),
+            fmt_optional_combo(&p_primary, &config.keys.last_window, None),
         ),
-        item("WINDOWS", "Create / Rename / Delete Window", format!("{p} W  /  {p} R  /  {p} X")),
+        item(
+            "WINDOWS",
+            "Create / Rename / Delete Window",
+            format!(
+                "{}  /  {}  /  {}",
+                format_prefix_chords_display(&p_primary, &chords.create_window),
+                format_prefix_chords_display(&p_primary, &chords.rename_window),
+                format_prefix_chords_display(&p_primary, &chords.delete_window),
+            ),
+        ),
         item(
             "SCROLLBACK MODE",
             "Enter Scrollback Mode / Enter & Page Up",
-            format!("{p} [  /  {p} PgUp"),
+            join_shortcuts(vec![
+                format_prefix_chords_display(&p_primary, &chords.scrollback_mode),
+                format_prefix_chords_display(&p_primary, &chords.scrollback_page_up),
+            ]),
         ),
         item(
             "SCROLLBACK MODE",
@@ -1246,6 +1572,11 @@ pub fn build_key_bindings(config: &Config) -> Vec<KeyBindingItem> {
         ),
         item(
             "SEARCH & TEXT INPUT",
+            "Toggle Regex / Cycle Preset / Copy Match",
+            "Ctrl+R (regex)  /  Ctrl+G or Tab (preset)  /  Ctrl+Y (copy)".into(),
+        ),
+        item(
+            "SEARCH & TEXT INPUT",
             "Find Match: Older (Up) / Newer (Down)",
             "Enter / Up (older)  /  Shift+Enter / Down (newer)".into(),
         ),
@@ -1264,7 +1595,15 @@ pub fn build_key_bindings(config: &Config) -> Vec<KeyBindingItem> {
             "Copy Text While Searching",
             "Mouse Drag on split".into(),
         ),
-    ]
+    ];
+    if config.vim_navigator {
+        out.push(item(
+            "SPLITS",
+            "Vim Navigator (Focus Split / Last Split)",
+            "Ctrl+h/j/k/l  /  Ctrl+\\ (passes through to Vim)".into(),
+        ));
+    }
+    out
 }
 
 pub fn filter_key_bindings(config: &Config, query: &str) -> Vec<KeyBindingItem> {
@@ -1345,21 +1684,26 @@ mod tests {
     use termul_proto::{ArchivedTabSummary, FavoriteSummary, TabSummary};
 
     #[test]
-    fn quick_switcher_pins_favorites_to_top_and_filters() {
-        let snap = UiSnapshot {
+    fn recent_tab_list_orders_by_mru_and_falls_back_to_active_then_tabs() {
+        let make_tab = |id: &str, title: &str, active: bool| TabSummary {
+            id: TabId::from(id),
+            title: title.into(),
+            pinned: false,
+            is_favorite: false,
+            split_count: 1,
+            is_active: active,
+            preview: None,
+        };
+        let mut snap = UiSnapshot {
             window_id: WindowId::from("w1"),
             window_name: "main".into(),
             windows: vec![],
-            active_tab: TabId::from("t1"),
-            tabs: vec![TabSummary {
-                id: TabId::from("t1"),
-                title: "api-server".into(),
-                pinned: false,
-                is_favorite: false,
-                split_count: 1,
-                is_active: true,
-                preview: None,
-            }],
+            active_tab: TabId::from("t2"),
+            tabs: vec![
+                make_tab("t1", "api-server", false),
+                make_tab("t2", "web", true),
+                make_tab("t3", "logs", false),
+            ],
             focused_split: SplitId::from("s1"),
             zoomed: false,
             splits: vec![],
@@ -1367,7 +1711,7 @@ mod tests {
             focused_ssh: None,
             archive_count: 1,
             archived_tabs: vec![ArchivedTabSummary {
-                id: TabId::from("t2"),
+                id: TabId::from("t4"),
                 window_id: WindowId::from("w1"),
                 window_name: "main".into(),
                 title: "api-worker".into(),
@@ -1385,16 +1729,16 @@ mod tests {
                 preview: None,
             }],
             ssh_hosts: vec!["prod-api".into(), "staging-db".into()],
+            recent_tabs: vec![TabId::from("t2"), TabId::from("t3"), TabId::from("t1")],
         };
 
-        let all = filter_quick_items(&snap, "");
-        assert_eq!(all[0].group, "★ Favorite");
-        assert_eq!(all[0].label, "api-stack");
+        let ordered: Vec<&str> = recent_tab_list(&snap).into_iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ordered, vec!["t2", "t3", "t1"]);
 
-        let filtered = filter_quick_items(&snap, "api");
-        assert_eq!(filtered[0].group, "★ Favorite");
-        assert!(!filtered.iter().any(|i| i.label == "prod-api"));
-        assert!(!filtered.iter().any(|i| i.label == "staging-db"));
+        // Empty `recent_tabs` falls back to active tab first, then remaining open tabs.
+        snap.recent_tabs.clear();
+        let fallback: Vec<&str> = recent_tab_list(&snap).into_iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(fallback, vec!["t2", "t1", "t3"]);
 
         let ssh_filtered = filter_ssh_hosts(&snap, "prod");
         assert_eq!(ssh_filtered, vec!["prod-api"]);

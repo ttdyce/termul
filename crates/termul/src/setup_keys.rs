@@ -22,7 +22,7 @@ struct KeyBindingSpec {
     kitty_line: &'static str,
 }
 
-const BINDINGS: [KeyBindingSpec; 6] = [
+const BINDINGS: [KeyBindingSpec; 8] = [
     KeyBindingSpec {
         label: "Cmd+P",
         csi_suffix: "[112;9u",
@@ -71,6 +71,22 @@ const BINDINGS: [KeyBindingSpec; 6] = [
         ghostty_line: r"keybind = alt+tab=text:\x1b[9;3u",
         kitty_line: r"map opt+tab send_text all \x1b[9;3u",
     },
+    KeyBindingSpec {
+        label: "Ctrl+Tab",
+        csi_suffix: "[9;5u",
+        alacritty_key: "Tab",
+        alacritty_mods: "Control",
+        ghostty_line: r"keybind = ctrl+tab=text:\x1b[9;5u",
+        kitty_line: r"map ctrl+tab send_text all \x1b[9;5u",
+    },
+    KeyBindingSpec {
+        label: "Ctrl+Shift+Tab",
+        csi_suffix: "[9;6u",
+        alacritty_key: "Tab",
+        alacritty_mods: "Control|Shift",
+        ghostty_line: r"keybind = ctrl+shift+tab=text:\x1b[9;6u",
+        kitty_line: r"map ctrl+shift+tab send_text all \x1b[9;6u",
+    },
 ];
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -91,6 +107,8 @@ keybind = super+f=text:\x1b[102;9u
 keybind = super+t=text:\x1b[116;9u
 keybind = super+comma=text:\x1b[44;9u
 keybind = alt+tab=text:\x1b[9;3u
+keybind = ctrl+tab=text:\x1b[9;5u
+keybind = ctrl+shift+tab=text:\x1b[9;6u
 "#
         }
         TerminalKind::Kitty => {
@@ -101,6 +119,8 @@ map cmd+f send_text all \x1b[102;9u
 map cmd+t send_text all \x1b[116;9u
 map cmd+comma send_text all \x1b[44;9u
 map opt+tab send_text all \x1b[9;3u
+map ctrl+tab send_text all \x1b[9;5u
+map ctrl+shift+tab send_text all \x1b[9;6u
 "#
         }
         TerminalKind::Wezterm => {
@@ -111,6 +131,8 @@ map opt+tab send_text all \x1b[9;3u
 { key = "t", mods = "SUPER", action = wezterm.action.SendString("\x1b[116;9u") },
 { key = ",", mods = "SUPER", action = wezterm.action.SendString("\x1b[44;9u") },
 { key = "Tab", mods = "ALT", action = wezterm.action.SendString("\x1b[9;3u") },
+{ key = "Tab", mods = "CTRL", action = wezterm.action.SendString("\x1b[9;5u") },
+{ key = "Tab", mods = "CTRL|SHIFT", action = wezterm.action.SendString("\x1b[9;6u") },
 "#
         }
         TerminalKind::Alacritty => {
@@ -144,17 +166,29 @@ chars = "\u001b[44;9u"
 key = "Tab"
 mods = "Option"
 chars = "\u001b[9;3u"
+
+[[keyboard.bindings]]
+key = "Tab"
+mods = "Control"
+chars = "\u001b[9;5u"
+
+[[keyboard.bindings]]
+key = "Tab"
+mods = "Control|Shift"
+chars = "\u001b[9;6u"
 "#
         }
         TerminalKind::Iterm2 => {
             r#"# termul Cmd shortcut passthrough (iTerm2)
 # In iTerm2: Settings -> Profiles -> Keys -> Key Bindings -> '+' -> Action: Send Escape Sequence:
-#   Cmd+P       -> [112;9u
-#   Shift+Cmd+P -> [112;10u
-#   Cmd+F       -> [102;9u
-#   Cmd+T       -> [116;9u
-#   Cmd+,       -> [44;9u
-#   Opt+Tab     -> [9;3u
+#   Cmd+P          -> [112;9u
+#   Shift+Cmd+P    -> [112;10u
+#   Cmd+F          -> [102;9u
+#   Cmd+T          -> [116;9u
+#   Cmd+,          -> [44;9u
+#   Opt+Tab        -> [9;3u
+#   Ctrl+Tab       -> [9;5u
+#   Ctrl+Shift+Tab -> [9;6u
 "#
         }
     }
@@ -234,6 +268,7 @@ fn normalize_alacritty_mods(mods: &str) -> Vec<String> {
         .map(|part| match part.trim().to_ascii_lowercase().as_str() {
             "super" => "command".to_string(),
             "alt" => "option".to_string(),
+            "ctrl" => "control".to_string(),
             other => other.to_string(),
         })
         .filter(|s| !s.is_empty())
@@ -774,6 +809,8 @@ mod tests {
             assert!(s.contains("[116;9u"));
             assert!(s.contains("[44;9u"));
             assert!(s.contains("[9;3u"));
+            assert!(s.contains("[9;5u"));
+            assert!(s.contains("[9;6u"));
         }
         assert!(snippet_for(TerminalKind::Wezterm).contains(r#"key = "P", mods = "SUPER|SHIFT""#));
 
@@ -868,18 +905,23 @@ action = "CreateNewTab"
         let out = apply_terminal_config(TerminalKind::Alacritty, &path).unwrap();
         assert!(!out.created);
         assert_eq!(out.already_present, vec!["Cmd+P", "Cmd+,"]);
-        assert_eq!(out.added, vec!["Shift+Cmd+P", "Cmd+F", "Opt+Tab"]);
+        assert_eq!(
+            out.added,
+            vec!["Shift+Cmd+P", "Cmd+F", "Opt+Tab", "Ctrl+Tab", "Ctrl+Shift+Tab"]
+        );
         assert_eq!(out.conflicts.len(), 1);
         assert!(out.conflicts[0].contains("Cmd+T"));
 
         let updated = std::fs::read_to_string(&path).unwrap();
         let parsed: toml::Value = toml::from_str(&updated).expect("merged TOML must be valid");
         let arr = parsed["keyboard"]["bindings"].as_array().unwrap();
-        // 3 original + 3 added = 6 (conflicting Cmd+T was not duplicated)
-        assert_eq!(arr.len(), 6);
+        // 3 original + 5 added = 8 (conflicting Cmd+T was not duplicated)
+        assert_eq!(arr.len(), 8);
         assert!(updated.contains("[112;10u"));
         assert!(updated.contains("[102;9u"));
         assert!(updated.contains("[9;3u"));
+        assert!(updated.contains("[9;5u"));
+        assert!(updated.contains("[9;6u"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -903,30 +945,30 @@ bindings = [
         let out = apply_terminal_config(TerminalKind::Alacritty, &path).unwrap();
         assert!(!out.created);
         assert_eq!(out.already_present, vec!["Cmd+P"]);
-        assert_eq!(out.added.len(), 5);
+        assert_eq!(out.added.len(), BINDINGS.len() - 1);
         assert!(out.conflicts.is_empty());
 
         let updated = std::fs::read_to_string(&path).unwrap();
         assert!(updated.contains("# no trailing comma"));
         let parsed: toml::Value = toml::from_str(&updated).expect("inline merged TOML must be valid");
-        assert_eq!(parsed["keyboard"]["bindings"].as_array().unwrap().len(), 6);
+        assert_eq!(parsed["keyboard"]["bindings"].as_array().unwrap().len(), BINDINGS.len());
 
         // Second run is idempotent
         let second = apply_terminal_config(TerminalKind::Alacritty, &path).unwrap();
         assert!(second.added.is_empty());
-        assert_eq!(second.already_present.len(), 6);
+        assert_eq!(second.already_present.len(), BINDINGS.len());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), updated);
 
         // Empty inline bindings = []
         let empty_path = dir.join("empty.toml");
         std::fs::write(&empty_path, "[keyboard]\nbindings = []\n").unwrap();
         let empty_out = apply_terminal_config(TerminalKind::Alacritty, &empty_path).unwrap();
-        assert_eq!(empty_out.added.len(), 6);
+        assert_eq!(empty_out.added.len(), BINDINGS.len());
         let empty_parsed: toml::Value =
             toml::from_str(&std::fs::read_to_string(&empty_path).unwrap()).unwrap();
         assert_eq!(
             empty_parsed["keyboard"]["bindings"].as_array().unwrap().len(),
-            6
+            BINDINGS.len()
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -945,10 +987,12 @@ bindings = [
         .unwrap();
         let out = apply_terminal_config(TerminalKind::Kitty, &kitty).unwrap();
         assert_eq!(out.already_present, vec!["Cmd+P"]);
-        assert_eq!(out.added.len(), 5);
+        assert_eq!(out.added.len(), BINDINGS.len() - 1);
         let text = std::fs::read_to_string(&kitty).unwrap();
         assert_eq!(text.matches("[112;9u").count(), 1);
         assert!(text.contains("[9;3u"));
+        assert!(text.contains("[9;5u"));
+        assert!(text.contains("[9;6u"));
 
         let second = apply_terminal_config(TerminalKind::Kitty, &kitty).unwrap();
         assert!(second.added.is_empty());
@@ -958,10 +1002,12 @@ bindings = [
         std::fs::write(&ghostty, "keybind = super+f=text:\\x1b[102;9u\n").unwrap();
         let gout = apply_terminal_config(TerminalKind::Ghostty, &ghostty).unwrap();
         assert_eq!(gout.already_present, vec!["Cmd+F"]);
-        assert_eq!(gout.added.len(), 5);
+        assert_eq!(gout.added.len(), BINDINGS.len() - 1);
         let gtext = std::fs::read_to_string(&ghostty).unwrap();
         assert_eq!(gtext.matches("[102;9u").count(), 1);
         assert!(gtext.contains("[44;9u"));
+        assert!(gtext.contains("[9;5u"));
+        assert!(gtext.contains("[9;6u"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

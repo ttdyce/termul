@@ -6,15 +6,19 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermDamage, TermMode};
 use alacritty_terminal::vi_mode::ViMotion;
 use alacritty_terminal::vte::ansi::{Color, CursorShape as VtCursorShape, NamedColor, Processor};
+use regex_automata::meta::{Config as RegexMetaConfig, Regex};
+use regex_automata::util::syntax::Config as RegexSyntaxConfig;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use termul_core::SplitId;
 use termul_proto::{
-    CellColor, CharFindKind, CursorShape, CursorState, DirtyCell, MouseMode, ScrollbackAction,
-    ScrollbackMotion, ScrollbackSelectionKind, SearchHit, ServerMsg, FLAG_BOLD, FLAG_DIM,
-    FLAG_INVERSE, FLAG_ITALIC, FLAG_SELECTED, FLAG_STRIKETHROUGH, FLAG_UNDERLINE, FLAG_WIDE_CHAR,
+    CellColor, CharFindKind, CursorShape, CursorState, DirtyCell, ExtractedItem,
+    ExtractedItemKind, MouseMode, ScrollbackAction, ScrollbackMotion, ScrollbackSelectionKind,
+    SearchHit, SearchMode, SearchPreset, ServerMsg, FLAG_BOLD, FLAG_DIM, FLAG_INVERSE,
+    FLAG_ITALIC, FLAG_SELECTED, FLAG_STRIKETHROUGH, FLAG_UNDERLINE, FLAG_WIDE_CHAR,
     FLAG_WIDE_CHAR_SPACER,
 };
 use termul_store::{SavedCell, SavedLine, ScrollbackSnapshot};
@@ -29,6 +33,8 @@ pub struct VtOutputEvents {
     pub osc7_cwd: Option<PathBuf>,
     pub clipboard_text: Option<String>,
     pub pty_replies: Vec<Vec<u8>>,
+    /// `Some(Some(t))` = OSC 0/2 title set; `Some(None)` = title cleared/reset; `None` = unchanged.
+    pub pane_title: Option<Option<String>>,
     pub dirty: bool,
     pub mouse_mode_changed: bool,
 }
@@ -37,6 +43,7 @@ pub struct VtOutputEvents {
 struct ListenerState {
     clipboard_store: Option<String>,
     pty_replies: Vec<Vec<u8>>,
+    pane_title: Option<Option<String>>,
 }
 
 #[derive(Clone, Default)]
@@ -45,11 +52,26 @@ pub struct TermulEventListener {
 }
 
 impl TermulEventListener {
-    fn drain(&self) -> (Option<String>, Vec<Vec<u8>>) {
+    fn drain(&self) -> (Option<String>, Vec<Vec<u8>>, Option<Option<String>>) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let clip = guard.clipboard_store.take();
         let replies = std::mem::take(&mut guard.pty_replies);
-        (clip, replies)
+        let title = guard.pane_title.take();
+        (clip, replies, title)
+    }
+}
+
+fn sanitize_pane_title(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(256).collect())
     }
 }
 
@@ -64,6 +86,16 @@ impl EventListener for TermulEventListener {
             Event::PtyWrite(text) => {
                 if let Ok(mut guard) = self.inner.lock() {
                     guard.pty_replies.push(text.into_bytes());
+                }
+            }
+            Event::Title(title) => {
+                if let Ok(mut guard) = self.inner.lock() {
+                    guard.pane_title = Some(sanitize_pane_title(&title));
+                }
+            }
+            Event::ResetTitle => {
+                if let Ok(mut guard) = self.inner.lock() {
+                    guard.pane_title = Some(None);
                 }
             }
             _ => {}
@@ -304,12 +336,13 @@ impl VtSplit {
         let prev_mouse = self.mouse_mode();
         let osc7_cwd = self.osc7.feed(bytes);
         self.processor.advance(&mut self.term, bytes);
-        let (clipboard_text, pty_replies) = self.listener.drain();
+        let (clipboard_text, pty_replies, pane_title) = self.listener.drain();
         let mouse_mode_changed = prev_mouse != self.mouse_mode();
         VtOutputEvents {
             osc7_cwd,
             clipboard_text,
             pty_replies,
+            pane_title,
             dirty: !bytes.is_empty(),
             mouse_mode_changed,
         }
@@ -1048,6 +1081,23 @@ impl VtSplit {
     }
 
     pub fn search_scrollback(&self, query: &str) -> Vec<SearchHit> {
+        self.search_scrollback_with_mode(query, SearchMode::Plain)
+            .unwrap_or_default()
+    }
+
+    pub fn search_scrollback_with_mode(
+        &self,
+        query: &str,
+        mode: SearchMode,
+    ) -> Result<Vec<SearchHit>, String> {
+        match mode {
+            SearchMode::Plain => Ok(self.search_plain(query)),
+            SearchMode::Regex => self.search_regex(query),
+            SearchMode::Preset(preset) => Ok(self.search_preset(preset, query)),
+        }
+    }
+
+    fn search_plain(&self, query: &str) -> Vec<SearchHit> {
         if query.is_empty() {
             return Vec::new();
         }
@@ -1081,17 +1131,22 @@ impl VtSplit {
 
             let trimmed: String = line_chars.iter().map(|(ch, _, _)| *ch).collect();
 
-            // Build lowercased string alongside a byte-offset -> (col, is_wide) map
+            // Build lowercased string alongside a byte-offset -> (col, is_wide, orig_char_idx) map
             // so Unicode case-folding expansions (e.g. 'İ' -> "i\u{0307}") stay column-accurate.
             let mut lower = String::with_capacity(trimmed.len());
-            let mut char_cols: Vec<(usize, u16, bool)> = Vec::with_capacity(line_chars.len());
-            for &(ch, col, is_wide) in &line_chars {
+            let mut char_cols: Vec<(usize, u16, bool, usize)> = Vec::with_capacity(line_chars.len());
+            let mut orig_byte_offsets: Vec<usize> = Vec::with_capacity(line_chars.len() + 1);
+            let mut cur_orig = 0usize;
+            for (idx, &(ch, col, is_wide)) in line_chars.iter().enumerate() {
+                orig_byte_offsets.push(cur_orig);
+                cur_orig += ch.len_utf8();
                 for lc in ch.to_lowercase() {
                     let byte_idx = lower.len();
                     lower.push(lc);
-                    char_cols.push((byte_idx, col, is_wide));
+                    char_cols.push((byte_idx, col, is_wide, idx));
                 }
             }
+            orig_byte_offsets.push(cur_orig);
 
             let mut line_hits = Vec::new();
             let mut search_from = 0usize;
@@ -1100,23 +1155,34 @@ impl VtSplit {
                 let end_byte = abs_byte + needle.len();
 
                 let start_idx = char_cols
-                    .binary_search_by_key(&abs_byte, |&(b, _, _)| b)
+                    .binary_search_by_key(&abs_byte, |&(b, _, _, _)| b)
                     .unwrap_or_else(|i| i.saturating_sub(1));
                 let end_idx = char_cols
-                    .partition_point(|&(b, _, _)| b < end_byte)
+                    .partition_point(|&(b, _, _, _)| b < end_byte)
                     .saturating_sub(1);
 
-                let start_col = char_cols.get(start_idx).map(|&(_, c, _)| c).unwrap_or(0);
-                let end_col = char_cols
+                let (start_col, orig_start_ci) = char_cols
+                    .get(start_idx)
+                    .map(|&(_, c, _, ci)| (c, ci))
+                    .unwrap_or((0, 0));
+                let (end_col, orig_end_ci) = char_cols
                     .get(end_idx)
-                    .map(|&(_, c, wide)| c.saturating_add(if wide { 2 } else { 1 }))
-                    .unwrap_or_else(|| start_col.saturating_add(1));
+                    .map(|&(_, c, wide, ci)| (c.saturating_add(if wide { 2 } else { 1 }), ci))
+                    .unwrap_or_else(|| (start_col.saturating_add(1), orig_start_ci));
+
+                let orig_b0 = orig_byte_offsets.get(orig_start_ci).copied().unwrap_or(0);
+                let orig_b1 = orig_byte_offsets
+                    .get(orig_end_ci + 1)
+                    .copied()
+                    .unwrap_or(trimmed.len());
+                let matched_text = trimmed.get(orig_b0..orig_b1).unwrap_or("").to_string();
 
                 line_hits.push(SearchHit {
                     line_offset: l,
                     start_col,
                     end_col,
                     preview: truncate_preview(&trimmed, MAX_PREVIEW_CHARS),
+                    matched_text,
                 });
 
                 search_from = end_byte.max(abs_byte + 1);
@@ -1137,6 +1203,352 @@ impl VtSplit {
         hits.reverse();
         hits
     }
+
+    fn search_regex(&self, query: &str) -> Result<Vec<SearchHit>, String> {
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let case_insensitive = !query.chars().any(|c| c.is_uppercase());
+        let re = compile_regex(query, case_insensitive)?;
+        Ok(self.search_with_regex(&re, None, false))
+    }
+
+    fn search_preset(&self, preset: SearchPreset, query: &str) -> Vec<SearchHit> {
+        let pattern = match preset {
+            SearchPreset::Url => r#"https?://[^\s<>"'\]\)\}]+|www\.[^\s<>"'\]\)\}]+"#,
+            SearchPreset::FilePath => {
+                r#"(?:~|\.\.?|/)?(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+(?::\d+(?::\d+)?)?"#
+            }
+            SearchPreset::GitHash => r"\b[0-9a-f]{7,40}\b",
+            SearchPreset::IpAddress => r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b",
+            SearchPreset::Digit => r"\b\d{4,}\b",
+        };
+        let re = compile_regex(pattern, false).expect("built-in search preset regex must compile");
+        let filter_lower = (!query.trim().is_empty()).then(|| query.trim().to_lowercase());
+        self.search_with_regex(
+            &re,
+            filter_lower.as_deref(),
+            matches!(preset, SearchPreset::Url),
+        )
+    }
+
+    fn search_with_regex(
+        &self,
+        re: &Regex,
+        filter_lower: Option<&str>,
+        trim_url_punct: bool,
+    ) -> Vec<SearchHit> {
+        let grid = self.term.grid();
+        let topmost = grid.topmost_line().0;
+        let bottommost = grid.bottommost_line().0;
+        let num_cols = grid.columns();
+        let mut hits = Vec::new();
+
+        'lines: for l in (topmost..=bottommost).rev() {
+            let row = &grid[Line(l)];
+            let mut line_chars: Vec<(char, u16, bool)> = Vec::with_capacity(num_cols);
+            for c in 0..num_cols {
+                let cell = &row[Column(c)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                line_chars.push((cell.c, c as u16, cell.flags.contains(Flags::WIDE_CHAR)));
+            }
+            while line_chars.last().is_some_and(|(ch, _, _)| ch.is_whitespace()) {
+                line_chars.pop();
+            }
+            if line_chars.is_empty() {
+                continue;
+            }
+
+            let mut trimmed = String::with_capacity(line_chars.len());
+            let mut char_cols: Vec<(usize, u16, bool)> = Vec::with_capacity(line_chars.len());
+            for &(ch, col, is_wide) in &line_chars {
+                let byte_idx = trimmed.len();
+                trimmed.push(ch);
+                char_cols.push((byte_idx, col, is_wide));
+            }
+
+            let mut line_hits = Vec::new();
+            for m in re.find_iter(trimmed.as_str()) {
+                let abs_byte = m.start();
+                let mut end_byte = m.end();
+                if end_byte <= abs_byte {
+                    continue;
+                }
+                if trim_url_punct {
+                    let slice = &trimmed[abs_byte..end_byte];
+                    let clean = trim_trailing_url_punct(slice);
+                    end_byte = abs_byte + clean.len();
+                    if end_byte <= abs_byte {
+                        continue;
+                    }
+                }
+                let matched_text = trimmed[abs_byte..end_byte].to_string();
+                if let Some(f) = filter_lower {
+                    if !matched_text.to_lowercase().contains(f) {
+                        continue;
+                    }
+                }
+
+                let start_idx = char_cols
+                    .binary_search_by_key(&abs_byte, |&(b, _, _)| b)
+                    .unwrap_or_else(|i| i.saturating_sub(1));
+                let end_idx = char_cols
+                    .partition_point(|&(b, _, _)| b < end_byte)
+                    .saturating_sub(1);
+
+                let start_col = char_cols.get(start_idx).map(|&(_, c, _)| c).unwrap_or(0);
+                let end_col = char_cols
+                    .get(end_idx)
+                    .map(|&(_, c, wide)| c.saturating_add(if wide { 2 } else { 1 }))
+                    .unwrap_or_else(|| start_col.saturating_add(1));
+
+                line_hits.push(SearchHit {
+                    line_offset: l,
+                    start_col,
+                    end_col,
+                    preview: truncate_preview(&trimmed, MAX_PREVIEW_CHARS),
+                    matched_text,
+                });
+            }
+
+            for hit in line_hits.into_iter().rev() {
+                hits.push(hit);
+                if hits.len() >= MAX_SEARCH_HITS {
+                    break 'lines;
+                }
+            }
+        }
+
+        hits.reverse();
+        hits
+    }
+
+    /// Extracts file paths and URLs from the most recent `max_lines` logical lines (newest-first,
+    /// joining soft-wrapped grid rows) for the interactive `PathPicker` overlay.
+    pub fn extract_pane_items(&self, cwd: &Path, max_lines: usize) -> Vec<ExtractedItem> {
+        const MAX_EXTRACTED_ITEMS: usize = 200;
+
+        let url_re = compile_regex(
+            r#"https?://[^\s<>"'\]\)\}]+|www\.[^\s<>"'\]\)\}]+"#,
+            false,
+        )
+        .expect("url regex");
+        let path_re = compile_regex(
+            r#"(?:~|\.\.?|/)?(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+(?::\d+(?::\d+)?)?"#,
+            false,
+        )
+        .expect("path regex");
+        let bare_file_re = compile_regex(
+            r#"\b[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,10}(?::\d+(?::\d+)?)?\b"#,
+            false,
+        )
+        .expect("bare file regex");
+
+        let grid = self.term.grid();
+        let topmost = grid.topmost_line().0;
+        let bottommost = grid.bottommost_line().0;
+        let num_cols = grid.columns();
+        if num_cols == 0 {
+            return Vec::new();
+        }
+
+        let start_row = topmost.max(bottommost.saturating_sub(max_lines.min(i32::MAX as usize) as i32));
+        let mut logical_lines: Vec<String> = Vec::new();
+        let mut current = String::new();
+        let mut continuing_wrap = false;
+
+        for l in start_row..=bottommost {
+            let row = &grid[Line(l)];
+            let last_cell_wrapped = row[Column(num_cols - 1)]
+                .flags
+                .contains(Flags::WRAPLINE);
+            let mut row_text = String::with_capacity(num_cols);
+            for c in 0..num_cols {
+                let cell = &row[Column(c)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                row_text.push(cell.c);
+            }
+            if last_cell_wrapped {
+                if !continuing_wrap {
+                    current.clear();
+                }
+                current.push_str(&row_text);
+                continuing_wrap = true;
+            } else {
+                let trimmed_row = row_text.trim_end();
+                if continuing_wrap {
+                    current.push_str(trimmed_row);
+                    if !current.trim().is_empty() {
+                        logical_lines.push(std::mem::take(&mut current));
+                    } else {
+                        current.clear();
+                    }
+                    continuing_wrap = false;
+                } else if !trimmed_row.trim().is_empty() {
+                    logical_lines.push(trimmed_row.to_string());
+                }
+            }
+        }
+        if continuing_wrap && !current.trim().is_empty() {
+            logical_lines.push(current);
+        }
+
+        let mut seen: HashSet<(bool, String)> = HashSet::new();
+        let mut out: Vec<ExtractedItem> = Vec::new();
+        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+
+        for line in logical_lines.into_iter().rev() {
+            let ctx = truncate_preview(line.trim(), 100);
+            let mut url_ranges: Vec<(usize, usize)> = Vec::new();
+
+            // 1. URLs
+            for m in url_re.find_iter(line.as_str()) {
+                let raw = trim_trailing_url_punct(&line[m.start()..m.end()]);
+                if raw.is_empty() {
+                    continue;
+                }
+                url_ranges.push((m.start(), m.start() + raw.len()));
+                let target = if raw.starts_with("www.") {
+                    format!("https://{raw}")
+                } else {
+                    raw.to_string()
+                };
+                if seen.insert((true, raw.to_string())) {
+                    out.push(ExtractedItem {
+                        kind: ExtractedItemKind::Url,
+                        display: raw.to_string(),
+                        target,
+                        line: None,
+                        exists: true,
+                        context: ctx.clone(),
+                    });
+                    if out.len() >= MAX_EXTRACTED_ITEMS {
+                        return out;
+                    }
+                }
+            }
+
+            let overlaps_url = |s: usize, e: usize| -> bool {
+                url_ranges.iter().any(|&(us, ue)| s < ue && us < e)
+            };
+
+            // 2. Slash-containing paths (optionally with :line[:col])
+            for m in path_re.find_iter(line.as_str()) {
+                if overlaps_url(m.start(), m.end()) {
+                    continue;
+                }
+                let raw = line[m.start()..m.end()]
+                    .trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'));
+                if raw.is_empty() {
+                    continue;
+                }
+                if let Some(item) = build_file_item(raw, cwd, home_dir.as_deref(), &ctx, false) {
+                    if seen.insert((false, item.display.clone())) {
+                        out.push(item);
+                        if out.len() >= MAX_EXTRACTED_ITEMS {
+                            return out;
+                        }
+                    }
+                }
+            }
+
+            // 3. Bare filenames (only included when they actually exist in `cwd`)
+            for m in bare_file_re.find_iter(line.as_str()) {
+                if overlaps_url(m.start(), m.end()) {
+                    continue;
+                }
+                let raw = &line[m.start()..m.end()];
+                if let Some(item) = build_file_item(raw, cwd, home_dir.as_deref(), &ctx, true) {
+                    if seen.insert((false, item.display.clone())) {
+                        out.push(item);
+                        if out.len() >= MAX_EXTRACTED_ITEMS {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+
+        out
+    }
+}
+
+fn compile_regex(pattern: &str, case_insensitive: bool) -> Result<Regex, String> {
+    Regex::builder()
+        .configure(RegexMetaConfig::new().nfa_size_limit(Some(2 * 1024 * 1024)))
+        .syntax(RegexSyntaxConfig::new().case_insensitive(case_insensitive))
+        .build(pattern)
+        .map_err(|e| e.to_string())
+}
+
+fn trim_trailing_url_punct(s: &str) -> &str {
+    let mut out = s;
+    while let Some(last) = out.chars().next_back() {
+        let strip = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' => true,
+            ')' => out.chars().filter(|&c| c == ')').count() > out.chars().filter(|&c| c == '(').count(),
+            ']' => out.chars().filter(|&c| c == ']').count() > out.chars().filter(|&c| c == '[').count(),
+            '}' => out.chars().filter(|&c| c == '}').count() > out.chars().filter(|&c| c == '{').count(),
+            _ => false,
+        };
+        if strip {
+            out = &out[..out.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn split_path_and_line(raw: &str) -> (&str, Option<u32>) {
+    // Handle `path:line:col` or `path:line`
+    if let Some((head, tail)) = raw.rsplit_once(':') {
+        if let Ok(num) = tail.parse::<u32>() {
+            if let Some((head2, tail2)) = head.rsplit_once(':') {
+                if let Ok(line_num) = tail2.parse::<u32>() {
+                    return (head2, Some(line_num));
+                }
+            }
+            return (head, Some(num));
+        }
+    }
+    (raw, None)
+}
+
+fn build_file_item(
+    raw: &str,
+    cwd: &Path,
+    home_dir: Option<&Path>,
+    context: &str,
+    require_exists: bool,
+) -> Option<ExtractedItem> {
+    let (base, line) = split_path_and_line(raw);
+    if base.is_empty() {
+        return None;
+    }
+    let resolved = if let Some(rest) = base.strip_prefix("~/") {
+        home_dir.map(|h| h.join(rest)).unwrap_or_else(|| PathBuf::from(base))
+    } else if base.starts_with('/') {
+        PathBuf::from(base)
+    } else {
+        cwd.join(base)
+    };
+    let exists = resolved.exists();
+    if require_exists && !exists {
+        return None;
+    }
+    Some(ExtractedItem {
+        kind: ExtractedItemKind::FilePath,
+        display: raw.to_string(),
+        target: resolved.to_string_lossy().into_owned(),
+        line,
+        exists,
+        context: context.to_string(),
+    })
 }
 
 fn truncate_preview(s: &str, max_chars: usize) -> String {
@@ -1549,5 +1961,111 @@ mod tests {
         // Completely out-of-range returns empty string.
         assert_eq!(vt.extract_selection(0, topmost - 5, 5, topmost - 1), "");
         assert_eq!(vt.extract_selection(0, 10, 5, 12), "");
+    }
+
+    #[test]
+    fn osc_pane_title_capture_reset_and_sanitization() {
+        let mut vt = VtSplit::new(80, 10, 50);
+        let ev1 = vt.process_bytes(b"\x1b]2;nvim\x07\x0b");
+        assert_eq!(ev1.pane_title, Some(Some("nvim".to_string())));
+
+        let ev2 = vt.process_bytes(b"\x1b]0;  fish /tmp \x07");
+        assert_eq!(ev2.pane_title, Some(Some("fish /tmp".to_string())));
+
+        let ev_empty = vt.process_bytes(b"\x1b]2;   \x07");
+        assert_eq!(ev_empty.pane_title, Some(None));
+    }
+
+    #[test]
+    fn regex_and_preset_scrollback_search_and_item_extraction() {
+        let dir = std::env::temp_dir().join(format!("termul-vt-extract-{}", SplitId::new()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let existing_file = dir.join("src").join("main.rs");
+        std::fs::write(&existing_file, "fn main() {}\n").unwrap();
+        let bare_file = dir.join("Cargo.toml");
+        std::fs::write(&bare_file, "[package]\n").unwrap();
+
+        let mut vt = VtSplit::new(80, 12, 200);
+        vt.process_bytes(b"Visit https://example.com/docs?q=1.\r\n");
+        vt.process_bytes(b"commit deadbeef123456 on 192.168.1.42:8080\r\n");
+        vt.process_bytes(b"error in src/main.rs:42:7 and Cargo.toml:3\r\n");
+        vt.process_bytes(b"port 8080 and id 123456\r\n");
+        vt.process_bytes("İfooBar漢\r\n".as_bytes());
+
+        // Plain preserves original matched_text case
+        let plain_hits = vt
+            .search_scrollback_with_mode("foobar", SearchMode::Plain)
+            .unwrap();
+        assert_eq!(plain_hits.len(), 1);
+        assert_eq!(plain_hits[0].matched_text, "fooBar");
+
+        // Regex smart-case & error handling
+        let rx_hits = vt
+            .search_scrollback_with_mode(r"commit\s+[0-9a-f]{7,}", SearchMode::Regex)
+            .unwrap();
+        assert_eq!(rx_hits.len(), 1);
+        assert_eq!(rx_hits[0].matched_text, "commit deadbeef123456");
+
+        let rx_case_sens = vt
+            .search_scrollback_with_mode("foobar", SearchMode::Regex)
+            .unwrap();
+        assert_eq!(rx_case_sens.len(), 1);
+        let rx_upper_miss = vt
+            .search_scrollback_with_mode("FOOBAR", SearchMode::Regex)
+            .unwrap();
+        assert!(rx_upper_miss.is_empty());
+
+        let rx_err = vt
+            .search_scrollback_with_mode("[unclosed", SearchMode::Regex)
+            .unwrap_err();
+        assert!(!rx_err.is_empty());
+
+        // All 5 presets
+        let urls = vt
+            .search_scrollback_with_mode("", SearchMode::Preset(SearchPreset::Url))
+            .unwrap();
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].matched_text, "https://example.com/docs?q=1");
+
+        let paths = vt
+            .search_scrollback_with_mode("", SearchMode::Preset(SearchPreset::FilePath))
+            .unwrap();
+        assert!(paths.iter().any(|h| h.matched_text == "src/main.rs:42:7"));
+
+        let hashes = vt
+            .search_scrollback_with_mode("", SearchMode::Preset(SearchPreset::GitHash))
+            .unwrap();
+        assert!(hashes.iter().any(|h| h.matched_text == "deadbeef123456"));
+
+        let ips = vt
+            .search_scrollback_with_mode("", SearchMode::Preset(SearchPreset::IpAddress))
+            .unwrap();
+        assert!(ips.iter().any(|h| h.matched_text == "192.168.1.42:8080"));
+
+        let digits = vt
+            .search_scrollback_with_mode("1234", SearchMode::Preset(SearchPreset::Digit))
+            .unwrap();
+        assert_eq!(digits.len(), 1);
+        assert_eq!(digits[0].matched_text, "123456");
+
+        // Item extraction (PathPicker)
+        let items = vt.extract_pane_items(&dir, 100);
+        assert!(items.iter().any(|i| {
+            i.kind == ExtractedItemKind::Url && i.target == "https://example.com/docs?q=1"
+        }));
+        assert!(items.iter().any(|i| {
+            i.kind == ExtractedItemKind::FilePath
+                && i.display == "src/main.rs:42:7"
+                && i.line == Some(42)
+                && i.exists
+        }));
+        assert!(items.iter().any(|i| {
+            i.kind == ExtractedItemKind::FilePath
+                && i.display == "Cargo.toml:3"
+                && i.line == Some(3)
+                && i.exists
+        }));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

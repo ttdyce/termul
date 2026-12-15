@@ -5,12 +5,13 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use termul_core::{
-    compute_tab_title, load_user_ssh_config_hosts, now_unix_secs, parse_ssh_argv, BlueprintNode,
-    Config, ConfigError, FavoriteBlueprint, FavoriteId, HydrateStrategy, PtyId, Rect,
-    RemoveResult, SplitId, SplitLeaf, SplitNode, Tab, TabId, TabLifecycle, Window, WindowId,
+    compute_tab_title, compute_tab_title_with_options, load_user_ssh_config_hosts, now_unix_secs,
+    parse_ssh_argv, Axis, BlueprintNode, Config, ConfigError, ExtractResult, FavoriteBlueprint,
+    FavoriteId, HydrateStrategy, LayoutPreset, PtyId, Rect, RemoveResult, SplitId, SplitLeaf,
+    SplitNode, Tab, TabId, TabLifecycle, Window, WindowId,
 };
 use termul_proto::{
-    ArchivedTabSummary, CommandAction, FavoriteSummary, NoticeLevel, PreviewNode, SearchHit,
+    ArchivedTabSummary, CommandAction, FavoriteSummary, NoticeLevel, PreviewNode,
     ServerMsg, SplitLayoutInfo, TabSummary, UiSnapshot, WindowSummary, PROTOCOL_VERSION,
 };
 use termul_store::Store;
@@ -86,6 +87,10 @@ pub struct ServerState {
     pub shutdown_requested: bool,
     pub pending_archive_secs: Option<u64>,
     previous_tab: HashMap<WindowId, TabId>,
+    previous_split: HashMap<TabId, SplitId>,
+    tab_layout_preset: HashMap<TabId, LayoutPreset>,
+    tab_focus_seq: HashMap<TabId, u64>,
+    focus_seq_counter: u64,
     previous_window: HashMap<u64, WindowId>,
     last_window: Option<WindowId>,
     next_pty_id: u64,
@@ -124,6 +129,10 @@ impl ServerState {
             shutdown_requested: false,
             pending_archive_secs: None,
             previous_tab: HashMap::new(),
+            previous_split: HashMap::new(),
+            tab_layout_preset: HashMap::new(),
+            tab_focus_seq: HashMap::new(),
+            focus_seq_counter: 0,
             previous_window: HashMap::new(),
             last_window: None,
             next_pty_id: 1,
@@ -224,6 +233,15 @@ impl ServerState {
                     win.active_tab = win.tabs[0].clone();
                 }
             }
+            let restored_active: Vec<TabId> = self
+                .windows
+                .values()
+                .filter(|w| !w.active_tab.as_str().is_empty())
+                .map(|w| w.active_tab.clone())
+                .collect();
+            for tid in restored_active {
+                self.touch_tab_mru(&tid);
+            }
 
             if self.config.persistence.hydrate_strategy == HydrateStrategy::Eager {
                 let active_ids: Vec<(WindowId, TabId)> = self
@@ -267,6 +285,7 @@ impl ServerState {
         self.windows.insert(win_id.clone(), win.clone());
         self.tab_window.insert(tab_id.clone(), win_id.clone());
         self.tabs.insert(tab_id.clone(), tab.clone());
+        self.touch_tab_mru(&tab_id);
 
         self.store.upsert_window(&win, 0)?;
         self.store.upsert_tab_and_splits(&win_id, &tab, 0)?;
@@ -293,10 +312,7 @@ impl ServerState {
     }
 
     pub fn content_area(&self, cols: u16, rows: u16) -> Rect {
-        self.config
-            .tab_bar_position
-            .layout_rects(cols, rows, self.config.tab_bar_width)
-            .1
+        self.config.layout_rects(cols, rows).1
     }
 
     /// Computes active split rects for a tab given outer terminal dimensions.
@@ -366,7 +382,14 @@ impl ServerState {
         }
 
         let pty_id = self.alloc_pty_id();
-        match spawn_pty(cwd, command, cols, rows, split_id) {
+        match spawn_pty(
+            cwd,
+            command,
+            self.config.default_shell.as_deref(),
+            cols,
+            rows,
+            split_id,
+        ) {
             Ok((pty, mut rx)) => {
                 let tx = self.event_tx.clone();
                 let sid = split_id.clone();
@@ -479,10 +502,28 @@ impl ServerState {
         }
     }
 
+    fn touch_tab_mru(&mut self, tab_id: &TabId) {
+        if tab_id.as_str().is_empty() {
+            return;
+        }
+        self.focus_seq_counter += 1;
+        self.tab_focus_seq
+            .insert(tab_id.clone(), self.focus_seq_counter);
+    }
+
     fn record_active_tab_change(&mut self, win_id: &WindowId, new_tab: &TabId) {
         if let Some(old_tab) = self.windows.get(win_id).map(|w| w.active_tab.clone()) {
             if !old_tab.as_str().is_empty() && &old_tab != new_tab {
                 self.previous_tab.insert(win_id.clone(), old_tab);
+            }
+        }
+        self.touch_tab_mru(new_tab);
+    }
+
+    fn record_split_focus_change(&mut self, tab_id: &TabId, new_split: &SplitId) {
+        if let Some(old_split) = self.tabs.get(tab_id).map(|t| t.focused_split.clone()) {
+            if !old_split.as_str().is_empty() && &old_split != new_split {
+                self.previous_split.insert(tab_id.clone(), old_split);
             }
         }
     }
@@ -622,6 +663,7 @@ impl ServerState {
             .collect();
         for tid in window_tabs {
             self.tab_window.remove(&tid);
+            self.tab_focus_seq.remove(&tid);
             if let Some(tab) = self.tabs.remove(&tid) {
                 for leaf in tab.root.leaves() {
                     if let Some(ls) = self.live_splits.remove(&leaf.id) {
@@ -746,7 +788,11 @@ impl ServerState {
                     .expect("tab must have at least 1 leaf");
                 TabSummary {
                     id: t.id.clone(),
-                    title: compute_tab_title(t, focused_leaf),
+                    title: compute_tab_title_with_options(
+                        t,
+                        focused_leaf,
+                        self.config.use_pane_title,
+                    ),
                     pinned: t.pinned,
                     is_favorite: t.favorite_id.is_some(),
                     split_count: t.root.leaf_count(),
@@ -777,6 +823,7 @@ impl ServerState {
                             ssh: leaf.ssh.clone(),
                             pending_reconnect_cmd: leaf.pending_reconnect_cmd.clone(),
                             mouse_mode,
+                            pane_title: leaf.pane_title.clone(),
                         });
                     }
                 }
@@ -868,6 +915,19 @@ impl ServerState {
             })
             .collect();
 
+        let mut recent_tabs: Vec<TabId> = win.tabs.clone();
+        recent_tabs.sort_by(|a, b| {
+            let a_active = *a == win.active_tab;
+            let b_active = *b == win.active_tab;
+            b_active.cmp(&a_active).then_with(|| {
+                let a_seq = self.tab_focus_seq.get(a).copied().unwrap_or(0);
+                let b_seq = self.tab_focus_seq.get(b).copied().unwrap_or(0);
+                let a_ts = self.tabs.get(a).map_or(0, |t| t.last_focused_at);
+                let b_ts = self.tabs.get(b).map_or(0, |t| t.last_focused_at);
+                b_seq.cmp(&a_seq).then_with(|| b_ts.cmp(&a_ts))
+            })
+        });
+
         UiSnapshot {
             window_id: win.id.clone(),
             window_name: win.name.clone(),
@@ -883,6 +943,7 @@ impl ServerState {
             archived_tabs,
             favorites,
             ssh_hosts: self.ssh_hosts.clone(),
+            recent_tabs,
         }
     }
 
@@ -1057,12 +1118,18 @@ impl ServerState {
             ClientMsg::Action(action) => {
                 self.handle_action(client_id, action).await;
             }
-            ClientMsg::SearchScrollback { split_id, query } => {
-                let matches: Vec<SearchHit> = self
-                    .live_splits
-                    .get(&split_id)
-                    .map(|ls| ls.vt.search_scrollback(&query))
-                    .unwrap_or_default();
+            ClientMsg::SearchScrollback {
+                split_id,
+                query,
+                mode,
+            } => {
+                let (matches, error) = match self.live_splits.get(&split_id) {
+                    Some(ls) => match ls.vt.search_scrollback_with_mode(&query, mode) {
+                        Ok(hits) => (hits, None),
+                        Err(err) => (Vec::new(), Some(err)),
+                    },
+                    None => (Vec::new(), None),
+                };
                 if let Some(first) = matches.last() {
                     if let Some(ls) = self.live_splits.get_mut(&split_id) {
                         if !ls.vt.in_scrollback_mode() {
@@ -1074,7 +1141,28 @@ impl ServerState {
                 }
                 self.try_send_to_client(
                     client_id,
-                    ServerMsg::SearchResults { split_id, matches },
+                    ServerMsg::SearchResults {
+                        split_id,
+                        matches,
+                        error,
+                    },
+                );
+            }
+            ClientMsg::ExtractPaneItems { split_id } => {
+                let cwd = self
+                    .find_tab_by_split(&split_id)
+                    .and_then(|tid| self.tabs.get(&tid))
+                    .and_then(|t| t.root.leaf(&split_id))
+                    .map(|l| l.cwd.clone())
+                    .unwrap_or_else(Self::default_cwd);
+                let items = self
+                    .live_splits
+                    .get(&split_id)
+                    .map(|ls| ls.vt.extract_pane_items(&cwd, 500))
+                    .unwrap_or_default();
+                self.try_send_to_client(
+                    client_id,
+                    ServerMsg::ExtractedItems { split_id, items },
                 );
             }
             ClientMsg::ScrollViewport { split_id, delta } => {
@@ -1296,6 +1384,7 @@ impl ServerState {
                             if tab.zoomed_split.as_ref() == Some(&target_split) {
                                 tab.zoomed_split = None;
                             }
+                            self.tab_layout_preset.remove(&active_tab_id);
                             self.tabs.insert(active_tab_id.clone(), tab);
                             self.resize_tab_splits(&active_tab_id, cols, rows);
                             self.persist_window_and_tabs(&win_id);
@@ -1326,6 +1415,9 @@ impl ServerState {
                 }
                 self.tabs.remove(&active_tab_id);
                 self.tab_window.remove(&active_tab_id);
+                self.tab_layout_preset.remove(&active_tab_id);
+                self.previous_split.remove(&active_tab_id);
+                self.tab_focus_seq.remove(&active_tab_id);
                 let _ = self.store.delete_tab(&active_tab_id);
 
                 if self.previous_tab.get(&win_id) == Some(&active_tab_id) {
@@ -1350,6 +1442,7 @@ impl ServerState {
                 }
                 let next_active = self.windows.get(&win_id).map(|w| w.active_tab.clone());
                 if let Some(tid) = next_active {
+                    self.touch_tab_mru(&tid);
                     let area = self.content_area(cols, rows);
                     self.ensure_tab_hydrated(&tid, area);
                     self.resize_tab_splits(&tid, cols, rows);
@@ -1450,6 +1543,7 @@ impl ServerState {
                 };
 
                 if split_ok {
+                    self.tab_layout_preset.remove(&active_tab_id);
                     let area = self.content_area(cols, rows);
                     self.ensure_tab_hydrated(&active_tab_id, area);
                     self.resize_tab_splits(&active_tab_id, cols, rows);
@@ -1463,8 +1557,13 @@ impl ServerState {
                 else {
                     return Ok(());
                 };
-                if let Some(tab) = self.tabs.get_mut(&active_tab_id) {
-                    if tab.root.contains_leaf(&split_id) {
+                if self
+                    .tabs
+                    .get(&active_tab_id)
+                    .is_some_and(|t| t.root.contains_leaf(&split_id))
+                {
+                    self.record_split_focus_change(&active_tab_id, &split_id);
+                    if let Some(tab) = self.tabs.get_mut(&active_tab_id) {
                         tab.focused_split = split_id;
                         tab.last_focused_at = now_unix_secs();
                     }
@@ -1478,17 +1577,48 @@ impl ServerState {
                     return Ok(());
                 };
                 let area = self.content_area(cols, rows);
-                if let Some(tab) = self.tabs.get_mut(&active_tab_id) {
+                let next_split = if let Some(tab) = self.tabs.get(&active_tab_id) {
                     if tab.zoomed_split.is_some() {
                         return Ok(());
                     }
-                    if let Some(next_id) = tab.root.focus_direction(area, &tab.focused_split, dir) {
+                    tab.root.focus_direction(area, &tab.focused_split, dir)
+                } else {
+                    None
+                };
+                if let Some(next_id) = next_split {
+                    self.record_split_focus_change(&active_tab_id, &next_id);
+                    if let Some(tab) = self.tabs.get_mut(&active_tab_id) {
                         tab.focused_split = next_id;
                         tab.last_focused_at = now_unix_secs();
                     }
                 }
                 self.persist_window_and_tabs(&win_id);
                 self.broadcast_window_state(&win_id).await;
+            }
+            CommandAction::FocusLastSplit => {
+                let Some(active_tab_id) = self.windows.get(&win_id).map(|w| w.active_tab.clone())
+                else {
+                    return Ok(());
+                };
+                let target_split = {
+                    let Some(tab) = self.tabs.get(&active_tab_id) else {
+                        return Ok(());
+                    };
+                    let cur = tab.focused_split.clone();
+                    self.previous_split
+                        .get(&active_tab_id)
+                        .filter(|sid| *sid != &cur && tab.root.contains_leaf(sid))
+                        .cloned()
+                };
+                if let Some(next_id) = target_split {
+                    self.record_split_focus_change(&active_tab_id, &next_id);
+                    if let Some(tab) = self.tabs.get_mut(&active_tab_id) {
+                        tab.focused_split = next_id;
+                        tab.last_focused_at = now_unix_secs();
+                    }
+                    self.persist_window_and_tabs(&win_id);
+                    self.broadcast_window_state(&win_id).await;
+                }
             }
             CommandAction::ResizeSplit { dir, delta } => {
                 let Some(active_tab_id) = self.windows.get(&win_id).map(|w| w.active_tab.clone())
@@ -1497,7 +1627,9 @@ impl ServerState {
                 };
                 if let Some(tab) = self.tabs.get_mut(&active_tab_id) {
                     let target = tab.focused_split.clone();
-                    tab.root.resize_leaf(&target, dir, delta);
+                    if tab.root.resize_leaf(&target, dir, delta) {
+                        self.tab_layout_preset.remove(&active_tab_id);
+                    }
                 }
                 self.resize_tab_splits(&active_tab_id, cols, rows);
                 self.mark_tab_full_redraw(&active_tab_id);
@@ -1510,12 +1642,179 @@ impl ServerState {
                     return Ok(());
                 };
                 if let Some(tab) = self.tabs.get_mut(&active_tab_id) {
-                    tab.root.set_branch_ratio(&path, ratio);
+                    if tab.root.set_branch_ratio(&path, ratio) {
+                        self.tab_layout_preset.remove(&active_tab_id);
+                    }
                 }
                 self.resize_tab_splits(&active_tab_id, cols, rows);
                 self.mark_tab_full_redraw(&active_tab_id);
                 self.persist_window_and_tabs(&win_id);
                 self.broadcast_window_state(&win_id).await;
+            }
+            CommandAction::JoinPane {
+                source_tab,
+                source_split,
+                axis,
+            } => {
+                let Some(active_tab_id) = self.windows.get(&win_id).map(|w| w.active_tab.clone())
+                else {
+                    return Err("window has no active tab".to_string());
+                };
+                if active_tab_id.as_str().is_empty() {
+                    return Err("window has no active tab".to_string());
+                }
+                self.move_split_between_tabs(
+                    &win_id,
+                    source_tab,
+                    source_split,
+                    active_tab_id,
+                    axis,
+                    true,
+                    cols,
+                    rows,
+                )
+                .await?;
+            }
+            CommandAction::SendPane { target_tab, axis } => {
+                let Some(active_tab_id) = self.windows.get(&win_id).map(|w| w.active_tab.clone())
+                else {
+                    return Err("window has no active tab".to_string());
+                };
+                if active_tab_id.as_str().is_empty() {
+                    return Err("window has no active tab".to_string());
+                }
+                self.move_split_between_tabs(
+                    &win_id,
+                    active_tab_id,
+                    None,
+                    target_tab,
+                    axis,
+                    false,
+                    cols,
+                    rows,
+                )
+                .await?;
+            }
+            CommandAction::BreakPane => {
+                let Some(active_tab_id) = self.windows.get(&win_id).map(|w| w.active_tab.clone())
+                else {
+                    return Err("window has no active tab".to_string());
+                };
+                if active_tab_id.as_str().is_empty() {
+                    return Err("window has no active tab".to_string());
+                }
+                let mut src_tab = self
+                    .tabs
+                    .get(&active_tab_id)
+                    .cloned()
+                    .ok_or_else(|| "active tab not found".to_string())?;
+                if src_tab.root.leaf_count() <= 1 {
+                    return Err("cannot break the only pane in a tab".to_string());
+                }
+                let target_split = src_tab.focused_split.clone();
+                let ExtractResult::Extracted { leaf, next_focus } =
+                    src_tab.root.extract_leaf(&target_split)
+                else {
+                    return Err("focused pane not found in tab".to_string());
+                };
+                src_tab.focused_split = next_focus;
+                if src_tab.zoomed_split.as_ref() == Some(&target_split) {
+                    src_tab.zoomed_split = None;
+                }
+                let now = now_unix_secs();
+                let new_split_id = leaf.id.clone();
+                let new_tab = Tab {
+                    id: TabId::new(),
+                    title_override: None,
+                    pinned: false,
+                    favorite_id: None,
+                    lifecycle: TabLifecycle::Active,
+                    root: SplitNode::Leaf(leaf),
+                    focused_split: new_split_id,
+                    zoomed_split: None,
+                    last_focused_at: now,
+                    last_output_at: now,
+                };
+                let new_tab_id = new_tab.id.clone();
+
+                self.tab_layout_preset.remove(&active_tab_id);
+                self.record_active_tab_change(&win_id, &new_tab_id);
+                if let Some(win) = self.windows.get_mut(&win_id) {
+                    win.tabs.push(new_tab_id.clone());
+                    win.active_tab = new_tab_id.clone();
+                    let tabs_ref = &self.tabs;
+                    win.enforce_pinned_prefix(|id| tabs_ref.get(id).is_some_and(|t| t.pinned));
+                }
+                self.tab_window.insert(new_tab_id.clone(), win_id.clone());
+                self.tabs.insert(new_tab_id.clone(), new_tab.clone());
+                self.tabs.insert(active_tab_id.clone(), src_tab.clone());
+
+                // Persist new tab BEFORE old tab so `splits.tab_id` moves first and old tab's
+                // stale-split cleanup never deletes the moved split's scrollback.
+                let new_pos = self
+                    .windows
+                    .get(&win_id)
+                    .and_then(|w| w.tabs.iter().position(|id| id == &new_tab_id))
+                    .unwrap_or(0);
+                let _ = self.store.upsert_tab_and_splits(&win_id, &new_tab, new_pos);
+                let old_pos = self
+                    .windows
+                    .get(&win_id)
+                    .and_then(|w| w.tabs.iter().position(|id| id == &active_tab_id))
+                    .unwrap_or(0);
+                let _ = self.store.upsert_tab_and_splits(&win_id, &src_tab, old_pos);
+
+                let area = self.content_area(cols, rows);
+                self.ensure_tab_hydrated(&new_tab_id, area);
+                self.resize_tab_splits(&new_tab_id, cols, rows);
+                self.resize_tab_splits(&active_tab_id, cols, rows);
+                self.mark_tab_full_redraw(&new_tab_id);
+                self.persist_window_and_tabs(&win_id);
+                self.broadcast_window_state(&win_id).await;
+            }
+            CommandAction::NextLayout => {
+                let Some(active_tab_id) = self.windows.get(&win_id).map(|w| w.active_tab.clone())
+                else {
+                    return Ok(());
+                };
+                let Some(leaf_count) = self.tabs.get(&active_tab_id).map(|t| t.root.leaf_count())
+                else {
+                    return Ok(());
+                };
+                if leaf_count <= 1 {
+                    if let Some(cid) = client_id.filter(|_| !is_oneshot) {
+                        self.notify_client(cid, NoticeLevel::Info, "Only 1 pane in tab")
+                            .await;
+                    }
+                    return Ok(());
+                }
+                let preset = self
+                    .tab_layout_preset
+                    .get(&active_tab_id)
+                    .copied()
+                    .map(LayoutPreset::next)
+                    .unwrap_or(LayoutPreset::EvenHorizontal);
+                self.apply_tab_layout_preset(&win_id, &active_tab_id, preset, cols, rows, client_id, is_oneshot)
+                    .await;
+            }
+            CommandAction::ApplyLayout(preset) => {
+                let Some(active_tab_id) = self.windows.get(&win_id).map(|w| w.active_tab.clone())
+                else {
+                    return Ok(());
+                };
+                let Some(leaf_count) = self.tabs.get(&active_tab_id).map(|t| t.root.leaf_count())
+                else {
+                    return Ok(());
+                };
+                if leaf_count <= 1 {
+                    if let Some(cid) = client_id.filter(|_| !is_oneshot) {
+                        self.notify_client(cid, NoticeLevel::Info, "Only 1 pane in tab")
+                            .await;
+                    }
+                    return Ok(());
+                }
+                self.apply_tab_layout_preset(&win_id, &active_tab_id, preset, cols, rows, client_id, is_oneshot)
+                    .await;
             }
             CommandAction::ToggleZoom => {
                 let Some(active_tab_id) = self.windows.get(&win_id).map(|w| w.active_tab.clone())
@@ -1600,7 +1899,12 @@ impl ServerState {
                         win.tabs
                             .iter()
                             .filter(|tid| *tid != &current_active)
-                            .max_by_key(|tid| self.tabs.get(*tid).map_or(0, |t| t.last_focused_at))
+                            .max_by_key(|tid| {
+                                (
+                                    self.tab_focus_seq.get(*tid).copied().unwrap_or(0),
+                                    self.tabs.get(*tid).map_or(0, |t| t.last_focused_at),
+                                )
+                            })
                             .cloned()
                     });
                 let Some(target_tid) = prev else {
@@ -1798,12 +2102,10 @@ impl ServerState {
                     .unwrap_or_else(|| win_id.clone());
                 self.tab_window.insert(tid.clone(), target_win.clone());
 
+                self.record_active_tab_change(&target_win, &tid);
                 if let Some(win) = self.windows.get_mut(&target_win) {
                     if !win.tabs.contains(&tid) {
                         win.tabs.push(tid.clone());
-                    }
-                    if !win.active_tab.as_str().is_empty() && win.active_tab != tid {
-                        self.previous_tab.insert(target_win.clone(), win.active_tab.clone());
                     }
                     win.active_tab = tid.clone();
                     let tabs_ref = &self.tabs;
@@ -1911,6 +2213,138 @@ impl ServerState {
                     rows,
                     is_oneshot,
                 );
+                self.broadcast_all_windows().await;
+            }
+            CommandAction::MoveTabToWindow {
+                tab_id,
+                target_window,
+                follow,
+            } => {
+                let tid = tab_id
+                    .or_else(|| self.windows.get(&win_id).map(|w| w.active_tab.clone()))
+                    .unwrap_or_else(|| TabId::from(""));
+                if tid.as_str().is_empty() || !self.tabs.contains_key(&tid) {
+                    return Err("no active tab to move".to_string());
+                }
+                if self.tabs.get(&tid).is_some_and(|t| t.is_archived()) {
+                    return Err("archived tabs cannot be moved; restore first".to_string());
+                }
+                let Some(source_win_id) = self.tab_window.get(&tid).cloned() else {
+                    return Err("tab window not found".to_string());
+                };
+                let target_name = target_window.trim();
+                if target_name.is_empty() {
+                    return Err("target window name cannot be empty".to_string());
+                }
+
+                let target_win_id = if let Some(existing_id) = self
+                    .windows
+                    .values()
+                    .find(|w| w.name == target_name || w.id.as_str() == target_name)
+                    .map(|w| w.id.clone())
+                {
+                    if existing_id == source_win_id {
+                        return Err(format!("tab is already in window '{target_name}'"));
+                    }
+                    existing_id
+                } else {
+                    let new_id = WindowId::new();
+                    let new_win = Window {
+                        id: new_id.clone(),
+                        name: target_name.to_string(),
+                        active_tab: tid.clone(),
+                        tabs: Vec::new(),
+                    };
+                    self.window_order.push(new_id.clone());
+                    self.windows.insert(new_id.clone(), new_win);
+                    new_id
+                };
+
+                if self.previous_tab.get(&source_win_id) == Some(&tid) {
+                    self.previous_tab.remove(&source_win_id);
+                }
+                if let Some(src_win) = self.windows.get_mut(&source_win_id) {
+                    let old_idx = src_win.tabs.iter().position(|t| t == &tid);
+                    src_win.tabs.retain(|t| t != &tid);
+                    if src_win.active_tab == tid {
+                        if src_win.tabs.is_empty() {
+                            src_win.active_tab = TabId::from("");
+                        } else if let Some(i) = old_idx {
+                            let next_i = i.min(src_win.tabs.len() - 1);
+                            src_win.active_tab = src_win.tabs[next_i].clone();
+                        } else {
+                            src_win.active_tab = src_win.tabs[0].clone();
+                        }
+                    }
+                }
+
+                self.tab_window.insert(tid.clone(), target_win_id.clone());
+                self.record_active_tab_change(&target_win_id, &tid);
+                {
+                    let tabs_ref = &self.tabs;
+                    if let Some(dst_win) = self.windows.get_mut(&target_win_id) {
+                        dst_win.tabs.push(tid.clone());
+                        dst_win.active_tab = tid.clone();
+                        dst_win
+                            .enforce_pinned_prefix(|id| tabs_ref.get(id).is_some_and(|t| t.pinned));
+                    }
+                }
+
+                self.persist_window_and_tabs(&source_win_id);
+                self.persist_window_and_tabs(&target_win_id);
+
+                let source_empty = self
+                    .windows
+                    .get(&source_win_id)
+                    .is_some_and(|w| w.tabs.is_empty());
+                if !source_empty {
+                    if let Some(src_active) = self
+                        .windows
+                        .get(&source_win_id)
+                        .map(|w| w.active_tab.clone())
+                    {
+                        self.touch_tab_mru(&src_active);
+                    }
+                    self.activate_and_hydrate_window_tab(&source_win_id);
+                }
+                if follow || source_empty {
+                    self.switch_window_and_hydrate(
+                        client_id,
+                        &source_win_id,
+                        &target_win_id,
+                        cols,
+                        rows,
+                        is_oneshot,
+                    );
+                } else {
+                    self.activate_and_hydrate_window_tab(&target_win_id);
+                }
+
+                if let Some(cid) = client_id.filter(|_| !is_oneshot) {
+                    let tab_title = self
+                        .tabs
+                        .get(&tid)
+                        .and_then(|t| {
+                            let leaf = t
+                                .root
+                                .leaf(&t.focused_split)
+                                .or_else(|| t.root.leaves().into_iter().next())?;
+                            Some(compute_tab_title_with_options(
+                                t,
+                                leaf,
+                                self.config.use_pane_title,
+                            ))
+                        })
+                        .unwrap_or_else(|| "tab".to_string());
+                    let target_win_name = self
+                        .windows
+                        .get(&target_win_id)
+                        .map(|w| w.name.clone())
+                        .unwrap_or_else(|| target_name.to_string());
+                    let msg = format!("Moved '{tab_title}' to '{target_win_name}'");
+                    self.notify_client(cid, NoticeLevel::Info, &msg).await;
+                }
+
                 self.broadcast_all_windows().await;
             }
             CommandAction::RenameWindow { window, new_name } => {
@@ -2025,8 +2459,9 @@ impl ServerState {
             }
             CommandAction::UpdateConfig(boxed_cfg) => {
                 let new_config = *boxed_cfg;
-                let tab_bar_changed = self.config.tab_bar_position != new_config.tab_bar_position
-                    || self.config.tab_bar_width != new_config.tab_bar_width;
+                let layout_changed = self.config.tab_bar_position != new_config.tab_bar_position
+                    || self.config.tab_bar_width != new_config.tab_bar_width
+                    || self.config.padding != new_config.padding;
                 let ssh_cfg_changed = self.config.ssh.index_ssh_config_in_switcher
                     != new_config.ssh.index_ssh_config_in_switcher;
                 self.config = new_config;
@@ -2046,7 +2481,7 @@ impl ServerState {
                         self.notify_client(cid, NoticeLevel::Warning, &msg).await;
                     }
                 }
-                if tab_bar_changed {
+                if layout_changed {
                     self.apply_tab_bar_layout_change().await;
                 }
                 self.broadcast_config_updated();
@@ -2090,6 +2525,78 @@ impl ServerState {
                 self.broadcast_window_state(&win_id).await;
                 self.mark_tab_full_redraw(&tab_id);
             }
+            CommandAction::OpenPathInEditor { path, line } => {
+                let clean_path = path.replace('\0', "");
+                let trimmed = clean_path.trim();
+                if trimmed.is_empty() {
+                    return Err("path cannot be empty".to_string());
+                }
+                let safe_path = if !trimmed.starts_with('/') && trimmed.starts_with('-') {
+                    format!("./{trimmed}")
+                } else {
+                    trimmed.to_string()
+                };
+                let editor_raw = std::env::var("VISUAL")
+                    .or_else(|_| std::env::var("EDITOR"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "vi".to_string());
+                let mut cmd_parts: Vec<String> = editor_raw
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect();
+                if cmd_parts.is_empty() {
+                    cmd_parts.push("vi".to_string());
+                }
+                let editor_bin = Path::new(&cmd_parts[0])
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if let Some(ln) = line.filter(|&n| n > 0) {
+                    match editor_bin.as_str() {
+                        "vi" | "vim" | "nvim" | "view" | "nano" | "emacs" | "less" => {
+                            cmd_parts.push(format!("+{ln}"));
+                            cmd_parts.push(safe_path.clone());
+                        }
+                        "hx" | "helix" | "micro" => {
+                            cmd_parts.push(format!("{safe_path}:{ln}"));
+                        }
+                        _ => {
+                            cmd_parts.push(safe_path.clone());
+                        }
+                    }
+                } else {
+                    cmd_parts.push(safe_path.clone());
+                }
+
+                let title = Path::new(&safe_path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "editor".to_string());
+                let cwd = self.focused_cwd_for_window(&win_id);
+                let tab = Self::create_new_tab_model(Some(title), cwd);
+                let tab_id = tab.id.clone();
+                let split_id = tab.focused_split.clone();
+
+                self.record_active_tab_change(&win_id, &tab_id);
+                if let Some(win) = self.windows.get_mut(&win_id) {
+                    win.tabs.push(tab_id.clone());
+                    win.active_tab = tab_id.clone();
+                    let tabs_ref = &self.tabs;
+                    win.enforce_pinned_prefix(|id| tabs_ref.get(id).is_some_and(|t| t.pinned));
+                }
+                self.tab_window.insert(tab_id.clone(), win_id.clone());
+                self.tabs.insert(tab_id.clone(), tab);
+
+                let area = self.content_area(cols, rows);
+                self.ensure_tab_hydrated(&tab_id, area);
+                self.write_command_to_pty(&split_id, &cmd_parts);
+                self.persist_window_and_tabs(&win_id);
+                self.broadcast_window_state(&win_id).await;
+                self.mark_tab_full_redraw(&tab_id);
+            }
             CommandAction::ReloadConfig => {
                 self.reload_config().await?;
             }
@@ -2104,6 +2611,210 @@ impl ServerState {
             .and_then(|t| t.root.leaf(&t.focused_split))
             .map(|l| l.cwd.clone())
             .unwrap_or_else(Self::default_cwd)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_tab_layout_preset(
+        &mut self,
+        win_id: &WindowId,
+        tab_id: &TabId,
+        preset: LayoutPreset,
+        cols: u16,
+        rows: u16,
+        client_id: Option<u64>,
+        is_oneshot: bool,
+    ) {
+        if let Some(tab) = self.tabs.get_mut(tab_id) {
+            tab.root.apply_layout(preset);
+            tab.zoomed_split = None;
+            tab.last_focused_at = now_unix_secs();
+        }
+        self.tab_layout_preset.insert(tab_id.clone(), preset);
+        self.resize_tab_splits(tab_id, cols, rows);
+        self.mark_tab_full_redraw(tab_id);
+        self.persist_window_and_tabs(win_id);
+        self.broadcast_window_state(win_id).await;
+        if let Some(cid) = client_id.filter(|_| !is_oneshot) {
+            self.notify_client(
+                cid,
+                NoticeLevel::Info,
+                &format!("Layout: {}", preset.label()),
+            )
+            .await;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn move_split_between_tabs(
+        &mut self,
+        win_id: &WindowId,
+        src_tab_id: TabId,
+        src_split_opt: Option<SplitId>,
+        dst_tab_id: TabId,
+        axis: Axis,
+        focus_dest: bool,
+        cols: u16,
+        rows: u16,
+    ) -> std::result::Result<(), String> {
+        if src_tab_id == dst_tab_id {
+            return Err("source and destination tabs must be different".to_string());
+        }
+        let mut src_tab = self
+            .tabs
+            .get(&src_tab_id)
+            .filter(|t| !t.is_archived())
+            .cloned()
+            .ok_or_else(|| "source tab not found or archived".to_string())?;
+        let mut dst_tab = self
+            .tabs
+            .get(&dst_tab_id)
+            .filter(|t| !t.is_archived())
+            .cloned()
+            .ok_or_else(|| "destination tab not found or archived".to_string())?;
+
+        let src_win = self
+            .tab_window
+            .get(&src_tab_id)
+            .cloned()
+            .unwrap_or_else(|| win_id.clone());
+        let dst_win = self
+            .tab_window
+            .get(&dst_tab_id)
+            .cloned()
+            .unwrap_or_else(|| win_id.clone());
+
+        let target_split = src_split_opt.unwrap_or_else(|| src_tab.focused_split.clone());
+        if src_tab.pinned && src_tab.root.leaf_count() <= 1 {
+            return Err("cannot move the only pane out of a pinned tab".to_string());
+        }
+
+        let (moved_leaf, src_emptied) = match src_tab.root.extract_leaf(&target_split) {
+            ExtractResult::Extracted { leaf, next_focus } => {
+                src_tab.focused_split = next_focus;
+                if src_tab.zoomed_split.as_ref() == Some(&target_split) {
+                    src_tab.zoomed_split = None;
+                }
+                (leaf, false)
+            }
+            ExtractResult::ExtractedRoot(leaf) => (leaf, true),
+            ExtractResult::NotFound => return Err("source pane not found".to_string()),
+        };
+
+        let moved_id = moved_leaf.id.clone();
+        let dst_target = dst_tab.focused_split.clone();
+        if !dst_tab.root.split_leaf(&dst_target, axis, moved_leaf) {
+            return Err("destination pane not found".to_string());
+        }
+        dst_tab.focused_split = moved_id.clone();
+        dst_tab.zoomed_split = None;
+        dst_tab.last_focused_at = now_unix_secs();
+
+        self.tab_layout_preset.remove(&dst_tab_id);
+        self.tab_layout_preset.remove(&src_tab_id);
+
+        // Insert updated destination tab and persist BEFORE touching/deleting source tab so
+        // `splits.tab_id` updates to `dst_tab_id` first and scrollback is never cascade-deleted.
+        self.tabs.insert(dst_tab_id.clone(), dst_tab.clone());
+        let dst_pos = self
+            .windows
+            .get(&dst_win)
+            .and_then(|w| w.tabs.iter().position(|id| id == &dst_tab_id))
+            .unwrap_or(0);
+        if let Err(err) = self.store.upsert_tab_and_splits(&dst_win, &dst_tab, dst_pos) {
+            warn!("failed to persist destination tab {dst_tab_id}: {err}");
+        }
+
+        if src_emptied {
+            self.tabs.remove(&src_tab_id);
+            self.tab_window.remove(&src_tab_id);
+            self.previous_split.remove(&src_tab_id);
+            self.tab_focus_seq.remove(&src_tab_id);
+            if self.previous_tab.get(&src_win) == Some(&src_tab_id) {
+                self.previous_tab.remove(&src_win);
+            }
+            if let Some(w) = self.windows.get_mut(&src_win) {
+                let idx = w.tabs.iter().position(|id| id == &src_tab_id);
+                w.tabs.retain(|id| id != &src_tab_id);
+                if w.active_tab == src_tab_id {
+                    if w.tabs.is_empty() {
+                        w.active_tab = TabId::from("");
+                    } else if let Some(i) = idx {
+                        let next_idx = i.min(w.tabs.len() - 1);
+                        w.active_tab = w.tabs[next_idx].clone();
+                    } else {
+                        w.active_tab = w.tabs[0].clone();
+                    }
+                }
+            }
+            let _ = self.store.delete_tab(&src_tab_id);
+        } else {
+            self.tabs.insert(src_tab_id.clone(), src_tab.clone());
+            let src_pos = self
+                .windows
+                .get(&src_win)
+                .and_then(|w| w.tabs.iter().position(|id| id == &src_tab_id))
+                .unwrap_or(0);
+            if let Err(err) = self.store.upsert_tab_and_splits(&src_win, &src_tab, src_pos) {
+                warn!("failed to persist source tab {src_tab_id}: {err}");
+            }
+        }
+
+        let target_focus_tab = if focus_dest {
+            dst_tab_id.clone()
+        } else if !src_emptied {
+            src_tab_id.clone()
+        } else {
+            dst_tab_id.clone()
+        };
+
+        if dst_win == src_win {
+            if self
+                .windows
+                .get(&dst_win)
+                .is_some_and(|w| w.tabs.contains(&target_focus_tab))
+            {
+                self.record_active_tab_change(&dst_win, &target_focus_tab);
+                if let Some(w) = self.windows.get_mut(&dst_win) {
+                    w.active_tab = target_focus_tab.clone();
+                }
+            }
+        } else if focus_dest {
+            self.record_active_tab_change(&dst_win, &dst_tab_id);
+            if let Some(w) = self.windows.get_mut(&dst_win) {
+                w.active_tab = dst_tab_id.clone();
+            }
+        }
+
+        let area = self.content_area(cols, rows);
+        self.ensure_tab_hydrated(&dst_tab_id, area);
+        self.resize_tab_splits(&dst_tab_id, cols, rows);
+        self.mark_tab_full_redraw(&dst_tab_id);
+
+        if !src_emptied {
+            self.ensure_tab_hydrated(&src_tab_id, area);
+            self.resize_tab_splits(&src_tab_id, cols, rows);
+            self.mark_tab_full_redraw(&src_tab_id);
+        } else if src_win != dst_win {
+            let next_src = self
+                .windows
+                .get(&src_win)
+                .map(|w| w.active_tab.clone())
+                .filter(|id| !id.as_str().is_empty());
+            if let Some(tid) = next_src {
+                self.ensure_tab_hydrated(&tid, area);
+                self.resize_tab_splits(&tid, cols, rows);
+                self.mark_tab_full_redraw(&tid);
+            }
+        }
+
+        self.persist_window_and_tabs(&dst_win);
+        if src_win != dst_win {
+            self.persist_window_and_tabs(&src_win);
+            self.broadcast_all_windows().await;
+        } else {
+            self.broadcast_window_state(&dst_win).await;
+        }
+        Ok(())
     }
 
     fn resize_tab_splits(&mut self, tab_id: &TabId, cols: u16, rows: u16) {
@@ -2166,6 +2877,7 @@ impl ServerState {
         let events = ls.vt.process_bytes(bytes);
         let osc7_cwd = events.osc7_cwd;
         let clipboard_text = events.clipboard_text;
+        let pane_title = events.pane_title;
         let mouse_mode_changed = events.mouse_mode_changed;
         if events.dirty {
             ls.dirty = true;
@@ -2196,6 +2908,14 @@ impl ServerState {
                         if leaf.ssh.is_none() && leaf.cwd != new_cwd {
                             leaf.cwd = new_cwd;
                             persist_window = wid.clone();
+                            notify_window = wid.clone();
+                        }
+                    }
+                }
+                if let Some(next_title) = pane_title {
+                    if let Some(leaf) = tab.root.leaf_mut(split_id) {
+                        if leaf.pane_title != next_title {
+                            leaf.pane_title = next_title;
                             notify_window = wid.clone();
                         }
                     }
@@ -2305,6 +3025,7 @@ impl ServerState {
         }
         self.tabs.remove(&tab_id);
         self.tab_window.remove(&tab_id);
+        self.tab_focus_seq.remove(&tab_id);
         let _ = self.store.delete_tab(&tab_id);
 
         let mut became_empty = false;
@@ -2330,6 +3051,9 @@ impl ServerState {
             return;
         }
         if active_changed {
+            if let Some(next_active) = self.windows.get(&win_id).map(|w| w.active_tab.clone()) {
+                self.touch_tab_mru(&next_active);
+            }
             self.activate_and_hydrate_window_tab(&win_id);
         }
         self.persist_window_and_tabs(&win_id);
@@ -2629,6 +3353,13 @@ impl ServerState {
             }
         }
 
+        let next_active = self.windows.get(&win_id).and_then(|w| {
+            (!w.active_tab.as_str().is_empty() && w.active_tab != *tid).then(|| w.active_tab.clone())
+        });
+        if let Some(next_tid) = next_active {
+            self.touch_tab_mru(&next_tid);
+        }
+
         if any_busy {
             // Tier 2: Warm Archive (keep PTYs alive in daemon).
             if let Some(t) = self.tabs.get_mut(tid) {
@@ -2776,8 +3507,9 @@ impl ServerState {
             }
         };
 
-        let tab_bar_changed = self.config.tab_bar_position != new_config.tab_bar_position
-            || self.config.tab_bar_width != new_config.tab_bar_width;
+        let layout_changed = self.config.tab_bar_position != new_config.tab_bar_position
+            || self.config.tab_bar_width != new_config.tab_bar_width
+            || self.config.padding != new_config.padding;
         self.config = new_config;
         self.pending_archive_secs = Some(self.config.archive.idle_timeout_secs().clamp(1, 60));
         self.ssh_hosts = if self.config.ssh.index_ssh_config_in_switcher {
@@ -2786,7 +3518,7 @@ impl ServerState {
             Vec::new()
         };
 
-        if tab_bar_changed {
+        if layout_changed {
             self.apply_tab_bar_layout_change().await;
         }
 
@@ -3624,7 +4356,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_tab_bar_position_updates_layout_for_all_four_sides() {
-        use termul_core::TabBarPosition;
+        use termul_core::{PaddingConfig, TabBarPosition};
         let store = Store::open_in_memory().unwrap();
         let mut state = make_test_state(store, Config::default());
         assert_eq!(state.config.tab_bar_position, TabBarPosition::Bottom);
@@ -3644,13 +4376,13 @@ mod tests {
             .await;
         let win_id = state.window_order[0].clone();
         let snap_bottom = state.build_ui_snapshot(&win_id, 100, 30);
-        assert_eq!(snap_bottom.splits[0].rect, Rect::new(0, 0, 100, 29));
+        assert_eq!(snap_bottom.splits[0].rect, Rect::new(1, 0, 98, 28));
 
         for (pos, expected_rect) in [
-            (TabBarPosition::Top, Rect::new(0, 1, 100, 29)),
-            (TabBarPosition::Left, Rect::new(24, 0, 76, 30)),
-            (TabBarPosition::Right, Rect::new(0, 0, 76, 30)),
-            (TabBarPosition::Bottom, Rect::new(0, 0, 100, 29)),
+            (TabBarPosition::Top, Rect::new(1, 1, 98, 28)),
+            (TabBarPosition::Left, Rect::new(25, 0, 74, 29)),
+            (TabBarPosition::Right, Rect::new(1, 0, 74, 29)),
+            (TabBarPosition::Bottom, Rect::new(1, 0, 98, 28)),
         ] {
             while rx.try_recv().is_ok() {}
             state
@@ -3670,6 +4402,34 @@ mod tests {
             }
             assert!(saw_cfg, "expected ConfigUpdated for {pos:?}");
         }
+
+        // Updating padding via UpdateConfig resizes splits immediately
+        let mut zero_cfg = state.config.clone();
+        zero_cfg.padding = PaddingConfig::ZERO;
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::UpdateConfig(Box::new(zero_cfg))),
+            )
+            .await;
+        let snap_zero = state.build_ui_snapshot(&win_id, 100, 30);
+        assert_eq!(snap_zero.splits[0].rect, Rect::new(0, 0, 100, 29));
+
+        let mut wide_cfg = state.config.clone();
+        wide_cfg.padding = PaddingConfig {
+            left: 2,
+            right: 2,
+            bottom: 2,
+            top: 0,
+        };
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::UpdateConfig(Box::new(wide_cfg))),
+            )
+            .await;
+        let snap_wide = state.build_ui_snapshot(&win_id, 100, 30);
+        assert_eq!(snap_wide.splits[0].rect, Rect::new(2, 0, 96, 27));
 
         state.sighup_all_ptys();
     }
@@ -3819,5 +4579,400 @@ mod tests {
         assert_eq!(state.favorites[&fav1_id].name, "fav-renamed");
 
         state.sighup_all_ptys();
+    }
+
+    #[tokio::test]
+    async fn pane_join_send_break_layout_last_split_title_and_search_extract() {
+        let dir =
+            std::env::temp_dir().join(format!("termul-state-tmux-{}", SplitId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("state.db");
+        let mut state = ServerState::new(
+            Store::open(&db).unwrap(),
+            Config::default(),
+            tokio::sync::mpsc::channel(64).0,
+        )
+        .unwrap();
+        let (cid, mut rx) = register_client(&mut state, 16);
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    cols: 100,
+                    rows: 30,
+                    window: None,
+                    create_if_missing: true,
+                },
+            )
+            .await;
+
+        let win_id = state.window_order[0].clone();
+        let tab1_id = state.windows[&win_id].active_tab.clone();
+        let split1_id = state.tabs[&tab1_id].focused_split.clone();
+
+        // Create tab 2 and write distinct output + scrollback + OSC 2 title
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::NewTab {
+                    title: None,
+                    cmd: None,
+                }),
+            )
+            .await;
+        let tab2_id = state.windows[&win_id].active_tab.clone();
+        assert_ne!(tab1_id, tab2_id);
+        let split2_id = state.tabs[&tab2_id].focused_split.clone();
+        let pty2_id = state.live_splits[&split2_id].pty_id;
+        state.handle_pty_output(
+            &split2_id,
+            pty2_id,
+            b"\x1b]2;editor-pane\x07Visit https://termul.dev/guide\r\ncommit cafe1234\r\n",
+        );
+
+        // OSC 0/2 pane_title captured on SplitLeaf & SplitLayoutInfo; use_pane_title controls tab title
+        assert_eq!(
+            state.tabs[&tab2_id].root.leaf(&split2_id).unwrap().pane_title.as_deref(),
+            Some("editor-pane")
+        );
+        let snap_default = state.build_ui_snapshot(&win_id, 100, 30);
+        assert_eq!(snap_default.splits[0].pane_title.as_deref(), Some("editor-pane"));
+        state.config.use_pane_title = true;
+        let snap_pane_title = state.build_ui_snapshot(&win_id, 100, 30);
+        assert_eq!(
+            snap_pane_title
+                .tabs
+                .iter()
+                .find(|t| t.id == tab2_id)
+                .unwrap()
+                .title,
+            "editor-pane"
+        );
+
+        // Regex search + error + ExtractPaneItems
+        while rx.try_recv().is_ok() {}
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::SearchScrollback {
+                    split_id: split2_id.clone(),
+                    query: "[bad".into(),
+                    mode: termul_proto::SearchMode::Regex,
+                },
+            )
+            .await;
+        match rx.try_recv().unwrap() {
+            ServerMsg::SearchResults { error, matches, .. } => {
+                assert!(error.is_some());
+                assert!(matches.is_empty());
+            }
+            other => panic!("expected SearchResults error, got {other:?}"),
+        }
+
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::ExtractPaneItems {
+                    split_id: split2_id.clone(),
+                },
+            )
+            .await;
+        match rx.try_recv().unwrap() {
+            ServerMsg::ExtractedItems { items, .. } => {
+                assert!(items.iter().any(|i| i.target == "https://termul.dev/guide"));
+            }
+            other => panic!("expected ExtractedItems, got {other:?}"),
+        }
+
+        // Persist scrollback for split2, then JoinPane split2 into tab1 (empties tab2 without deleting scrollback)
+        let saved_sb = state.live_splits[&split2_id].vt.snapshot_scrollback(100);
+        state
+            .store
+            .save_split_scrollback(&split2_id, &saved_sb)
+            .unwrap();
+        state
+            .handle_client_msg(cid, ClientMsg::Action(CommandAction::FocusTab(tab1_id.clone())))
+            .await;
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::JoinPane {
+                    source_tab: tab2_id.clone(),
+                    source_split: Some(split2_id.clone()),
+                    axis: Axis::Horizontal,
+                }),
+            )
+            .await;
+        assert!(!state.tabs.contains_key(&tab2_id));
+        assert_eq!(state.tabs[&tab1_id].root.leaf_count(), 2);
+        assert!(state.live_splits.contains_key(&split2_id));
+        // Scrollback persisted under tab1 in SQLite!
+        assert!(state.store.load_split_scrollback(&split2_id).unwrap().is_some());
+
+        // FocusLastSplit switches back and forth between split2 and split1
+        assert_eq!(state.tabs[&tab1_id].focused_split, split2_id);
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::FocusDirection(termul_core::Direction::Left)),
+            )
+            .await;
+        assert_eq!(state.tabs[&tab1_id].focused_split, split1_id);
+        state
+            .handle_client_msg(cid, ClientMsg::Action(CommandAction::FocusLastSplit))
+            .await;
+        assert_eq!(state.tabs[&tab1_id].focused_split, split2_id);
+
+        // NextLayout and ApplyLayout
+        state
+            .handle_client_msg(cid, ClientMsg::Action(CommandAction::NextLayout))
+            .await;
+        assert_eq!(
+            state.tab_layout_preset.get(&tab1_id),
+            Some(&LayoutPreset::EvenHorizontal)
+        );
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::ApplyLayout(LayoutPreset::Tiled)),
+            )
+            .await;
+        assert_eq!(
+            state.tab_layout_preset.get(&tab1_id),
+            Some(&LayoutPreset::Tiled)
+        );
+
+        // BreakPane splits focused pane into a new tab, keeping scrollback intact
+        state
+            .handle_client_msg(cid, ClientMsg::Action(CommandAction::BreakPane))
+            .await;
+        let broken_tab_id = state.windows[&win_id].active_tab.clone();
+        assert_ne!(broken_tab_id, tab1_id);
+        assert_eq!(state.tabs[&tab1_id].root.leaf_count(), 1);
+        assert_eq!(state.tabs[&broken_tab_id].root.leaf_count(), 1);
+        assert_eq!(state.tabs[&broken_tab_id].focused_split, split2_id);
+        assert!(state.store.load_split_scrollback(&split2_id).unwrap().is_some());
+
+        // SendPane sends split2 back to tab1
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::SendPane {
+                    target_tab: tab1_id.clone(),
+                    axis: Axis::Vertical,
+                }),
+            )
+            .await;
+        assert!(!state.tabs.contains_key(&broken_tab_id));
+        assert_eq!(state.tabs[&tab1_id].root.leaf_count(), 2);
+
+        state.sighup_all_ptys();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn move_tab_to_window_moves_creates_and_handles_last_tab_and_pinned() {
+        let dir = std::env::temp_dir().join(format!("termul-move-tab-{}", SplitId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("termul.db");
+        let store = Store::open(&db_path).unwrap();
+        let mut state = make_test_state(store, Config::default());
+        let (cid, mut rx) = register_client(&mut state, 64);
+
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    cols: 100,
+                    rows: 30,
+                    window: Some("main".into()),
+                    create_if_missing: true,
+                },
+            )
+            .await;
+        let main_win = state.window_order[0].clone();
+        let tab1 = state.windows[&main_win].active_tab.clone();
+
+        // Add second tab (tab2) in main
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::NewTab {
+                    title: Some("worker".into()),
+                    cmd: None,
+                }),
+            )
+            .await;
+        let tab2 = state.windows[&main_win].active_tab.clone();
+        assert_ne!(tab1, tab2);
+
+        // Create second window "ops" (switches client to ops) and add an unpinned tab there
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::CreateWindow { name: "ops".into() }),
+            )
+            .await;
+        let ops_win = state
+            .windows
+            .values()
+            .find(|w| w.name == "ops")
+            .unwrap()
+            .id
+            .clone();
+        let ops_tab = state.windows[&ops_win].active_tab.clone();
+
+        // Switch client back to "main"
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::SwitchWindow("main".into())),
+            )
+            .await;
+        assert_eq!(state.clients[&cid].window_id.as_ref(), Some(&main_win));
+        assert_eq!(state.windows[&main_win].active_tab, tab2);
+
+        // Moving active tab to its own current window is rejected cleanly
+        while rx.try_recv().is_ok() {}
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::MoveTabToWindow {
+                    tab_id: None,
+                    target_window: "main".into(),
+                    follow: false,
+                }),
+            )
+            .await;
+        assert_eq!(state.tab_window[&tab2], main_win);
+        let mut saw_warn = false;
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(msg, ServerMsg::Notification { level: NoticeLevel::Warning, .. }) {
+                saw_warn = true;
+            }
+        }
+        assert!(saw_warn, "expected warning when moving tab to its own window");
+
+        // Pin tab2, then move tab2 -> "ops" without follow: client stays on "main", tab2 placed ahead of unpinned ops_tab
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::TogglePin(Some(tab2.clone()))),
+            )
+            .await;
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::MoveTabToWindow {
+                    tab_id: Some(tab2.clone()),
+                    target_window: "ops".into(),
+                    follow: false,
+                }),
+            )
+            .await;
+        assert_eq!(state.clients[&cid].window_id.as_ref(), Some(&main_win));
+        assert_eq!(state.tab_window[&tab2], ops_win);
+        assert_eq!(state.windows[&main_win].tabs, vec![tab1.clone()]);
+        assert_eq!(state.windows[&ops_win].tabs, vec![tab2.clone(), ops_tab.clone()]);
+        assert_eq!(state.windows[&ops_win].active_tab, tab2);
+
+        // Reopen SQLite store to verify updated window_id persisted
+        let reopened = Store::open(&db_path).unwrap();
+        let persisted = reopened.load_all().unwrap();
+        assert!(persisted.tabs.iter().any(|(wid, t)| wid == &ops_win && t.id == tab2));
+
+        // Move last remaining tab (tab1) in "main" to brand-new window "scratch":
+        // creates "scratch" with ONLY tab1 (no extra shell tab) and auto-follows client there
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::MoveTabToWindow {
+                    tab_id: None,
+                    target_window: "scratch".into(),
+                    follow: false,
+                }),
+            )
+            .await;
+        let scratch_win = state
+            .windows
+            .values()
+            .find(|w| w.name == "scratch")
+            .unwrap()
+            .id
+            .clone();
+        assert_eq!(state.windows[&scratch_win].tabs, vec![tab1.clone()]);
+        assert_eq!(state.windows[&scratch_win].active_tab, tab1);
+        assert!(state.windows[&main_win].tabs.is_empty());
+        assert_eq!(state.clients[&cid].window_id.as_ref(), Some(&scratch_win));
+
+        state.sighup_all_ptys();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recent_tabs_tracks_exact_mru_order_across_rapid_switches() {
+        let dir = std::env::temp_dir().join(format!("termul-srv-mru-{}", SplitId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("termul.db");
+        let store = Store::open(&db_path).unwrap();
+        let mut state = make_test_state(store, Config::default());
+        let (cid, _rx) = register_client(&mut state, 64);
+
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    cols: 80,
+                    rows: 24,
+                    window: Some("main".into()),
+                    create_if_missing: true,
+                },
+            )
+            .await;
+        let win_id = state.window_order[0].clone();
+        let tab1 = state.windows[&win_id].active_tab.clone();
+
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::NewTab {
+                    title: Some("t2".into()),
+                    cmd: None,
+                }),
+            )
+            .await;
+        let tab2 = state.windows[&win_id].active_tab.clone();
+
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::NewTab {
+                    title: Some("t3".into()),
+                    cmd: None,
+                }),
+            )
+            .await;
+        let tab3 = state.windows[&win_id].active_tab.clone();
+
+        // Sub-second switch: tab3 -> tab1 -> tab2 -> tab1
+        state
+            .handle_client_msg(cid, ClientMsg::Action(CommandAction::FocusTab(tab1.clone())))
+            .await;
+        state
+            .handle_client_msg(cid, ClientMsg::Action(CommandAction::FocusTab(tab2.clone())))
+            .await;
+        state
+            .handle_client_msg(cid, ClientMsg::Action(CommandAction::FocusTab(tab1.clone())))
+            .await;
+
+        let snap = state.build_ui_snapshot(&win_id, 80, 24);
+        assert_eq!(snap.active_tab, tab1);
+        assert_eq!(snap.recent_tabs, vec![tab1.clone(), tab2.clone(), tab3.clone()]);
+
+        state.sighup_all_ptys();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

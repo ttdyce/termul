@@ -2,11 +2,11 @@ pub mod framing;
 
 use serde::{Deserialize, Serialize};
 use termul_core::{
-    Axis, BorderSegment, Config, Direction, FavoriteId, Rect, SplitId, SshContext, TabBarPosition,
-    TabId, WindowId,
+    Axis, BorderSegment, Config, Direction, FavoriteId, LayoutPreset, Rect, SplitId, SshContext,
+    TabBarPosition, TabId, WindowId,
 };
 
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 11;
 
 pub const FLAG_BOLD: u16 = 1 << 0;
 pub const FLAG_ITALIC: u16 = 1 << 1;
@@ -17,6 +17,91 @@ pub const FLAG_STRIKETHROUGH: u16 = 1 << 5;
 pub const FLAG_WIDE_CHAR: u16 = 1 << 6;
 pub const FLAG_WIDE_CHAR_SPACER: u16 = 1 << 7;
 pub const FLAG_SELECTED: u16 = 1 << 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SearchMode {
+    #[default]
+    Plain,
+    Regex,
+    Preset(SearchPreset),
+}
+
+impl SearchMode {
+    pub fn next_cycle(self) -> Self {
+        match self {
+            Self::Plain => Self::Regex,
+            Self::Regex => Self::Preset(SearchPreset::Url),
+            Self::Preset(SearchPreset::Url) => Self::Preset(SearchPreset::FilePath),
+            Self::Preset(SearchPreset::FilePath) => Self::Preset(SearchPreset::GitHash),
+            Self::Preset(SearchPreset::GitHash) => Self::Preset(SearchPreset::IpAddress),
+            Self::Preset(SearchPreset::IpAddress) => Self::Preset(SearchPreset::Digit),
+            Self::Preset(SearchPreset::Digit) => Self::Plain,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plain => "text",
+            Self::Regex => "regex",
+            Self::Preset(p) => p.label(),
+        }
+    }
+
+    pub fn short_badge(self) -> Option<&'static str> {
+        match self {
+            Self::Plain => None,
+            Self::Regex => Some(".*"),
+            Self::Preset(p) => Some(p.short_badge()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SearchPreset {
+    Url,
+    FilePath,
+    GitHash,
+    IpAddress,
+    Digit,
+}
+
+impl SearchPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Url => "URLs",
+            Self::FilePath => "file paths",
+            Self::GitHash => "git hashes",
+            Self::IpAddress => "IPs",
+            Self::Digit => "numbers",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::Url => "URL",
+            Self::FilePath => "PATH",
+            Self::GitHash => "SHA",
+            Self::IpAddress => "IP",
+            Self::Digit => "NUM",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExtractedItemKind {
+    FilePath,
+    Url,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedItem {
+    pub kind: ExtractedItemKind,
+    pub display: String,
+    pub target: String,
+    pub line: Option<u32>,
+    pub exists: bool,
+    pub context: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
@@ -46,6 +131,10 @@ pub enum ClientMsg {
     SearchScrollback {
         split_id: SplitId,
         query: String,
+        mode: SearchMode,
+    },
+    ExtractPaneItems {
+        split_id: SplitId,
     },
     ScrollViewport {
         split_id: SplitId,
@@ -147,6 +236,7 @@ pub enum CommandAction {
     Split(Axis),
     FocusSplit(SplitId),
     FocusDirection(Direction),
+    FocusLastSplit,
     ResizeSplit {
         dir: Direction,
         delta: f32,
@@ -155,6 +245,18 @@ pub enum CommandAction {
         path: Vec<bool>,
         ratio: f32,
     },
+    JoinPane {
+        source_tab: TabId,
+        source_split: Option<SplitId>,
+        axis: Axis,
+    },
+    SendPane {
+        target_tab: TabId,
+        axis: Axis,
+    },
+    BreakPane,
+    NextLayout,
+    ApplyLayout(LayoutPreset),
     ToggleZoom,
     TogglePin(Option<TabId>),
     PinAllTabs,
@@ -178,6 +280,11 @@ pub enum CommandAction {
     },
     SwitchWindow(String),
     SwitchLastWindow,
+    MoveTabToWindow {
+        tab_id: Option<TabId>,
+        target_window: String,
+        follow: bool,
+    },
     RenameWindow {
         window: Option<String>,
         new_name: String,
@@ -197,6 +304,10 @@ pub enum CommandAction {
     SetTabBarPosition(TabBarPosition),
     UpdateConfig(Box<Config>),
     OpenConfigFile,
+    OpenPathInEditor {
+        path: String,
+        line: Option<u32>,
+    },
     ReloadConfig,
 }
 
@@ -227,6 +338,11 @@ pub enum ServerMsg {
     SearchResults {
         split_id: SplitId,
         matches: Vec<SearchHit>,
+        error: Option<String>,
+    },
+    ExtractedItems {
+        split_id: SplitId,
+        items: Vec<ExtractedItem>,
     },
     ClipboardText {
         text: String,
@@ -290,6 +406,7 @@ pub struct SearchHit {
     pub start_col: u16,
     pub end_col: u16,
     pub preview: String,
+    pub matched_text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -308,6 +425,8 @@ pub struct UiSnapshot {
     pub archived_tabs: Vec<ArchivedTabSummary>,
     pub favorites: Vec<FavoriteSummary>,
     pub ssh_hosts: Vec<String>,
+    #[serde(default)]
+    pub recent_tabs: Vec<TabId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -385,4 +504,5 @@ pub struct SplitLayoutInfo {
     pub ssh: Option<SshContext>,
     pub pending_reconnect_cmd: Option<Vec<String>>,
     pub mouse_mode: MouseMode,
+    pub pane_title: Option<String>,
 }

@@ -1,4 +1,4 @@
-use crate::model::{Axis, Direction, SplitId, SplitLeaf, SplitNode};
+use crate::model::{Axis, Direction, LayoutPreset, SplitId, SplitLeaf, SplitNode};
 use serde::{Deserialize, Serialize};
 
 /// Clamps a split ratio to `0.1..=0.9`, replacing non-finite values (`NaN`, `±inf`) with `0.5`.
@@ -75,6 +75,13 @@ impl BorderSegment {
 pub enum RemoveResult {
     Removed { next_focus: SplitId },
     RemovedRoot,
+    NotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtractResult {
+    Extracted { leaf: SplitLeaf, next_focus: SplitId },
+    ExtractedRoot(SplitLeaf),
     NotFound,
 }
 
@@ -353,6 +360,100 @@ impl SplitNode {
         }
     }
 
+    /// Extracts `target` (returning the owned `SplitLeaf`) while collapsing its parent branch
+    /// into the sibling, mirroring `remove_leaf`.
+    pub fn extract_leaf(&mut self, target: &SplitId) -> ExtractResult {
+        match self {
+            SplitNode::Leaf(leaf) => {
+                if &leaf.id == target {
+                    ExtractResult::ExtractedRoot(leaf.clone())
+                } else {
+                    ExtractResult::NotFound
+                }
+            }
+            SplitNode::Branch { first, second, .. } => {
+                if let SplitNode::Leaf(l) = first.as_ref() {
+                    if &l.id == target {
+                        let extracted = l.clone();
+                        let replacement = second.as_ref().clone();
+                        let next_focus = replacement.first_leaf_id();
+                        *self = replacement;
+                        return ExtractResult::Extracted {
+                            leaf: extracted,
+                            next_focus,
+                        };
+                    }
+                }
+                if let SplitNode::Leaf(l) = second.as_ref() {
+                    if &l.id == target {
+                        let extracted = l.clone();
+                        let replacement = first.as_ref().clone();
+                        let next_focus = replacement.first_leaf_id();
+                        *self = replacement;
+                        return ExtractResult::Extracted {
+                            leaf: extracted,
+                            next_focus,
+                        };
+                    }
+                }
+                match first.extract_leaf(target) {
+                    res @ ExtractResult::Extracted { .. } => res,
+                    ExtractResult::ExtractedRoot(_) => unreachable!("checked direct leaf children"),
+                    ExtractResult::NotFound => match second.extract_leaf(target) {
+                        res @ ExtractResult::Extracted { .. } => res,
+                        ExtractResult::ExtractedRoot(_) => {
+                            unreachable!("checked direct leaf children")
+                        }
+                        ExtractResult::NotFound => ExtractResult::NotFound,
+                    },
+                }
+            }
+        }
+    }
+
+    /// Rearranges all leaves in this tree according to `preset`, preserving every leaf.
+    pub fn apply_layout(&mut self, preset: LayoutPreset) {
+        let leaves: Vec<SplitLeaf> = self.leaves().into_iter().cloned().collect();
+        if leaves.len() <= 1 {
+            return;
+        }
+        *self = match preset {
+            LayoutPreset::EvenHorizontal => build_even_balanced(Axis::Horizontal, leaves),
+            LayoutPreset::EvenVertical => build_even_balanced(Axis::Vertical, leaves),
+            LayoutPreset::MainHorizontal => {
+                let mut iter = leaves.into_iter();
+                let main = iter.next().expect("len > 1");
+                let rest: Vec<SplitLeaf> = iter.collect();
+                SplitNode::Branch {
+                    axis: Axis::Vertical,
+                    ratio: 0.6,
+                    first: Box::new(SplitNode::Leaf(main)),
+                    second: Box::new(build_even_balanced(Axis::Horizontal, rest)),
+                }
+            }
+            LayoutPreset::MainVertical => {
+                let mut iter = leaves.into_iter();
+                let main = iter.next().expect("len > 1");
+                let rest: Vec<SplitLeaf> = iter.collect();
+                SplitNode::Branch {
+                    axis: Axis::Horizontal,
+                    ratio: 0.6,
+                    first: Box::new(SplitNode::Leaf(main)),
+                    second: Box::new(build_even_balanced(Axis::Vertical, rest)),
+                }
+            }
+            LayoutPreset::Tiled => {
+                let n = leaves.len();
+                let cols = (n as f32).sqrt().ceil() as usize;
+                let mut row_nodes = Vec::new();
+                for chunk in leaves.chunks(cols.max(1)) {
+                    row_nodes.push(build_even_balanced(Axis::Horizontal, chunk.to_vec()));
+                }
+                build_even_nodes(Axis::Vertical, row_nodes)
+            }
+        };
+    }
+
     /// Resizes the ancestor divider corresponding to `dir` relative to `target`.
     pub fn resize_leaf(&mut self, target: &SplitId, dir: Direction, delta: f32) -> bool {
         if !delta.is_finite() {
@@ -539,6 +640,28 @@ fn ranges_overlap(a_start: u16, a_end: u16, b_start: u16, b_end: u16) -> bool {
     a_start < b_end && b_start < a_end
 }
 
+fn build_even_balanced(axis: Axis, leaves: Vec<SplitLeaf>) -> SplitNode {
+    let nodes = leaves.into_iter().map(SplitNode::Leaf).collect();
+    build_even_nodes(axis, nodes)
+}
+
+fn build_even_nodes(axis: Axis, mut nodes: Vec<SplitNode>) -> SplitNode {
+    debug_assert!(!nodes.is_empty());
+    if nodes.len() == 1 {
+        return nodes.pop().unwrap();
+    }
+    let len = nodes.len();
+    let mid = len / 2;
+    let right = nodes.split_off(mid);
+    let ratio = (mid as f32 / len as f32).clamp(0.1, 0.9);
+    SplitNode::Branch {
+        axis,
+        ratio,
+        first: Box::new(build_even_nodes(axis, nodes)),
+        second: Box::new(build_even_nodes(axis, right)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,5 +798,69 @@ mod tests {
         let (zero_w_rects, zero_w_borders) = vtree.compute_layout(Rect::new(0, 0, 0, 10));
         assert_eq!(zero_w_rects.len(), 2);
         assert!(zero_w_borders.is_empty());
+    }
+
+    #[test]
+    fn extract_leaf_and_apply_layout_presets() {
+        // extract_leaf on root, nested, and missing
+        let mut root_only = SplitNode::Leaf(leaf("only"));
+        assert_eq!(
+            root_only.extract_leaf(&SplitId::from("missing")),
+            ExtractResult::NotFound
+        );
+        assert_eq!(
+            root_only.extract_leaf(&SplitId::from("only")),
+            ExtractResult::ExtractedRoot(leaf("only"))
+        );
+
+        let mut tree = SplitNode::Leaf(leaf("a"));
+        tree.split_leaf(&SplitId::from("a"), Axis::Horizontal, leaf("b"));
+        tree.split_leaf(&SplitId::from("b"), Axis::Vertical, leaf("c"));
+        assert_eq!(
+            tree.extract_leaf(&SplitId::from("b")),
+            ExtractResult::Extracted {
+                leaf: leaf("b"),
+                next_focus: SplitId::from("c"),
+            }
+        );
+        assert_eq!(tree.leaf_count(), 2);
+        assert!(tree.contains_leaf(&SplitId::from("a")));
+        assert!(tree.contains_leaf(&SplitId::from("c")));
+
+        // Apply all 5 presets across n = 1, 2, 3, 4, 5 leaves
+        let area = Rect::new(0, 0, 120, 40);
+        for n in 1..=5 {
+            let ids: Vec<String> = (1..=n).map(|i| format!("s{i}")).collect();
+            for &preset in LayoutPreset::ALL {
+                let mut t = SplitNode::Leaf(leaf(&ids[0]));
+                for id in &ids[1..] {
+                    t.split_leaf(&SplitId::from(ids[0].as_str()), Axis::Horizontal, leaf(id));
+                }
+                t.apply_layout(preset);
+                assert_eq!(t.leaf_count(), n);
+                let (rects, _) = t.compute_layout(area);
+                assert_eq!(rects.len(), n);
+                for id in &ids {
+                    let sid = SplitId::from(id.as_str());
+                    assert!(
+                        rects.iter().any(|(rid, r)| rid == &sid && r.width > 0 && r.height > 0),
+                        "preset {preset:?} n={n} missing or zero-sized rect for {id}"
+                    );
+                }
+                // No two rects overlap
+                for i in 0..rects.len() {
+                    for j in (i + 1)..rects.len() {
+                        let a = rects[i].1;
+                        let b = rects[j].1;
+                        let overlap_x = a.x < b.right() && b.x < a.right();
+                        let overlap_y = a.y < b.bottom() && b.y < a.bottom();
+                        assert!(
+                            !(overlap_x && overlap_y),
+                            "preset {preset:?} n={n} overlapping rects: {a:?} vs {b:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

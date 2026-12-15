@@ -14,3 +14,4 @@ libc.workspace = true
 notify.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
+regex-automata.workspace = true

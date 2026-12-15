@@ -1,8 +1,9 @@
 use crate::overlays::{
-    filter_archived_tabs, filter_favorites, filter_key_bindings, filter_palette_entries,
-    filter_quick_items, filter_ssh_hosts, OverlayState, OverlayTrigger, PaletteAction, PromptKind,
-    QuickItem, QuickItemKind, ScrollbackSearchDir, ScrollbackState, TextInput, TextInputOutcome,
-    SETTINGS_ROW_COUNT,
+    filter_archived_tabs, filter_extracted_items, filter_favorites, filter_key_bindings,
+    filter_move_tab_windows, filter_palette_entries, filter_pane_picker_tabs,
+    filter_ssh_hosts, recent_tab_list, OverlayState, OverlayTrigger, PaletteAction,
+    PaneTransferMode, PromptKind, ScrollbackSearchDir, ScrollbackState, TextInput,
+    TextInputOutcome, SETTINGS_ROW_COUNT,
 };
 use crate::renderer::{HitRegions, SelectionOverlay, SplitGrid, TabDragOverlay};
 use crossterm::event::{
@@ -12,12 +13,13 @@ use crossterm::event::{
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use termul_core::{
-    Axis, BorderSegment, Config, Direction, NerdFontsMode, Rect, SplitId, TabBarPosition, TabId,
-    Theme, WindowId,
+    is_vim_process, Axis, BorderSegment, Config, Direction, KeyBindingList, NerdFontsMode,
+    PrefixChordsConfig, Rect, SplitId, TabBarPosition, TabId, Theme, WindowId,
 };
 use termul_proto::{
-    CharFindKind, ClientMsg, CommandAction, MouseMode, ScrollbackAction, ScrollbackMotion,
-    ScrollbackSelectionKind, SearchHit, UiSnapshot, FLAG_WIDE_CHAR_SPACER,
+    CharFindKind, ClientMsg, CommandAction, ExtractedItem, ExtractedItemKind, MouseMode,
+    ScrollbackAction, ScrollbackMotion, ScrollbackSelectionKind, SearchHit, SearchMode,
+    UiSnapshot, FLAG_WIDE_CHAR_SPACER,
 };
 
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(450);
@@ -118,6 +120,8 @@ pub enum InputOutcome {
     None,
     Send(ClientMsg),
     SendMany(Vec<ClientMsg>),
+    CopyClipboard(String),
+    OpenUrl(String),
     Detach,
     Shutdown,
     Redraw,
@@ -202,32 +206,353 @@ pub fn parse_key_combo(spec: &str) -> Option<KeyCombo> {
             if chars.next().is_some() {
                 return None;
             }
+            if c.is_ascii_uppercase() && !modifiers.is_empty() {
+                modifiers |= KeyModifiers::SHIFT;
+            }
             KeyCode::Char(c.to_ascii_lowercase())
         }
     };
     Some(KeyCombo::new(modifiers, code))
 }
 
-fn resolve_optional_combo(spec: &str, default: KeyCombo) -> Option<KeyCombo> {
-    if spec.trim().is_empty() {
-        None
+fn parse_key_combo_list(list: &KeyBindingList, defaults: &[KeyCombo]) -> Vec<KeyCombo> {
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let parsed: Vec<KeyCombo> = list
+        .as_slice()
+        .iter()
+        .filter_map(|s| parse_key_combo(s))
+        .collect();
+    if parsed.is_empty() {
+        defaults.to_vec()
     } else {
-        Some(parse_key_combo(spec).unwrap_or(default))
+        parsed
+    }
+}
+
+fn matches_any(combos: &[KeyCombo], ev: &KeyEvent) -> bool {
+    combos.iter().any(|k| k.matches(ev))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixChordKey {
+    pub modifiers: KeyModifiers,
+    pub code: KeyCode,
+    pub allow_optional_shift: bool,
+}
+
+impl PrefixChordKey {
+    pub fn matches(&self, ev: &KeyEvent) -> bool {
+        let ev_mods = effective_key_modifiers(ev);
+        if self.allow_optional_shift {
+            if (ev_mods & !KeyModifiers::SHIFT) != (self.modifiers & !KeyModifiers::SHIFT) {
+                return false;
+            }
+        } else if ev_mods != self.modifiers {
+            return false;
+        }
+        match (self.code, ev.code) {
+            (KeyCode::Char(' '), KeyCode::Null) if self.modifiers.contains(KeyModifiers::CONTROL) => {
+                true
+            }
+            (KeyCode::Char(a), KeyCode::Char(b)) => {
+                if self.modifiers.contains(KeyModifiers::CONTROL)
+                    || self.modifiers.contains(KeyModifiers::ALT)
+                    || self.modifiers.contains(KeyModifiers::SUPER)
+                {
+                    a.eq_ignore_ascii_case(&b)
+                } else if a.is_ascii_uppercase() && b.is_ascii_lowercase() && ev_mods.contains(KeyModifiers::SHIFT) {
+                    a.to_ascii_lowercase() == b
+                } else {
+                    a == b
+                }
+            }
+            (a, b) => a == b,
+        }
+    }
+}
+
+fn is_shifted_punctuation(ch: char) -> bool {
+    matches!(
+        ch,
+        '?' | '_' | '|' | '!' | '@' | '{' | '}' | '(' | ')' | '>' | '<' | '*' | ':' | '"' | '~' | '+'
+    )
+}
+
+pub fn parse_prefix_chord_key(spec: &str) -> Option<PrefixChordKey> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Single-character literal chord (e.g. "h", "H", "?", ":", "\\", "-", "_")
+    if trimmed.chars().count() == 1 {
+        let ch = trimmed.chars().next()?;
+        if ch.is_ascii_uppercase() {
+            return Some(PrefixChordKey {
+                modifiers: KeyModifiers::SHIFT,
+                code: KeyCode::Char(ch),
+                allow_optional_shift: true,
+            });
+        }
+        return Some(PrefixChordKey {
+            modifiers: KeyModifiers::NONE,
+            code: KeyCode::Char(ch),
+            allow_optional_shift: is_shifted_punctuation(ch),
+        });
+    }
+
+    let (mod_prefix, explicit_plus) = if let Some(prefix) = trimmed.strip_suffix("++") {
+        (prefix, true)
+    } else {
+        (trimmed, false)
+    };
+
+    let mut modifiers = KeyModifiers::empty();
+    let mut key_part: Option<&str> = if explicit_plus { Some("+") } else { None };
+    let mut has_mod = false;
+
+    for raw in mod_prefix.split('+') {
+        let tok = raw.trim().to_ascii_lowercase();
+        if tok.is_empty() {
+            continue;
+        }
+        match tok.as_str() {
+            "ctrl" | "control" => {
+                modifiers |= KeyModifiers::CONTROL;
+                has_mod = true;
+            }
+            "shift" => {
+                modifiers |= KeyModifiers::SHIFT;
+                has_mod = true;
+            }
+            "alt" | "opt" | "option" => {
+                modifiers |= KeyModifiers::ALT;
+                has_mod = true;
+            }
+            "cmd" | "super" | "meta" => {
+                modifiers |= KeyModifiers::SUPER;
+                has_mod = true;
+            }
+            _ => key_part = Some(raw.trim()),
+        }
+    }
+
+    let part = key_part?;
+    let mut allow_optional_shift = false;
+    let code = match part.to_ascii_lowercase().as_str() {
+        "space" => KeyCode::Char(' '),
+        "plus" => {
+            allow_optional_shift = !has_mod;
+            KeyCode::Char('+')
+        }
+        "tab" => KeyCode::Tab,
+        "enter" | "return" => KeyCode::Enter,
+        "esc" | "escape" => KeyCode::Esc,
+        "backspace" => KeyCode::Backspace,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        "pageup" | "pgup" => KeyCode::PageUp,
+        "pagedown" | "pgdn" => KeyCode::PageDown,
+        _ => {
+            let mut chars = part.chars();
+            let c = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            if c.is_ascii_uppercase() && !has_mod {
+                modifiers |= KeyModifiers::SHIFT;
+                allow_optional_shift = true;
+            } else if is_shifted_punctuation(c) && !has_mod {
+                allow_optional_shift = true;
+            }
+            KeyCode::Char(c)
+        }
+    };
+    Some(PrefixChordKey {
+        modifiers,
+        code,
+        allow_optional_shift,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixChordAction {
+    LastTab,
+    RecentTabSwitcher,
+    CommandPalette,
+    KeyBindings,
+    Search,
+    NewTab,
+    CloseSplitOrTab,
+    SplitHorizontal,
+    SplitVertical,
+    FocusLeft,
+    FocusDown,
+    FocusUp,
+    FocusRight,
+    ResizeLeft,
+    ResizeDown,
+    ResizeUp,
+    ResizeRight,
+    ToggleZoom,
+    TogglePin,
+    SaveFavorite,
+    ArchiveTab,
+    ArchiveDrawer,
+    WindowSwitcher,
+    MoveTabToWindow,
+    CreateWindow,
+    RenameWindow,
+    DeleteWindow,
+    NextWindow,
+    PrevWindow,
+    RenameTab,
+    NextTab,
+    PrevTab,
+    FocusFirstTab,
+    FocusLastTabIndex,
+    ScrollbackMode,
+    ScrollbackPageUp,
+    Detach,
+    SendPrefix,
+    NextLayout,
+    JoinPane,
+    SendPane,
+    BreakPane,
+    PathPicker,
+    CopyCwd,
+    FocusLastSplit,
+}
+
+impl PrefixChordAction {
+    pub fn is_repeatable(self) -> bool {
+        matches!(
+            self,
+            Self::FocusLeft
+                | Self::FocusDown
+                | Self::FocusUp
+                | Self::FocusRight
+                | Self::ResizeLeft
+                | Self::ResizeDown
+                | Self::ResizeUp
+                | Self::ResizeRight
+                | Self::NextLayout
+                | Self::PrevTab
+                | Self::NextTab
+                | Self::PrevWindow
+                | Self::NextWindow
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedPrefixChords {
+    custom: Vec<(PrefixChordKey, PrefixChordAction)>,
+    defaults: Vec<(PrefixChordKey, PrefixChordAction)>,
+}
+
+impl Default for ResolvedPrefixChords {
+    fn default() -> Self {
+        Self::from_config(&PrefixChordsConfig::default())
+    }
+}
+
+impl ResolvedPrefixChords {
+    pub fn from_config(chords: &PrefixChordsConfig) -> Self {
+        let def = PrefixChordsConfig::default();
+        let mut custom = Vec::new();
+        let mut defaults = Vec::new();
+
+        macro_rules! push_field {
+            ($field:ident, $action:expr) => {{
+                let is_custom = chords.$field != def.$field;
+                let dest = if is_custom { &mut custom } else { &mut defaults };
+                for spec in chords.$field.as_slice() {
+                    if let Some(k) = parse_prefix_chord_key(spec) {
+                        dest.push((k, $action));
+                    }
+                }
+            }};
+        }
+
+        push_field!(last_tab, PrefixChordAction::LastTab);
+        push_field!(quick_switcher, PrefixChordAction::RecentTabSwitcher);
+        push_field!(command_palette, PrefixChordAction::CommandPalette);
+        push_field!(key_bindings, PrefixChordAction::KeyBindings);
+        push_field!(search, PrefixChordAction::Search);
+        push_field!(new_tab, PrefixChordAction::NewTab);
+        push_field!(close_split_or_tab, PrefixChordAction::CloseSplitOrTab);
+        push_field!(split_horizontal, PrefixChordAction::SplitHorizontal);
+        push_field!(split_vertical, PrefixChordAction::SplitVertical);
+        push_field!(focus_left, PrefixChordAction::FocusLeft);
+        push_field!(focus_down, PrefixChordAction::FocusDown);
+        push_field!(focus_up, PrefixChordAction::FocusUp);
+        push_field!(focus_right, PrefixChordAction::FocusRight);
+        push_field!(resize_left, PrefixChordAction::ResizeLeft);
+        push_field!(resize_down, PrefixChordAction::ResizeDown);
+        push_field!(resize_up, PrefixChordAction::ResizeUp);
+        push_field!(resize_right, PrefixChordAction::ResizeRight);
+        push_field!(toggle_zoom, PrefixChordAction::ToggleZoom);
+        push_field!(toggle_pin, PrefixChordAction::TogglePin);
+        push_field!(save_favorite, PrefixChordAction::SaveFavorite);
+        push_field!(archive_tab, PrefixChordAction::ArchiveTab);
+        push_field!(archive_drawer, PrefixChordAction::ArchiveDrawer);
+        push_field!(window_switcher, PrefixChordAction::WindowSwitcher);
+        push_field!(move_tab_to_window, PrefixChordAction::MoveTabToWindow);
+        push_field!(create_window, PrefixChordAction::CreateWindow);
+        push_field!(rename_window, PrefixChordAction::RenameWindow);
+        push_field!(delete_window, PrefixChordAction::DeleteWindow);
+        push_field!(next_window, PrefixChordAction::NextWindow);
+        push_field!(prev_window, PrefixChordAction::PrevWindow);
+        push_field!(rename_tab, PrefixChordAction::RenameTab);
+        push_field!(next_tab, PrefixChordAction::NextTab);
+        push_field!(prev_tab, PrefixChordAction::PrevTab);
+        push_field!(focus_first_tab, PrefixChordAction::FocusFirstTab);
+        push_field!(focus_last_tab_index, PrefixChordAction::FocusLastTabIndex);
+        push_field!(scrollback_mode, PrefixChordAction::ScrollbackMode);
+        push_field!(scrollback_page_up, PrefixChordAction::ScrollbackPageUp);
+        push_field!(detach, PrefixChordAction::Detach);
+        push_field!(send_prefix, PrefixChordAction::SendPrefix);
+        push_field!(next_layout, PrefixChordAction::NextLayout);
+        push_field!(join_pane, PrefixChordAction::JoinPane);
+        push_field!(send_pane, PrefixChordAction::SendPane);
+        push_field!(break_pane, PrefixChordAction::BreakPane);
+        push_field!(path_picker, PrefixChordAction::PathPicker);
+        push_field!(copy_cwd, PrefixChordAction::CopyCwd);
+        push_field!(focus_last_split, PrefixChordAction::FocusLastSplit);
+
+        Self { custom, defaults }
+    }
+
+    pub fn resolve(&self, ev: &KeyEvent) -> Option<PrefixChordAction> {
+        if let Some((_, act)) = self.custom.iter().find(|(k, _)| k.matches(ev)) {
+            return Some(*act);
+        }
+        self.defaults
+            .iter()
+            .find(|(k, _)| k.matches(ev))
+            .map(|(_, act)| *act)
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct ResolvedKeys {
-    pub prefix: KeyCombo,
-    pub quick_switcher: KeyCombo,
-    pub command_palette: KeyCombo,
-    pub search: KeyCombo,
-    pub prev_tab: Option<KeyCombo>,
-    pub next_tab: Option<KeyCombo>,
-    pub prev_window: Option<KeyCombo>,
-    pub next_window: Option<KeyCombo>,
-    pub last_window: Option<KeyCombo>,
-    pub settings: Option<KeyCombo>,
+    pub prefix: Vec<KeyCombo>,
+    pub quick_switcher: Vec<KeyCombo>,
+    pub command_palette: Vec<KeyCombo>,
+    pub search: Vec<KeyCombo>,
+    pub new_tab: Vec<KeyCombo>,
+    pub prev_tab: Vec<KeyCombo>,
+    pub next_tab: Vec<KeyCombo>,
+    pub prev_window: Vec<KeyCombo>,
+    pub next_window: Vec<KeyCombo>,
+    pub last_window: Vec<KeyCombo>,
+    pub settings: Vec<KeyCombo>,
+    pub prefix_chords: ResolvedPrefixChords,
 }
 
 impl Default for ResolvedKeys {
@@ -239,49 +564,76 @@ impl Default for ResolvedKeys {
 impl ResolvedKeys {
     pub fn from_config(config: &Config) -> Self {
         Self {
-            prefix: parse_key_combo(&config.keys.prefix)
-                .unwrap_or_else(|| KeyCombo::new(KeyModifiers::CONTROL, KeyCode::Char(' '))),
-            quick_switcher: parse_key_combo(&config.keys.quick_switcher)
-                .unwrap_or_else(|| KeyCombo::new(KeyModifiers::SUPER, KeyCode::Char('p'))),
-            command_palette: parse_key_combo(&config.keys.command_palette).unwrap_or_else(|| {
-                KeyCombo::new(KeyModifiers::SUPER | KeyModifiers::SHIFT, KeyCode::Char('p'))
-            }),
-            search: parse_key_combo(&config.keys.search)
-                .unwrap_or_else(|| KeyCombo::new(KeyModifiers::SUPER, KeyCode::Char('f'))),
-            prev_tab: resolve_optional_combo(
+            prefix: parse_key_combo_list(
+                &config.keys.prefix,
+                &[KeyCombo::new(KeyModifiers::CONTROL, KeyCode::Char(' '))],
+            ),
+            quick_switcher: parse_key_combo_list(
+                &config.keys.quick_switcher,
+                &[
+                    KeyCombo::new(KeyModifiers::SUPER, KeyCode::Char('p')),
+                    KeyCombo::new(KeyModifiers::CONTROL, KeyCode::Tab),
+                ],
+            ),
+            command_palette: parse_key_combo_list(
+                &config.keys.command_palette,
+                &[KeyCombo::new(
+                    KeyModifiers::SUPER | KeyModifiers::SHIFT,
+                    KeyCode::Char('p'),
+                )],
+            ),
+            search: parse_key_combo_list(
+                &config.keys.search,
+                &[KeyCombo::new(KeyModifiers::SUPER, KeyCode::Char('f'))],
+            ),
+            new_tab: parse_key_combo_list(
+                &config.keys.new_tab,
+                &[KeyCombo::new(KeyModifiers::SUPER, KeyCode::Char('t'))],
+            ),
+            prev_tab: parse_key_combo_list(
                 &config.keys.prev_tab,
-                KeyCombo::new(KeyModifiers::SHIFT, KeyCode::Left),
+                &[KeyCombo::new(KeyModifiers::SHIFT, KeyCode::Left)],
             ),
-            next_tab: resolve_optional_combo(
+            next_tab: parse_key_combo_list(
                 &config.keys.next_tab,
-                KeyCombo::new(KeyModifiers::SHIFT, KeyCode::Right),
+                &[KeyCombo::new(KeyModifiers::SHIFT, KeyCode::Right)],
             ),
-            prev_window: resolve_optional_combo(
+            prev_window: parse_key_combo_list(
                 &config.keys.prev_window,
-                KeyCombo::new(KeyModifiers::CONTROL | KeyModifiers::SHIFT, KeyCode::Left),
+                &[KeyCombo::new(
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                    KeyCode::Left,
+                )],
             ),
-            next_window: resolve_optional_combo(
+            next_window: parse_key_combo_list(
                 &config.keys.next_window,
-                KeyCombo::new(KeyModifiers::CONTROL | KeyModifiers::SHIFT, KeyCode::Right),
+                &[KeyCombo::new(
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                    KeyCode::Right,
+                )],
             ),
-            last_window: resolve_optional_combo(
+            last_window: parse_key_combo_list(
                 &config.keys.last_window,
-                KeyCombo::new(KeyModifiers::ALT, KeyCode::Tab),
+                &[KeyCombo::new(KeyModifiers::ALT, KeyCode::Tab)],
             ),
-            settings: resolve_optional_combo(
+            settings: parse_key_combo_list(
                 &config.keys.settings,
-                KeyCombo::new(KeyModifiers::SUPER, KeyCode::Char(',')),
+                &[KeyCombo::new(KeyModifiers::SUPER, KeyCode::Char(','))],
             ),
+            prefix_chords: ResolvedPrefixChords::from_config(&config.keys.prefix_chords),
         }
     }
 }
 
 pub struct InputController {
     pub prefix_active: bool,
+    pub prefix_repeat_until: Option<Instant>,
     pub overlay: OverlayState,
     pub mouse: MouseDragState,
     pub keys: ResolvedKeys,
     pub config: Config,
+    quick_switcher_cycle_mods: Option<KeyModifiers>,
+    quick_switcher_poll_at: Option<Instant>,
 }
 
 impl Default for InputController {
@@ -290,10 +642,13 @@ impl Default for InputController {
         let keys = ResolvedKeys::from_config(&config);
         Self {
             prefix_active: false,
+            prefix_repeat_until: None,
             overlay: OverlayState::None,
             mouse: MouseDragState::default(),
             keys,
             config,
+            quick_switcher_cycle_mods: None,
+            quick_switcher_poll_at: None,
         }
     }
 }
@@ -304,9 +659,157 @@ impl InputController {
         self.keys = ResolvedKeys::from_config(config);
     }
 
+    pub fn is_repeat_active(&self) -> bool {
+        self.prefix_repeat_until
+            .is_some_and(|deadline| Instant::now() < deadline)
+    }
+
+    pub fn next_prefix_repeat_at(&self) -> Option<Instant> {
+        self.prefix_repeat_until
+    }
+
+    pub fn poll_prefix_repeat_at(&mut self, now: Instant) -> bool {
+        if let Some(deadline) = self.prefix_repeat_until {
+            if now >= deadline {
+                self.prefix_repeat_until = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn clear_quick_switcher_hold_state(&mut self) {
+        self.quick_switcher_cycle_mods = None;
+        self.quick_switcher_poll_at = None;
+    }
+
+    pub fn next_quick_switcher_poll_at(&self) -> Option<Instant> {
+        self.quick_switcher_poll_at
+    }
+
+    pub fn poll_quick_switcher_hold_release_at(
+        &mut self,
+        snap: Option<&UiSnapshot>,
+        now: Instant,
+    ) -> InputOutcome {
+        self.poll_quick_switcher_hold_release_with(
+            snap,
+            now,
+            crate::terminal::query_os_modifier_state(),
+        )
+    }
+
+    pub fn poll_quick_switcher_hold_release_with(
+        &mut self,
+        snap: Option<&UiSnapshot>,
+        now: Instant,
+        os_mods: Option<KeyModifiers>,
+    ) -> InputOutcome {
+        if !matches!(
+            self.overlay,
+            OverlayState::RecentTabSwitcher {
+                hold_cycling: true,
+                ..
+            }
+        ) {
+            self.quick_switcher_poll_at = None;
+            return InputOutcome::None;
+        }
+        if let (Some(cm), Some(held)) = (self.quick_switcher_cycle_mods, os_mods) {
+            if !held.contains(cm) {
+                return self.commit_recent_tab_switcher(snap);
+            }
+            self.quick_switcher_poll_at = Some(now + Duration::from_millis(16));
+            return InputOutcome::None;
+        }
+        self.quick_switcher_poll_at = None;
+        InputOutcome::None
+    }
+
+    pub fn on_focus_lost(&mut self) {
+        self.stop_drag_scroll();
+        self.clear_quick_switcher_hold_state();
+        if let OverlayState::RecentTabSwitcher {
+            ref mut hold_cycling,
+            ..
+        } = self.overlay
+        {
+            *hold_cycling = false;
+        }
+    }
+
+    fn commit_recent_tab_switcher(&mut self, snap: Option<&UiSnapshot>) -> InputOutcome {
+        self.clear_quick_switcher_hold_state();
+        if let OverlayState::RecentTabSwitcher { selected, .. } =
+            std::mem::replace(&mut self.overlay, OverlayState::None)
+        {
+            if let Some(s) = snap {
+                let tabs = recent_tab_list(s);
+                if !tabs.is_empty() {
+                    let idx = selected.min(tabs.len() - 1);
+                    return InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(
+                        tabs[idx].id.clone(),
+                    )));
+                }
+            }
+            return InputOutcome::Redraw;
+        }
+        InputOutcome::None
+    }
+
+    fn initial_recent_tab_index(snap: Option<&UiSnapshot>, forward: bool) -> usize {
+        let len = snap.map_or(0, |s| recent_tab_list(s).len());
+        if len <= 1 {
+            0
+        } else if forward {
+            1
+        } else {
+            len - 1
+        }
+    }
+
+    fn open_recent_tab_switcher_from_shortcut(
+        &mut self,
+        matched_combo: &KeyCombo,
+        forward: bool,
+        snap: Option<&UiSnapshot>,
+        now: Instant,
+        os_mods: Option<KeyModifiers>,
+    ) -> InputOutcome {
+        self.prefix_active = false;
+        self.prefix_repeat_until = None;
+        let cycle_mods = matched_combo.modifiers & !KeyModifiers::SHIFT;
+        let immediate_hold = matched_combo.code == KeyCode::Tab && !cycle_mods.is_empty();
+        let selected = if immediate_hold {
+            Self::initial_recent_tab_index(snap, forward)
+        } else {
+            let len = snap.map_or(0, |s| recent_tab_list(s).len());
+            if forward || len == 0 { 0 } else { len - 1 }
+        };
+        self.set_overlay(OverlayState::RecentTabSwitcher {
+            selected,
+            hold_cycling: immediate_hold,
+        });
+        if !cycle_mods.is_empty() {
+            self.quick_switcher_cycle_mods = Some(cycle_mods);
+            if immediate_hold {
+                if let Some(held) = os_mods {
+                    if held.contains(cycle_mods) {
+                        self.quick_switcher_poll_at = Some(now + Duration::from_millis(16));
+                    } else {
+                        return self.commit_recent_tab_switcher(snap);
+                    }
+                }
+            }
+        }
+        InputOutcome::Redraw
+    }
+
     fn set_overlay(&mut self, overlay: OverlayState) {
+        self.clear_quick_switcher_hold_state();
         if overlay.is_open() {
             self.mouse.clear();
+            self.prefix_repeat_until = None;
         }
         self.overlay = overlay;
     }
@@ -342,6 +845,7 @@ impl InputController {
         &mut self,
         split_id: SplitId,
         matches: Vec<SearchHit>,
+        error: Option<String>,
         grid: Option<&SplitGrid>,
     ) -> InputOutcome {
         match &mut self.overlay {
@@ -349,15 +853,18 @@ impl InputController {
                 split_id: ref cur_sid,
                 matches: ref mut cur_matches,
                 ref mut selected,
+                error: ref mut cur_err,
                 ..
             } => {
                 if cur_sid == &split_id {
                     *selected = matches.len().saturating_sub(1);
                     *cur_matches = matches;
+                    *cur_err = error;
                 }
                 InputOutcome::Redraw
             }
             OverlayState::Scrollback(ref mut sb) if sb.split_id == split_id => {
+                sb.search_error = error;
                 if sb.search_origin.is_none() {
                     sb.search_origin = grid.map(|g| {
                         (
@@ -398,6 +905,29 @@ impl InputController {
         }
     }
 
+    pub fn handle_extracted_items(
+        &mut self,
+        split_id: SplitId,
+        items: Vec<ExtractedItem>,
+    ) -> InputOutcome {
+        if let OverlayState::PathPicker {
+            split_id: ref cur_sid,
+            items: ref mut cur_items,
+            ref mut selected,
+            ref mut loading,
+            ..
+        } = self.overlay
+        {
+            if cur_sid == &split_id {
+                *cur_items = items;
+                *selected = 0;
+                *loading = false;
+                return InputOutcome::Redraw;
+            }
+        }
+        InputOutcome::None
+    }
+
     pub fn handle_paste(&mut self, text: String, snap: Option<&UiSnapshot>) -> InputOutcome {
         if self.overlay.is_open() {
             let clean: String = text
@@ -413,12 +943,14 @@ impl InputController {
                     input.insert_str(&clean);
                     return InputOutcome::Redraw;
                 }
-                OverlayState::QuickSwitcher { query, selected, .. }
-                | OverlayState::SshPicker { query, selected }
+                OverlayState::SshPicker { query, selected }
                 | OverlayState::FavoriteManager { query, selected }
                 | OverlayState::CommandPalette { query, selected }
                 | OverlayState::ArchiveDrawer { query, selected }
                 | OverlayState::WindowSwitcher { query, selected }
+                | OverlayState::MoveTabPicker { query, selected }
+                | OverlayState::PanePicker { query, selected, .. }
+                | OverlayState::PathPicker { query, selected, .. }
                 | OverlayState::KeyBindings { query, selected } => {
                     query.insert_str(&clean);
                     *selected = 0;
@@ -427,28 +959,35 @@ impl InputController {
                 OverlayState::ScrollbackSearch {
                     split_id,
                     query,
+                    mode,
                     selected,
+                    error,
                     ..
                 } => {
                     query.insert_str(&clean);
                     *selected = 0;
+                    *error = None;
                     return InputOutcome::Send(ClientMsg::SearchScrollback {
                         split_id: split_id.clone(),
                         query: query.text.clone(),
+                        mode: *mode,
                     });
                 }
                 OverlayState::Scrollback(sb) => {
                     if sb.search_input_active {
                         sb.search_query.insert_str(&clean);
                         sb.search_selected = None;
+                        sb.search_error = None;
                         return InputOutcome::Send(ClientMsg::SearchScrollback {
                             split_id: sb.split_id.clone(),
                             query: sb.search_query.text.clone(),
+                            mode: sb.search_mode,
                         });
                     }
                     return InputOutcome::None;
                 }
                 OverlayState::None
+                | OverlayState::RecentTabSwitcher { .. }
                 | OverlayState::Settings { .. }
                 | OverlayState::PinnedCloseConfirm
                 | OverlayState::DeleteWindowConfirm { .. } => {
@@ -469,68 +1008,130 @@ impl InputController {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, snap: Option<&UiSnapshot>) -> InputOutcome {
+        self.handle_key_at(key, snap, Instant::now())
+    }
+
+    pub fn handle_key_at(
+        &mut self,
+        key: KeyEvent,
+        snap: Option<&UiSnapshot>,
+        now: Instant,
+    ) -> InputOutcome {
+        self.handle_key_at_with_os_mods(
+            key,
+            snap,
+            now,
+            crate::terminal::query_os_modifier_state(),
+        )
+    }
+
+    pub fn handle_key_at_with_os_mods(
+        &mut self,
+        key: KeyEvent,
+        snap: Option<&UiSnapshot>,
+        now: Instant,
+        os_mods: Option<KeyModifiers>,
+    ) -> InputOutcome {
         if key.kind == KeyEventKind::Release {
             if matches!(
                 self.overlay,
-                OverlayState::QuickSwitcher {
-                    cmd_hold_cycling: true,
+                OverlayState::RecentTabSwitcher {
+                    hold_cycling: true,
                     ..
                 }
             ) && self.is_quick_switcher_hold_release(&key)
             {
-                if let OverlayState::QuickSwitcher {
-                    query,
-                    selected,
-                    cmd_hold_cycling: true,
-                } = std::mem::replace(&mut self.overlay, OverlayState::None)
-                {
-                    if let Some(s) = snap {
-                        let items = filter_quick_items(s, query.as_str());
-                        if !items.is_empty() {
-                            let idx = selected.min(items.len() - 1);
-                            return activate_quick_item(&items[idx]);
-                        }
-                    }
-                    return InputOutcome::Redraw;
-                }
+                return self.commit_recent_tab_switcher(snap);
             }
             return InputOutcome::None;
         }
         if matches!(key.code, KeyCode::Modifier(_)) {
+            // crossterm 0.28 can report Kitty modifier release events without `:3` as Press;
+            // commit when modifier Press (not Repeat) arrives during active hold cycling.
+            if key.kind == KeyEventKind::Press
+                && matches!(
+                    self.overlay,
+                    OverlayState::RecentTabSwitcher {
+                        hold_cycling: true,
+                        ..
+                    }
+                )
+                && self.is_quick_switcher_modifier_key(&key)
+            {
+                return self.commit_recent_tab_switcher(snap);
+            }
             return InputOutcome::None;
         }
         self.mouse.selecting = None;
 
         // 1. If an overlay is open, route keys to it.
         if self.overlay.is_open() {
-            return self.handle_overlay_key(key, snap);
+            self.prefix_repeat_until = None;
+            return self.handle_overlay_key_at(key, snap, now, os_mods);
+        }
+
+        // 1b. Active repeatable prefix window (when not waiting on a fresh prefix press).
+        if !self.prefix_active {
+            if let Some(deadline) = self.prefix_repeat_until {
+                if now >= deadline {
+                    self.prefix_repeat_until = None;
+                } else if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+                    self.prefix_repeat_until = None;
+                    return InputOutcome::Redraw;
+                } else if let Some(action) = self
+                    .keys
+                    .prefix_chords
+                    .resolve(&key)
+                    .filter(|a| a.is_repeatable())
+                {
+                    return self.execute_prefix_action(action, key, snap, now);
+                } else {
+                    self.prefix_repeat_until = None;
+                }
+            }
         }
 
         // 2. Direct configured shortcuts (CSI u / Super / custom combos).
-        if self.keys.settings.as_ref().is_some_and(|k| k.matches(&key)) {
+        if matches_any(&self.keys.settings, &key) {
             self.prefix_active = false;
+            self.prefix_repeat_until = None;
             self.set_overlay(OverlayState::Settings { selected: 0 });
             return InputOutcome::Redraw;
         }
-        if self.keys.command_palette.matches(&key) {
+        if matches_any(&self.keys.command_palette, &key) {
             self.prefix_active = false;
+            self.prefix_repeat_until = None;
             self.set_overlay(OverlayState::CommandPalette {
                 query: TextInput::default(),
                 selected: 0,
             });
             return InputOutcome::Redraw;
         }
-        if self.keys.quick_switcher.matches(&key) {
-            self.prefix_active = false;
-            self.set_overlay(OverlayState::QuickSwitcher {
-                query: TextInput::default(),
-                selected: 0,
-                cmd_hold_cycling: false,
+        let matched_open = self
+            .keys
+            .quick_switcher
+            .iter()
+            .find(|k| k.matches(&key))
+            .map(|k| (k.clone(), true))
+            .or_else(|| {
+                self.keys
+                    .quick_switcher
+                    .iter()
+                    .find(|k| combo_matches_backward(k, &key, false))
+                    .map(|k| (k.clone(), false))
             });
-            return InputOutcome::Redraw;
+        if let Some((matched_combo, forward)) = matched_open {
+            return self.open_recent_tab_switcher_from_shortcut(
+                &matched_combo,
+                forward,
+                snap,
+                now,
+                os_mods,
+            );
         }
-        if self.keys.search.matches(&key) {
+        if matches_any(&self.keys.search, &key) {
             self.prefix_active = false;
+            self.prefix_repeat_until = None;
             if let Some(sid) = snap
                 .filter(|s| !s.tabs.is_empty() && !s.focused_split.as_str().is_empty())
                 .map(|s| s.focused_split.clone())
@@ -538,36 +1139,44 @@ impl InputController {
                 self.set_overlay(OverlayState::ScrollbackSearch {
                     split_id: sid,
                     query: TextInput::default(),
+                    mode: SearchMode::Plain,
                     matches: Vec::new(),
                     selected: 0,
+                    error: None,
                 });
                 return InputOutcome::Redraw;
             }
         }
-        if self.keys.prev_window.as_ref().is_some_and(|k| k.matches(&key)) {
+        if matches_any(&self.keys.prev_window, &key) {
             self.prefix_active = false;
+            self.prefix_repeat_until = None;
             return focus_relative_window(snap, -1);
         }
-        if self.keys.next_window.as_ref().is_some_and(|k| k.matches(&key)) {
+        if matches_any(&self.keys.next_window, &key) {
             self.prefix_active = false;
+            self.prefix_repeat_until = None;
             return focus_relative_window(snap, 1);
         }
-        if self.keys.prev_tab.as_ref().is_some_and(|k| k.matches(&key)) {
+        if matches_any(&self.keys.prev_tab, &key) {
             self.prefix_active = false;
+            self.prefix_repeat_until = None;
             return focus_relative_tab(snap, -1);
         }
-        if self.keys.next_tab.as_ref().is_some_and(|k| k.matches(&key)) {
+        if matches_any(&self.keys.next_tab, &key) {
             self.prefix_active = false;
+            self.prefix_repeat_until = None;
             return focus_relative_tab(snap, 1);
         }
-        if self.keys.last_window.as_ref().is_some_and(|k| k.matches(&key)) {
+        if matches_any(&self.keys.last_window, &key) {
             self.prefix_active = false;
+            self.prefix_repeat_until = None;
             return InputOutcome::Send(ClientMsg::Action(CommandAction::SwitchLastWindow));
         }
 
-        // 3. Universal prefix chord (default Ctrl+Space) — checked before hardcoded Cmd+T
+        // 3. Universal prefix chord (default Ctrl+Space) — checked before `new_tab`
         // so custom `prefix = "cmd+t"` is never shadowed.
-        if self.keys.prefix.matches(&key) {
+        if matches_any(&self.keys.prefix, &key) {
+            self.prefix_repeat_until = None;
             if self.prefix_active {
                 self.prefix_active = false;
                 if let Some(sid) = snap
@@ -589,17 +1198,40 @@ impl InputController {
 
         if self.prefix_active {
             self.prefix_active = false;
-            return self.handle_prefix_chord(key, snap);
+            return self.handle_prefix_chord_at(key, snap, now);
         }
 
-        // Default Cmd+T new tab shortcut (after configured keys & prefix).
-        if effective_key_modifiers(&key) == KeyModifiers::SUPER
-            && matches!(key.code, KeyCode::Char('t' | 'T'))
-        {
+        // Configured new tab shortcut (default Cmd+T, after configured keys & prefix).
+        if matches_any(&self.keys.new_tab, &key) {
             return InputOutcome::Send(ClientMsg::Action(CommandAction::NewTab {
                 title: None,
                 cmd: None,
             }));
+        }
+
+        // 3b. Opt-in Vim-tmux-navigator (Ctrl+h/j/k/l and Ctrl+\ pass through to Vim/Neovim).
+        if self.config.vim_navigator && effective_key_modifiers(&key) == KeyModifiers::CONTROL {
+            let nav_action = match key.code {
+                KeyCode::Char('h' | 'H') => Some(CommandAction::FocusDirection(Direction::Left)),
+                KeyCode::Char('j' | 'J') => Some(CommandAction::FocusDirection(Direction::Down)),
+                KeyCode::Char('k' | 'K') => Some(CommandAction::FocusDirection(Direction::Up)),
+                KeyCode::Char('l' | 'L') => Some(CommandAction::FocusDirection(Direction::Right)),
+                KeyCode::Char('\\') => Some(CommandAction::FocusLastSplit),
+                _ => None,
+            };
+            if let Some(action) = nav_action {
+                if let Some(s) = snap {
+                    let multi_split = s.splits.len() > 1;
+                    let focused_is_vim = s
+                        .splits
+                        .iter()
+                        .find(|sp| sp.focused)
+                        .is_some_and(|sp| is_vim_process(&sp.process_name));
+                    if multi_split && !focused_is_vim {
+                        return InputOutcome::Send(ClientMsg::Action(action));
+                    }
+                }
+            }
         }
 
         // 4. Post-reboot SSH reconnect prompt (`Enter` triggers reconnect).
@@ -631,172 +1263,192 @@ impl InputController {
         InputOutcome::None
     }
 
-    fn is_quick_switcher_hold_release(&self, key: &KeyEvent) -> bool {
-        let cycle_mods = self.keys.quick_switcher.modifiers & !KeyModifiers::SHIFT;
-        if cycle_mods.is_empty() {
-            return false;
+    fn is_quick_switcher_modifier_key(&self, key: &KeyEvent) -> bool {
+        if let Some(cm) = self.quick_switcher_cycle_mods {
+            return matches_cycle_modifier_key(key.code, cm);
         }
-        if matches_cycle_modifier_key(key.code, cycle_mods) {
-            return true;
-        }
-        let code_matches = match (self.keys.quick_switcher.code, key.code) {
-            (KeyCode::Char(a), KeyCode::Char(b)) => a.eq_ignore_ascii_case(&b),
-            (a, b) => a == b,
-        };
-        code_matches && !effective_key_modifiers(key).intersects(cycle_mods)
+        self.keys.quick_switcher.iter().any(|combo| {
+            let cm = combo.modifiers & !KeyModifiers::SHIFT;
+            !cm.is_empty() && matches_cycle_modifier_key(key.code, cm)
+        })
     }
 
-    fn handle_prefix_chord(&mut self, key: KeyEvent, snap: Option<&UiSnapshot>) -> InputOutcome {
-        match key.code {
-            KeyCode::Tab => InputOutcome::Send(ClientMsg::Action(CommandAction::FocusLastTab)),
-            KeyCode::Char('p') => {
-                self.set_overlay(OverlayState::QuickSwitcher {
-                    query: TextInput::default(),
-                    selected: 0,
-                    cmd_hold_cycling: false,
-                });
-                InputOutcome::Redraw
-            }
-            KeyCode::Char(':') | KeyCode::Char(' ') => {
-                self.set_overlay(OverlayState::CommandPalette {
-                    query: TextInput::default(),
-                    selected: 0,
-                });
-                InputOutcome::Redraw
-            }
-            KeyCode::Char('?') => self.open_trigger(OverlayTrigger::KeyBindings, snap),
-            KeyCode::Char('/') => {
-                if let Some(sid) = snap
-                    .filter(|s| !s.tabs.is_empty() && !s.focused_split.as_str().is_empty())
-                    .map(|s| s.focused_split.clone())
-                {
-                    self.set_overlay(OverlayState::ScrollbackSearch {
-                        split_id: sid,
-                        query: TextInput::default(),
-                        matches: Vec::new(),
-                        selected: 0,
-                    });
-                }
-                InputOutcome::Redraw
-            }
-            KeyCode::Char('c') => InputOutcome::Send(ClientMsg::Action(CommandAction::NewTab {
-                title: None,
-                cmd: None,
-            })),
-            KeyCode::Char('x') => self.trigger_close_with_guard(snap),
-            KeyCode::Char('\\') | KeyCode::Char('v') => {
-                InputOutcome::Send(ClientMsg::Action(CommandAction::Split(Axis::Horizontal)))
-            }
-            KeyCode::Char('-') | KeyCode::Char('s') => {
-                InputOutcome::Send(ClientMsg::Action(CommandAction::Split(Axis::Vertical)))
-            }
-            KeyCode::Char('h') | KeyCode::Left => InputOutcome::Send(ClientMsg::Action(
-                CommandAction::FocusDirection(Direction::Left),
-            )),
-            KeyCode::Char('j') | KeyCode::Down => InputOutcome::Send(ClientMsg::Action(
-                CommandAction::FocusDirection(Direction::Down),
-            )),
-            KeyCode::Char('k') | KeyCode::Up => InputOutcome::Send(ClientMsg::Action(
-                CommandAction::FocusDirection(Direction::Up),
-            )),
-            KeyCode::Char('l') | KeyCode::Right => InputOutcome::Send(ClientMsg::Action(
-                CommandAction::FocusDirection(Direction::Right),
-            )),
-            KeyCode::Char('H') => InputOutcome::Send(ClientMsg::Action(
-                CommandAction::ResizeSplit {
-                    dir: Direction::Left,
-                    delta: 0.05,
-                },
-            )),
-            KeyCode::Char('J') => InputOutcome::Send(ClientMsg::Action(
-                CommandAction::ResizeSplit {
-                    dir: Direction::Down,
-                    delta: 0.05,
-                },
-            )),
-            KeyCode::Char('K') => InputOutcome::Send(ClientMsg::Action(
-                CommandAction::ResizeSplit {
-                    dir: Direction::Up,
-                    delta: 0.05,
-                },
-            )),
-            KeyCode::Char('L') => InputOutcome::Send(ClientMsg::Action(
-                CommandAction::ResizeSplit {
-                    dir: Direction::Right,
-                    delta: 0.05,
-                },
-            )),
-            KeyCode::Char('z') => InputOutcome::Send(ClientMsg::Action(CommandAction::ToggleZoom)),
-            KeyCode::Char('i') => {
-                InputOutcome::Send(ClientMsg::Action(CommandAction::TogglePin(None)))
-            }
-            KeyCode::Char('*') => {
-                if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.active_tab.as_str().is_empty()) {
-                    self.set_overlay(OverlayState::TextPrompt {
-                        kind: PromptKind::SaveFavorite(s.active_tab.clone()),
-                        input: TextInput::default(),
-                    });
-                }
-                InputOutcome::Redraw
-            }
-            KeyCode::Char('a') => {
-                InputOutcome::Send(ClientMsg::Action(CommandAction::ArchiveTab(None)))
-            }
-            KeyCode::Char('A') => {
-                self.set_overlay(OverlayState::ArchiveDrawer {
-                    query: TextInput::default(),
-                    selected: 0,
-                });
-                InputOutcome::Redraw
-            }
-            KeyCode::Char('w') => {
-                self.set_overlay(OverlayState::WindowSwitcher {
-                    query: TextInput::default(),
-                    selected: 0,
-                });
-                InputOutcome::Redraw
-            }
-            KeyCode::Char('W') => {
-                self.set_overlay(OverlayState::TextPrompt {
-                    kind: PromptKind::CreateWindow,
-                    input: TextInput::default(),
-                });
-                InputOutcome::Redraw
-            }
-            KeyCode::Char('R') => {
-                if let Some(win) = snap.and_then(|s| s.windows.iter().find(|w| w.is_current)) {
-                    self.set_overlay(OverlayState::TextPrompt {
-                        kind: PromptKind::RenameWindow {
-                            id: win.id.clone(),
-                            current_name: win.name.clone(),
-                        },
-                        input: TextInput::new(win.name.clone()),
-                    });
-                }
-                InputOutcome::Redraw
-            }
-            KeyCode::Char('X') => self.trigger_delete_current_window(snap),
-            KeyCode::Char(')') => focus_relative_window(snap, 1),
-            KeyCode::Char('(') => focus_relative_window(snap, -1),
-            KeyCode::Char('r') => {
-                if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.active_tab.as_str().is_empty()) {
-                    self.set_overlay(OverlayState::TextPrompt {
-                        kind: PromptKind::RenameTab(s.active_tab.clone()),
-                        input: TextInput::default(),
-                    });
-                }
-                InputOutcome::Redraw
-            }
-            KeyCode::Char(c @ '1'..='9') => {
+    fn is_quick_switcher_hold_release(&self, key: &KeyEvent) -> bool {
+        let cycle_mods = self.quick_switcher_cycle_mods.or_else(|| {
+            self.keys
+                .quick_switcher
+                .iter()
+                .map(|c| c.modifiers & !KeyModifiers::SHIFT)
+                .find(|m| !m.is_empty())
+        });
+        let Some(cm) = cycle_mods else {
+            return false;
+        };
+        if self.is_quick_switcher_modifier_key(key) {
+            return true;
+        }
+        self.keys.quick_switcher.iter().any(|combo| {
+            let code_matches = match (combo.code, key.code) {
+                (KeyCode::Char(a), KeyCode::Char(b)) => a.eq_ignore_ascii_case(&b),
+                (KeyCode::Tab, KeyCode::BackTab) => true,
+                (a, b) => a == b,
+            };
+            code_matches && !effective_key_modifiers(key).intersects(cm)
+        })
+    }
+
+    fn handle_prefix_chord_at(
+        &mut self,
+        key: KeyEvent,
+        snap: Option<&UiSnapshot>,
+        now: Instant,
+    ) -> InputOutcome {
+        if let Some(action) = self.keys.prefix_chords.resolve(&key) {
+            return self.execute_prefix_action(action, key, snap, now);
+        }
+        if matches!(key.code, KeyCode::Char('1'..='9'))
+            && effective_key_modifiers(&key) == KeyModifiers::NONE
+        {
+            if let KeyCode::Char(c) = key.code {
                 let idx = (c as usize) - ('1' as usize);
                 if let Some(tab) = snap.and_then(|s| s.tabs.get(idx)) {
                     return InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(
                         tab.id.clone(),
                     )));
                 }
+            }
+        }
+        InputOutcome::Redraw
+    }
+
+    fn execute_prefix_action(
+        &mut self,
+        action: PrefixChordAction,
+        key: KeyEvent,
+        snap: Option<&UiSnapshot>,
+        now: Instant,
+    ) -> InputOutcome {
+        if action.is_repeatable() && self.config.repeat_timeout_ms > 0 {
+            self.prefix_repeat_until =
+                Some(now + Duration::from_millis(self.config.repeat_timeout_ms));
+        } else {
+            self.prefix_repeat_until = None;
+        }
+
+        match action {
+            PrefixChordAction::LastTab => {
+                InputOutcome::Send(ClientMsg::Action(CommandAction::FocusLastTab))
+            }
+            PrefixChordAction::RecentTabSwitcher => {
+                let selected = Self::initial_recent_tab_index(snap, true);
+                self.set_overlay(OverlayState::RecentTabSwitcher {
+                    selected,
+                    hold_cycling: false,
+                });
                 InputOutcome::Redraw
             }
-            KeyCode::Char('0') => {
+            PrefixChordAction::CommandPalette => {
+                self.set_overlay(OverlayState::CommandPalette {
+                    query: TextInput::default(),
+                    selected: 0,
+                });
+                InputOutcome::Redraw
+            }
+            PrefixChordAction::KeyBindings => self.open_trigger(OverlayTrigger::KeyBindings, snap),
+            PrefixChordAction::Search => self.open_trigger(OverlayTrigger::ScrollbackSearch, snap),
+            PrefixChordAction::NewTab => {
+                InputOutcome::Send(ClientMsg::Action(CommandAction::NewTab {
+                    title: None,
+                    cmd: None,
+                }))
+            }
+            PrefixChordAction::CloseSplitOrTab => self.trigger_close_with_guard(snap),
+            PrefixChordAction::SplitHorizontal => {
+                InputOutcome::Send(ClientMsg::Action(CommandAction::Split(Axis::Horizontal)))
+            }
+            PrefixChordAction::SplitVertical => {
+                InputOutcome::Send(ClientMsg::Action(CommandAction::Split(Axis::Vertical)))
+            }
+            PrefixChordAction::FocusLeft => InputOutcome::Send(ClientMsg::Action(
+                CommandAction::FocusDirection(Direction::Left),
+            )),
+            PrefixChordAction::FocusDown => InputOutcome::Send(ClientMsg::Action(
+                CommandAction::FocusDirection(Direction::Down),
+            )),
+            PrefixChordAction::FocusUp => InputOutcome::Send(ClientMsg::Action(
+                CommandAction::FocusDirection(Direction::Up),
+            )),
+            PrefixChordAction::FocusRight => InputOutcome::Send(ClientMsg::Action(
+                CommandAction::FocusDirection(Direction::Right),
+            )),
+            PrefixChordAction::ResizeLeft => InputOutcome::Send(ClientMsg::Action(
+                CommandAction::ResizeSplit {
+                    dir: Direction::Left,
+                    delta: 0.05,
+                },
+            )),
+            PrefixChordAction::ResizeDown => InputOutcome::Send(ClientMsg::Action(
+                CommandAction::ResizeSplit {
+                    dir: Direction::Down,
+                    delta: 0.05,
+                },
+            )),
+            PrefixChordAction::ResizeUp => InputOutcome::Send(ClientMsg::Action(
+                CommandAction::ResizeSplit {
+                    dir: Direction::Up,
+                    delta: 0.05,
+                },
+            )),
+            PrefixChordAction::ResizeRight => InputOutcome::Send(ClientMsg::Action(
+                CommandAction::ResizeSplit {
+                    dir: Direction::Right,
+                    delta: 0.05,
+                },
+            )),
+            PrefixChordAction::ToggleZoom => {
+                InputOutcome::Send(ClientMsg::Action(CommandAction::ToggleZoom))
+            }
+            PrefixChordAction::TogglePin => {
+                InputOutcome::Send(ClientMsg::Action(CommandAction::TogglePin(None)))
+            }
+            PrefixChordAction::SaveFavorite => {
+                self.open_trigger(OverlayTrigger::SaveCurrentFavorite, snap)
+            }
+            PrefixChordAction::ArchiveTab => {
+                InputOutcome::Send(ClientMsg::Action(CommandAction::ArchiveTab(None)))
+            }
+            PrefixChordAction::ArchiveDrawer => {
+                self.open_trigger(OverlayTrigger::ArchiveDrawer, snap)
+            }
+            PrefixChordAction::WindowSwitcher => {
+                self.open_trigger(OverlayTrigger::WindowSwitcher, snap)
+            }
+            PrefixChordAction::MoveTabToWindow => {
+                self.open_trigger(OverlayTrigger::MoveTabToWindow, snap)
+            }
+            PrefixChordAction::CreateWindow => {
+                self.open_trigger(OverlayTrigger::CreateWindow, snap)
+            }
+            PrefixChordAction::RenameWindow => {
+                self.open_trigger(OverlayTrigger::RenameCurrentWindow, snap)
+            }
+            PrefixChordAction::DeleteWindow => self.trigger_delete_current_window(snap),
+            PrefixChordAction::NextWindow => focus_relative_window(snap, 1),
+            PrefixChordAction::PrevWindow => focus_relative_window(snap, -1),
+            PrefixChordAction::RenameTab => {
+                self.open_trigger(OverlayTrigger::RenameCurrentTab, snap)
+            }
+            PrefixChordAction::NextTab => focus_relative_tab(snap, 1),
+            PrefixChordAction::PrevTab => focus_relative_tab(snap, -1),
+            PrefixChordAction::FocusFirstTab => {
+                if let Some(tab) = snap.and_then(|s| s.tabs.first()) {
+                    return InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(
+                        tab.id.clone(),
+                    )));
+                }
+                InputOutcome::Redraw
+            }
+            PrefixChordAction::FocusLastTabIndex => {
                 if let Some(tab) = snap.and_then(|s| s.tabs.last()) {
                     return InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(
                         tab.id.clone(),
@@ -804,12 +1456,47 @@ impl InputController {
                 }
                 InputOutcome::Redraw
             }
-            KeyCode::Char(']') | KeyCode::Char('}') => focus_relative_tab(snap, 1),
-            KeyCode::Char('{') => focus_relative_tab(snap, -1),
-            KeyCode::Char('[') => self.enter_scrollback_mode(snap, false),
-            KeyCode::PageUp => self.enter_scrollback_mode(snap, true),
-            KeyCode::Char('d') => InputOutcome::Detach,
-            _ => InputOutcome::Redraw,
+            PrefixChordAction::ScrollbackMode => self.enter_scrollback_mode(snap, false),
+            PrefixChordAction::ScrollbackPageUp => self.enter_scrollback_mode(snap, true),
+            PrefixChordAction::Detach => InputOutcome::Detach,
+            PrefixChordAction::SendPrefix => {
+                if let Some(sid) = snap
+                    .filter(|s| !s.focused_split.as_str().is_empty())
+                    .map(|s| s.focused_split.clone())
+                {
+                    let bytes = encode_key_event(key).unwrap_or_else(|| vec![0x00]);
+                    return InputOutcome::Send(ClientMsg::InputBytes {
+                        split_id: sid,
+                        bytes,
+                    });
+                }
+                InputOutcome::Redraw
+            }
+            PrefixChordAction::NextLayout => {
+                InputOutcome::Send(ClientMsg::Action(CommandAction::NextLayout))
+            }
+            PrefixChordAction::JoinPane => self.open_trigger(OverlayTrigger::JoinPane, snap),
+            PrefixChordAction::SendPane => self.open_trigger(OverlayTrigger::SendPane, snap),
+            PrefixChordAction::BreakPane => {
+                InputOutcome::Send(ClientMsg::Action(CommandAction::BreakPane))
+            }
+            PrefixChordAction::PathPicker => self.open_trigger(OverlayTrigger::PathPicker, snap),
+            PrefixChordAction::CopyCwd => self.copy_focused_cwd(snap),
+            PrefixChordAction::FocusLastSplit => {
+                InputOutcome::Send(ClientMsg::Action(CommandAction::FocusLastSplit))
+            }
+        }
+    }
+
+    fn copy_focused_cwd(&self, snap: Option<&UiSnapshot>) -> InputOutcome {
+        if let Some(cwd) = snap
+            .and_then(|s| s.splits.iter().find(|sp| sp.focused))
+            .map(|sp| sp.cwd.clone())
+            .filter(|c| !c.is_empty())
+        {
+            InputOutcome::CopyClipboard(cwd)
+        } else {
+            InputOutcome::Redraw
         }
     }
 
@@ -841,6 +1528,37 @@ impl InputController {
                 next.tab_bar_width = (cur + delta * 2).clamp(8, 48) as u16;
             }
             3 => {
+                let cur = next.padding.left.max(next.padding.right) as isize;
+                let val = if delta > 0 {
+                    if cur >= 6 {
+                        0
+                    } else {
+                        (cur + delta) as u16
+                    }
+                } else if cur == 0 {
+                    6
+                } else {
+                    (cur + delta).max(0) as u16
+                };
+                next.padding.left = val;
+                next.padding.right = val;
+            }
+            4 => {
+                let cur = next.padding.bottom as isize;
+                let val = if delta > 0 {
+                    if cur >= 4 {
+                        0
+                    } else {
+                        (cur + delta) as u16
+                    }
+                } else if cur == 0 {
+                    4
+                } else {
+                    (cur + delta).max(0) as u16
+                };
+                next.padding.bottom = val;
+            }
+            5 => {
                 let modes = [NerdFontsMode::Auto, NerdFontsMode::True, NerdFontsMode::False];
                 let cur = modes
                     .iter()
@@ -849,17 +1567,26 @@ impl InputController {
                 let next_idx = (cur + delta).rem_euclid(modes.len() as isize) as usize;
                 next.nerd_fonts = modes[next_idx];
             }
-            4 => {
+            6 => {
                 next.dim_inactive_splits = !next.dim_inactive_splits;
             }
-            5 => {
+            7 => {
                 next.archive.enabled = !next.archive.enabled;
             }
-            6 => {
+            8 => {
                 next.persistence.restore_on_reboot = !next.persistence.restore_on_reboot;
             }
-            7 => {
+            9 => {
                 next.ssh.enabled = !next.ssh.enabled;
+            }
+            10 => {
+                next.vim_navigator = !next.vim_navigator;
+            }
+            11 => {
+                next.set_titles = !next.set_titles;
+            }
+            12 => {
+                next.use_pane_title = !next.use_pane_title;
             }
             _ => return InputOutcome::Redraw,
         }
@@ -932,7 +1659,13 @@ impl InputController {
         InputOutcome::Redraw
     }
 
-    fn handle_overlay_key(&mut self, key: KeyEvent, snap: Option<&UiSnapshot>) -> InputOutcome {
+    fn handle_overlay_key_at(
+        &mut self,
+        key: KeyEvent,
+        snap: Option<&UiSnapshot>,
+        now: Instant,
+        os_mods: Option<KeyModifiers>,
+    ) -> InputOutcome {
         if matches!(self.overlay, OverlayState::Scrollback(_)) {
             return self.handle_scrollback_key(key);
         }
@@ -944,6 +1677,7 @@ impl InputController {
             || (key.modifiers == KeyModifiers::CONTROL
                 && matches!(key.code, KeyCode::Char('c' | 'C')))
         {
+            self.clear_quick_switcher_hold_state();
             self.overlay = OverlayState::None;
             return InputOutcome::Redraw;
         }
@@ -1062,107 +1796,158 @@ impl InputController {
                     outcome
                 }
             },
-            OverlayState::QuickSwitcher {
-                mut query,
+            OverlayState::RecentTabSwitcher {
                 mut selected,
-                mut cmd_hold_cycling,
+                mut hold_cycling,
             } => {
                 let Some(s) = snap else {
                     return InputOutcome::Redraw;
                 };
-                let items = filter_quick_items(s, query.as_str());
-                selected = selected.min(items.len().saturating_sub(1));
+                let tabs = recent_tab_list(s);
+                selected = selected.min(tabs.len().saturating_sub(1));
                 let eff_mods = effective_key_modifiers(&key);
-                let step_forward = self.keys.quick_switcher.matches(&key);
-                let step_backward = (eff_mods == (KeyModifiers::SUPER | KeyModifiers::SHIFT)
-                    && matches!(key.code, KeyCode::Char('p' | 'P')))
-                    || (cmd_hold_cycling
-                        && eff_mods == KeyModifiers::SHIFT
-                        && matches!(key.code, KeyCode::Char('p' | 'P')));
+                let matched_forward = self.keys.quick_switcher.iter().find(|k| k.matches(&key));
+                let matched_backward = self
+                    .keys
+                    .quick_switcher
+                    .iter()
+                    .find(|k| combo_matches_backward(k, &key, hold_cycling));
 
-                if step_forward {
-                    cmd_hold_cycling = true;
-                    if !items.is_empty() {
-                        selected = (selected + 1) % items.len();
+                if matched_forward.is_some() || matched_backward.is_some() {
+                    let forward = matched_forward.is_some();
+                    if let Some(cm) = matched_forward
+                        .or(matched_backward)
+                        .map(|c| c.modifiers & !KeyModifiers::SHIFT)
+                        .filter(|m| !m.is_empty())
+                    {
+                        self.quick_switcher_cycle_mods = Some(cm);
+                        hold_cycling = true;
                     }
-                    self.overlay = OverlayState::QuickSwitcher {
-                        query,
-                        selected,
-                        cmd_hold_cycling,
-                    };
-                    return InputOutcome::Redraw;
-                }
-                if step_backward {
-                    cmd_hold_cycling = true;
-                    if !items.is_empty() {
-                        selected = if selected == 0 {
-                            items.len() - 1
+                    if !tabs.is_empty() {
+                        selected = if forward {
+                            (selected + 1) % tabs.len()
+                        } else if selected == 0 {
+                            tabs.len() - 1
                         } else {
                             selected - 1
                         };
                     }
-                    self.overlay = OverlayState::QuickSwitcher {
-                        query,
+                    if hold_cycling {
+                        if let (Some(cm), Some(held)) = (self.quick_switcher_cycle_mods, os_mods) {
+                            if held.contains(cm) {
+                                self.quick_switcher_poll_at = Some(now + Duration::from_millis(16));
+                            } else {
+                                self.overlay = OverlayState::RecentTabSwitcher {
+                                    selected,
+                                    hold_cycling,
+                                };
+                                return self.commit_recent_tab_switcher(snap);
+                            }
+                        }
+                    }
+                    self.overlay = OverlayState::RecentTabSwitcher {
                         selected,
-                        cmd_hold_cycling,
+                        hold_cycling,
                     };
                     return InputOutcome::Redraw;
                 }
 
+                let plain_or_shift = !eff_mods.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                );
                 match key.code {
-                    KeyCode::Down => {
-                        if !items.is_empty() {
-                            selected = (selected + 1).min(items.len() - 1);
+                    KeyCode::Tab | KeyCode::Char('p') if plain_or_shift => {
+                        if !tabs.is_empty() {
+                            selected = (selected + 1) % tabs.len();
                         }
-                        self.overlay = OverlayState::QuickSwitcher {
-                            query,
+                        self.overlay = OverlayState::RecentTabSwitcher {
                             selected,
-                            cmd_hold_cycling,
+                            hold_cycling,
+                        };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::BackTab | KeyCode::Char('P') if plain_or_shift => {
+                        if !tabs.is_empty() {
+                            selected = if selected == 0 {
+                                tabs.len() - 1
+                            } else {
+                                selected - 1
+                            };
+                        }
+                        self.overlay = OverlayState::RecentTabSwitcher {
+                            selected,
+                            hold_cycling,
+                        };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Down => {
+                        if !tabs.is_empty() {
+                            selected = (selected + 1).min(tabs.len() - 1);
+                        }
+                        self.overlay = OverlayState::RecentTabSwitcher {
+                            selected,
+                            hold_cycling,
+                        };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Char('j') if eff_mods == KeyModifiers::NONE => {
+                        if !tabs.is_empty() {
+                            selected = (selected + 1).min(tabs.len() - 1);
+                        }
+                        self.overlay = OverlayState::RecentTabSwitcher {
+                            selected,
+                            hold_cycling,
                         };
                         InputOutcome::Redraw
                     }
                     KeyCode::Up => {
                         selected = selected.saturating_sub(1);
-                        self.overlay = OverlayState::QuickSwitcher {
-                            query,
+                        self.overlay = OverlayState::RecentTabSwitcher {
                             selected,
-                            cmd_hold_cycling,
+                            hold_cycling,
                         };
                         InputOutcome::Redraw
                     }
+                    KeyCode::Char('k') if eff_mods == KeyModifiers::NONE => {
+                        selected = selected.saturating_sub(1);
+                        self.overlay = OverlayState::RecentTabSwitcher {
+                            selected,
+                            hold_cycling,
+                        };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Char(c @ '1'..='9') if eff_mods == KeyModifiers::NONE => {
+                        let idx = (c as usize) - ('1' as usize);
+                        if let Some(tab) = tabs.get(idx) {
+                            self.clear_quick_switcher_hold_state();
+                            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(
+                                tab.id.clone(),
+                            )))
+                        } else {
+                            self.overlay = OverlayState::RecentTabSwitcher {
+                                selected,
+                                hold_cycling,
+                            };
+                            InputOutcome::None
+                        }
+                    }
                     KeyCode::Enter => {
-                        if let Some(item) = items.get(selected) {
-                            activate_quick_item(item)
+                        self.clear_quick_switcher_hold_state();
+                        if let Some(tab) = tabs.get(selected) {
+                            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(
+                                tab.id.clone(),
+                            )))
                         } else {
                             InputOutcome::Redraw
                         }
                     }
-                    _ => match query.handle_key(key, true) {
-                        TextInputOutcome::Edited => {
-                            self.overlay = OverlayState::QuickSwitcher {
-                                query,
-                                selected: 0,
-                                cmd_hold_cycling: false,
-                            };
-                            InputOutcome::Redraw
-                        }
-                        TextInputOutcome::Moved => {
-                            self.overlay = OverlayState::QuickSwitcher {
-                                query,
-                                selected,
-                                cmd_hold_cycling,
-                            };
-                            InputOutcome::Redraw
-                        }
-                        TextInputOutcome::Unhandled => {
-                            self.overlay = OverlayState::QuickSwitcher {
-                                query,
-                                selected,
-                                cmd_hold_cycling,
-                            };
-                            InputOutcome::None
-                        }
-                    },
+                    _ => {
+                        self.overlay = OverlayState::RecentTabSwitcher {
+                            selected,
+                            hold_cycling,
+                        };
+                        InputOutcome::None
+                    }
                 }
             }
             OverlayState::SshPicker {
@@ -1384,6 +2169,7 @@ impl InputController {
                                 PaletteAction::CloseWithGuard => {
                                     self.trigger_close_with_guard(snap)
                                 }
+                                PaletteAction::CopyCwd => self.copy_focused_cwd(snap),
                                 PaletteAction::Detach => InputOutcome::Detach,
                                 PaletteAction::Shutdown => InputOutcome::Shutdown,
                                 PaletteAction::OpenOverlay(trigger) => {
@@ -1578,6 +2364,291 @@ impl InputController {
                     },
                 }
             }
+            OverlayState::MoveTabPicker {
+                mut query,
+                mut selected,
+            } => {
+                let Some(s) = snap else {
+                    return InputOutcome::Redraw;
+                };
+                let filtered = filter_move_tab_windows(s, query.as_str());
+                selected = selected.min(filtered.len().saturating_sub(1));
+                match key.code {
+                    KeyCode::Down => {
+                        if !filtered.is_empty() {
+                            selected = (selected + 1).min(filtered.len() - 1);
+                        }
+                        self.overlay = OverlayState::MoveTabPicker { query, selected };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                        self.overlay = OverlayState::MoveTabPicker { query, selected };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Enter => {
+                        let follow = key.modifiers.contains(KeyModifiers::SHIFT);
+                        let trimmed = query.as_str().trim();
+                        let target = if !trimmed.is_empty()
+                            && s.windows.iter().all(|w| w.name != trimmed)
+                        {
+                            Some(trimmed.to_string())
+                        } else {
+                            filtered.get(selected).map(|w| w.name.clone())
+                        };
+                        if let Some(target_window) = target {
+                            InputOutcome::Send(ClientMsg::Action(CommandAction::MoveTabToWindow {
+                                tab_id: None,
+                                target_window,
+                                follow,
+                            }))
+                        } else {
+                            self.overlay = OverlayState::MoveTabPicker { query, selected };
+                            InputOutcome::Redraw
+                        }
+                    }
+                    _ => match query.handle_key(key, false) {
+                        TextInputOutcome::Edited => {
+                            self.overlay = OverlayState::MoveTabPicker { query, selected: 0 };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Moved => {
+                            self.overlay = OverlayState::MoveTabPicker { query, selected };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Unhandled => {
+                            self.overlay = OverlayState::MoveTabPicker { query, selected };
+                            InputOutcome::None
+                        }
+                    },
+                }
+            }
+            OverlayState::PanePicker {
+                mode,
+                mut query,
+                mut selected,
+                mut axis,
+            } => {
+                let Some(s) = snap else {
+                    return InputOutcome::Redraw;
+                };
+                let tabs = filter_pane_picker_tabs(s, query.as_str());
+                selected = selected.min(tabs.len().saturating_sub(1));
+                match key.code {
+                    KeyCode::Down => {
+                        if !tabs.is_empty() {
+                            selected = (selected + 1).min(tabs.len() - 1);
+                        }
+                        self.overlay = OverlayState::PanePicker {
+                            mode,
+                            query,
+                            selected,
+                            axis,
+                        };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                        self.overlay = OverlayState::PanePicker {
+                            mode,
+                            query,
+                            selected,
+                            axis,
+                        };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Tab => {
+                        axis = match axis {
+                            Axis::Horizontal => Axis::Vertical,
+                            Axis::Vertical => Axis::Horizontal,
+                        };
+                        self.overlay = OverlayState::PanePicker {
+                            mode,
+                            query,
+                            selected,
+                            axis,
+                        };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Enter => {
+                        if let Some(tab) = tabs.get(selected) {
+                            let tid = tab.id.clone();
+                            match mode {
+                                PaneTransferMode::Join => {
+                                    InputOutcome::Send(ClientMsg::Action(CommandAction::JoinPane {
+                                        source_tab: tid,
+                                        source_split: None,
+                                        axis,
+                                    }))
+                                }
+                                PaneTransferMode::Send => {
+                                    InputOutcome::Send(ClientMsg::Action(CommandAction::SendPane {
+                                        target_tab: tid,
+                                        axis,
+                                    }))
+                                }
+                            }
+                        } else {
+                            InputOutcome::Redraw
+                        }
+                    }
+                    _ => match query.handle_key(key, true) {
+                        TextInputOutcome::Edited => {
+                            self.overlay = OverlayState::PanePicker {
+                                mode,
+                                query,
+                                selected: 0,
+                                axis,
+                            };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Moved => {
+                            self.overlay = OverlayState::PanePicker {
+                                mode,
+                                query,
+                                selected,
+                                axis,
+                            };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Unhandled => {
+                            self.overlay = OverlayState::PanePicker {
+                                mode,
+                                query,
+                                selected,
+                                axis,
+                            };
+                            InputOutcome::None
+                        }
+                    },
+                }
+            }
+            OverlayState::PathPicker {
+                split_id,
+                mut query,
+                items,
+                mut selected,
+                loading,
+            } => {
+                let filtered = filter_extracted_items(&items, query.as_str());
+                selected = selected.min(filtered.len().saturating_sub(1));
+                match key.code {
+                    KeyCode::Down => {
+                        if !filtered.is_empty() {
+                            selected = (selected + 1).min(filtered.len() - 1);
+                        }
+                        self.overlay = OverlayState::PathPicker {
+                            split_id,
+                            query,
+                            items,
+                            selected,
+                            loading,
+                        };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                        self.overlay = OverlayState::PathPicker {
+                            split_id,
+                            query,
+                            items,
+                            selected,
+                            loading,
+                        };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::PageDown => {
+                        if !filtered.is_empty() {
+                            selected = (selected + 8).min(filtered.len() - 1);
+                        }
+                        self.overlay = OverlayState::PathPicker {
+                            split_id,
+                            query,
+                            items,
+                            selected,
+                            loading,
+                        };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::PageUp => {
+                        selected = selected.saturating_sub(8);
+                        self.overlay = OverlayState::PathPicker {
+                            split_id,
+                            query,
+                            items,
+                            selected,
+                            loading,
+                        };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Enter => {
+                        if let Some(item) = filtered.get(selected) {
+                            match item.kind {
+                                ExtractedItemKind::Url => InputOutcome::OpenUrl(item.target.clone()),
+                                ExtractedItemKind::FilePath => {
+                                    InputOutcome::Send(ClientMsg::Action(
+                                        CommandAction::OpenPathInEditor {
+                                            path: item.target.clone(),
+                                            line: item.line,
+                                        },
+                                    ))
+                                }
+                            }
+                        } else {
+                            InputOutcome::Redraw
+                        }
+                    }
+                    KeyCode::Char('y' | 'Y') if key.modifiers == KeyModifiers::CONTROL => {
+                        if let Some(item) = filtered.get(selected) {
+                            InputOutcome::CopyClipboard(item.display.clone())
+                        } else {
+                            InputOutcome::Redraw
+                        }
+                    }
+                    KeyCode::Tab => {
+                        if let Some(item) = filtered.get(selected) {
+                            InputOutcome::Send(ClientMsg::Paste {
+                                split_id,
+                                text: item.display.clone(),
+                            })
+                        } else {
+                            InputOutcome::Redraw
+                        }
+                    }
+                    _ => match query.handle_key(key, true) {
+                        TextInputOutcome::Edited => {
+                            self.overlay = OverlayState::PathPicker {
+                                split_id,
+                                query,
+                                items,
+                                selected: 0,
+                                loading,
+                            };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Moved => {
+                            self.overlay = OverlayState::PathPicker {
+                                split_id,
+                                query,
+                                items,
+                                selected,
+                                loading,
+                            };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Unhandled => {
+                            self.overlay = OverlayState::PathPicker {
+                                split_id,
+                                query,
+                                items,
+                                selected,
+                                loading,
+                            };
+                            InputOutcome::None
+                        }
+                    },
+                }
+            }
             OverlayState::KeyBindings {
                 mut query,
                 mut selected,
@@ -1628,9 +2699,98 @@ impl InputController {
             OverlayState::ScrollbackSearch {
                 split_id,
                 mut query,
+                mut mode,
                 matches,
                 mut selected,
+                error,
             } => match key.code {
+                KeyCode::Char('r' | 'R')
+                    if key.modifiers == KeyModifiers::CONTROL
+                        || key.modifiers == KeyModifiers::ALT =>
+                {
+                    mode = match mode {
+                        SearchMode::Regex => SearchMode::Plain,
+                        _ => SearchMode::Regex,
+                    };
+                    let sid = split_id.clone();
+                    let q = query.text.clone();
+                    self.overlay = OverlayState::ScrollbackSearch {
+                        split_id,
+                        query,
+                        mode,
+                        matches,
+                        selected: 0,
+                        error: None,
+                    };
+                    InputOutcome::Send(ClientMsg::SearchScrollback {
+                        split_id: sid,
+                        query: q,
+                        mode,
+                    })
+                }
+                KeyCode::Tab => {
+                    mode = mode.next_cycle();
+                    let sid = split_id.clone();
+                    let q = query.text.clone();
+                    self.overlay = OverlayState::ScrollbackSearch {
+                        split_id,
+                        query,
+                        mode,
+                        matches,
+                        selected: 0,
+                        error: None,
+                    };
+                    InputOutcome::Send(ClientMsg::SearchScrollback {
+                        split_id: sid,
+                        query: q,
+                        mode,
+                    })
+                }
+                KeyCode::Char('g' | 'G') if key.modifiers == KeyModifiers::CONTROL => {
+                    mode = mode.next_cycle();
+                    let sid = split_id.clone();
+                    let q = query.text.clone();
+                    self.overlay = OverlayState::ScrollbackSearch {
+                        split_id,
+                        query,
+                        mode,
+                        matches,
+                        selected: 0,
+                        error: None,
+                    };
+                    InputOutcome::Send(ClientMsg::SearchScrollback {
+                        split_id: sid,
+                        query: q,
+                        mode,
+                    })
+                }
+                KeyCode::Char('y' | 'Y') if key.modifiers == KeyModifiers::CONTROL => {
+                    if !matches.is_empty() {
+                        let idx = selected.min(matches.len() - 1);
+                        let matched = matches[idx].matched_text.clone();
+                        self.overlay = OverlayState::ScrollbackSearch {
+                            split_id,
+                            query,
+                            mode,
+                            matches,
+                            selected: idx,
+                            error,
+                        };
+                        if !matched.is_empty() {
+                            return InputOutcome::CopyClipboard(matched);
+                        }
+                        return InputOutcome::Redraw;
+                    }
+                    self.overlay = OverlayState::ScrollbackSearch {
+                        split_id,
+                        query,
+                        mode,
+                        matches,
+                        selected,
+                        error,
+                    };
+                    InputOutcome::Redraw
+                }
                 KeyCode::Enter => {
                     if !matches.is_empty() {
                         selected = selected.min(matches.len() - 1);
@@ -1650,8 +2810,10 @@ impl InputController {
                         self.overlay = OverlayState::ScrollbackSearch {
                             split_id,
                             query,
+                            mode,
                             matches,
                             selected,
+                            error,
                         };
                         return InputOutcome::Send(ClientMsg::Action(CommandAction::ScrollToLine {
                             split_id: sid,
@@ -1661,8 +2823,10 @@ impl InputController {
                     self.overlay = OverlayState::ScrollbackSearch {
                         split_id,
                         query,
+                        mode,
                         matches,
                         selected,
+                        error,
                     };
                     InputOutcome::Redraw
                 }
@@ -1679,8 +2843,10 @@ impl InputController {
                         self.overlay = OverlayState::ScrollbackSearch {
                             split_id,
                             query,
+                            mode,
                             matches,
                             selected,
+                            error,
                         };
                         return InputOutcome::Send(ClientMsg::Action(CommandAction::ScrollToLine {
                             split_id: sid,
@@ -1690,8 +2856,10 @@ impl InputController {
                     self.overlay = OverlayState::ScrollbackSearch {
                         split_id,
                         query,
+                        mode,
                         matches,
                         selected,
+                        error,
                     };
                     InputOutcome::Redraw
                 }
@@ -1704,8 +2872,10 @@ impl InputController {
                         self.overlay = OverlayState::ScrollbackSearch {
                             split_id,
                             query,
+                            mode,
                             matches,
                             selected,
+                            error,
                         };
                         return InputOutcome::Send(ClientMsg::Action(CommandAction::ScrollToLine {
                             split_id: sid,
@@ -1715,8 +2885,10 @@ impl InputController {
                     self.overlay = OverlayState::ScrollbackSearch {
                         split_id,
                         query,
+                        mode,
                         matches,
                         selected,
+                        error,
                     };
                     InputOutcome::Redraw
                 }
@@ -1727,20 +2899,25 @@ impl InputController {
                         self.overlay = OverlayState::ScrollbackSearch {
                             split_id,
                             query,
+                            mode,
                             matches,
                             selected: 0,
+                            error: None,
                         };
                         InputOutcome::Send(ClientMsg::SearchScrollback {
                             split_id: sid,
                             query: q,
+                            mode,
                         })
                     }
                     TextInputOutcome::Moved => {
                         self.overlay = OverlayState::ScrollbackSearch {
                             split_id,
                             query,
+                            mode,
                             matches,
                             selected,
+                            error,
                         };
                         InputOutcome::Redraw
                     }
@@ -1748,8 +2925,10 @@ impl InputController {
                         self.overlay = OverlayState::ScrollbackSearch {
                             split_id,
                             query,
+                            mode,
                             matches,
                             selected,
+                            error,
                         };
                         InputOutcome::None
                     }
@@ -1783,6 +2962,54 @@ impl InputController {
                 return InputOutcome::Redraw;
             }
             match key.code {
+                KeyCode::Char('r' | 'R')
+                    if key.modifiers == KeyModifiers::CONTROL
+                        || key.modifiers == KeyModifiers::ALT =>
+                {
+                    sb.search_mode = match sb.search_mode {
+                        SearchMode::Regex => SearchMode::Plain,
+                        _ => SearchMode::Regex,
+                    };
+                    sb.search_selected = None;
+                    sb.search_error = None;
+                    let sid = sb.split_id.clone();
+                    let q = sb.search_query.text.clone();
+                    let mode = sb.search_mode;
+                    self.overlay = OverlayState::Scrollback(sb);
+                    return InputOutcome::Send(ClientMsg::SearchScrollback {
+                        split_id: sid,
+                        query: q,
+                        mode,
+                    });
+                }
+                KeyCode::Tab => {
+                    sb.search_mode = sb.search_mode.next_cycle();
+                    sb.search_selected = None;
+                    sb.search_error = None;
+                    let sid = sb.split_id.clone();
+                    let q = sb.search_query.text.clone();
+                    let mode = sb.search_mode;
+                    self.overlay = OverlayState::Scrollback(sb);
+                    return InputOutcome::Send(ClientMsg::SearchScrollback {
+                        split_id: sid,
+                        query: q,
+                        mode,
+                    });
+                }
+                KeyCode::Char('g' | 'G') if key.modifiers == KeyModifiers::CONTROL => {
+                    sb.search_mode = sb.search_mode.next_cycle();
+                    sb.search_selected = None;
+                    sb.search_error = None;
+                    let sid = sb.split_id.clone();
+                    let q = sb.search_query.text.clone();
+                    let mode = sb.search_mode;
+                    self.overlay = OverlayState::Scrollback(sb);
+                    return InputOutcome::Send(ClientMsg::SearchScrollback {
+                        split_id: sid,
+                        query: q,
+                        mode,
+                    });
+                }
                 KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
                     if !sb.search_matches.is_empty() {
                         let len = sb.search_matches.len();
@@ -1885,12 +3112,15 @@ impl InputController {
                 _ => match sb.search_query.handle_key(key, true) {
                     TextInputOutcome::Edited => {
                         sb.search_selected = None;
+                        sb.search_error = None;
                         let sid = sb.split_id.clone();
                         let q = sb.search_query.text.clone();
+                        let mode = sb.search_mode;
                         self.overlay = OverlayState::Scrollback(sb);
                         return InputOutcome::Send(ClientMsg::SearchScrollback {
                             split_id: sid,
                             query: q,
+                            mode,
                         });
                     }
                     TextInputOutcome::Moved => {
@@ -1938,11 +3168,13 @@ impl InputController {
             return InputOutcome::Redraw;
         }
 
-        if self.keys.search.matches(&key) {
+        if matches_any(&self.keys.search, &key) {
             sb.count_buf.clear();
             sb.pending_yank = false;
             sb.search_input_active = true;
             sb.search_dir = Some(ScrollbackSearchDir::Backward);
+            sb.search_mode = SearchMode::Plain;
+            sb.search_error = None;
             sb.search_query.clear();
             sb.search_matches.clear();
             sb.search_selected = None;
@@ -2405,11 +3637,11 @@ impl InputController {
 
     fn open_trigger(&mut self, trigger: OverlayTrigger, snap: Option<&UiSnapshot>) -> InputOutcome {
         match trigger {
-            OverlayTrigger::QuickSwitcher => {
-                self.set_overlay(OverlayState::QuickSwitcher {
-                    query: TextInput::default(),
-                    selected: 0,
-                    cmd_hold_cycling: false,
+            OverlayTrigger::RecentTabSwitcher => {
+                let selected = Self::initial_recent_tab_index(snap, true);
+                self.set_overlay(OverlayState::RecentTabSwitcher {
+                    selected,
+                    hold_cycling: false,
                 });
                 InputOutcome::Redraw
             }
@@ -2443,9 +3675,76 @@ impl InputController {
                     self.set_overlay(OverlayState::ScrollbackSearch {
                         split_id: s.focused_split.clone(),
                         query: TextInput::default(),
+                        mode: SearchMode::Plain,
                         matches: Vec::new(),
                         selected: 0,
+                        error: None,
                     });
+                }
+                InputOutcome::Redraw
+            }
+            OverlayTrigger::ScrollbackSearchRegex => {
+                if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.focused_split.as_str().is_empty()) {
+                    self.set_overlay(OverlayState::ScrollbackSearch {
+                        split_id: s.focused_split.clone(),
+                        query: TextInput::default(),
+                        mode: SearchMode::Regex,
+                        matches: Vec::new(),
+                        selected: 0,
+                        error: None,
+                    });
+                }
+                InputOutcome::Redraw
+            }
+            OverlayTrigger::ScrollbackSearchPreset(preset) => {
+                if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.focused_split.as_str().is_empty()) {
+                    let sid = s.focused_split.clone();
+                    let mode = SearchMode::Preset(preset);
+                    self.set_overlay(OverlayState::ScrollbackSearch {
+                        split_id: sid.clone(),
+                        query: TextInput::default(),
+                        mode,
+                        matches: Vec::new(),
+                        selected: 0,
+                        error: None,
+                    });
+                    return InputOutcome::Send(ClientMsg::SearchScrollback {
+                        split_id: sid,
+                        query: String::new(),
+                        mode,
+                    });
+                }
+                InputOutcome::Redraw
+            }
+            OverlayTrigger::JoinPane => {
+                self.set_overlay(OverlayState::PanePicker {
+                    mode: PaneTransferMode::Join,
+                    query: TextInput::default(),
+                    selected: 0,
+                    axis: Axis::Horizontal,
+                });
+                InputOutcome::Redraw
+            }
+            OverlayTrigger::SendPane => {
+                self.set_overlay(OverlayState::PanePicker {
+                    mode: PaneTransferMode::Send,
+                    query: TextInput::default(),
+                    selected: 0,
+                    axis: Axis::Horizontal,
+                });
+                InputOutcome::Redraw
+            }
+            OverlayTrigger::PathPicker => {
+                if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.focused_split.as_str().is_empty()) {
+                    let sid = s.focused_split.clone();
+                    self.set_overlay(OverlayState::PathPicker {
+                        split_id: sid.clone(),
+                        query: TextInput::default(),
+                        items: Vec::new(),
+                        selected: 0,
+                        loading: true,
+                    });
+                    return InputOutcome::Send(ClientMsg::ExtractPaneItems { split_id: sid });
                 }
                 InputOutcome::Redraw
             }
@@ -2455,6 +3754,16 @@ impl InputController {
                     query: TextInput::default(),
                     selected: 0,
                 });
+                InputOutcome::Redraw
+            }
+            OverlayTrigger::MoveTabToWindow => {
+                if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.active_tab.as_str().is_empty()) {
+                    let _ = s;
+                    self.set_overlay(OverlayState::MoveTabPicker {
+                        query: TextInput::default(),
+                        selected: 0,
+                    });
+                }
                 InputOutcome::Redraw
             }
             OverlayTrigger::CreateWindow => {
@@ -2586,10 +3895,9 @@ impl InputController {
                         .favorite_badge_rect
                         .is_some_and(|r| r.contains(ev.column, ev.row))
                     {
-                        self.set_overlay(OverlayState::QuickSwitcher {
+                        self.set_overlay(OverlayState::FavoriteManager {
                             query: TextInput::default(),
                             selected: 0,
-                            cmd_hold_cycling: false,
                         });
                         return InputOutcome::Redraw;
                     }
@@ -3435,18 +4743,26 @@ fn typed_char(c: char, modifiers: KeyModifiers) -> char {
     }
 }
 
-fn activate_quick_item(item: &QuickItem) -> InputOutcome {
-    match &item.kind {
-        QuickItemKind::Favorite(fid) => {
-            InputOutcome::Send(ClientMsg::Action(CommandAction::SpawnFavorite(fid.clone())))
-        }
-        QuickItemKind::ActiveTab(tid) => {
-            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(tid.clone())))
-        }
-        QuickItemKind::ArchivedTab(tid) => {
-            InputOutcome::Send(ClientMsg::Action(CommandAction::RestoreTab(tid.clone())))
-        }
+fn combo_matches_backward(
+    combo: &KeyCombo,
+    key: &KeyEvent,
+    allow_unmod_shift_p: bool,
+) -> bool {
+    let eff_mods = effective_key_modifiers(key);
+    let code_matches = match (combo.code, key.code) {
+        (KeyCode::Char(a), KeyCode::Char(b)) => a.eq_ignore_ascii_case(&b),
+        (KeyCode::Tab, KeyCode::BackTab) => true,
+        (a, b) => a == b,
+    };
+    if !code_matches {
+        return false;
     }
+    let want_mods = combo.modifiers | KeyModifiers::SHIFT;
+    eff_mods == want_mods
+        || (combo.code == KeyCode::Tab && key.code == KeyCode::BackTab && eff_mods == combo.modifiers)
+        || (allow_unmod_shift_p
+            && eff_mods == KeyModifiers::SHIFT
+            && matches!(key.code, KeyCode::Char('p' | 'P')))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3871,6 +5187,7 @@ mod tests {
                 ssh: None,
                 pending_reconnect_cmd: None,
                 mouse_mode: MouseMode::None,
+                pane_title: None,
             }],
             borders: vec![],
             focused_ssh: None,
@@ -3878,6 +5195,7 @@ mod tests {
             archived_tabs: vec![],
             favorites: vec![],
             ssh_hosts: vec![],
+            recent_tabs: vec![],
         }
     }
 
@@ -3904,13 +5222,34 @@ mod tests {
             InputOutcome::Send(ClientMsg::Action(CommandAction::Split(Axis::Horizontal)))
         ));
 
-        // Cmd+P opens QuickSwitcher
+        // Cmd+P opens RecentTabSwitcher in non-hold mode
         let out3 = ctrl.handle_key(
             KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
             Some(&snap),
         );
         assert!(matches!(out3, InputOutcome::Redraw));
-        assert!(matches!(ctrl.overlay, OverlayState::QuickSwitcher { .. }));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::RecentTabSwitcher {
+                selected: 0,
+                hold_cycling: false
+            }
+        ));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), Some(&snap));
+
+        // Ctrl+Tab opens RecentTabSwitcher immediately in hold-cycling mode
+        let out4 = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(out4, InputOutcome::Redraw));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::RecentTabSwitcher {
+                selected: 0,
+                hold_cycling: true
+            }
+        ));
     }
 
     #[test]
@@ -4087,13 +5426,13 @@ mod tests {
             InputOutcome::Send(ClientMsg::Action(CommandAction::NewTab { .. }))
         ));
 
-        // Custom Alt+P -> QuickSwitcher
+        // Custom Alt+P -> RecentTabSwitcher
         let out2 = ctrl.handle_key(
             KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT),
             Some(&snap),
         );
         assert!(matches!(out2, InputOutcome::Redraw));
-        assert!(matches!(ctrl.overlay, OverlayState::QuickSwitcher { .. }));
+        assert!(matches!(ctrl.overlay, OverlayState::RecentTabSwitcher { .. }));
         ctrl.overlay = OverlayState::None;
 
         // Mouse click inside SGR split forwards \x1b[<0;6;3M (local col=5,row=2 -> 1-based 6;3)
@@ -4207,20 +5546,22 @@ mod tests {
 
     #[test]
     fn overlay_selected_clamps_on_shrink_empty_prompt_rejected_and_paste_works() {
-        use termul_proto::FavoriteSummary;
+        use termul_proto::TabSummary;
         let mut snap = sample_snapshot();
-        snap.favorites = vec![FavoriteSummary {
-            id: FavoriteId::from("f1"),
-            name: "prod-stack".into(),
+        snap.tabs = vec![TabSummary {
+            id: TabId::from("t1"),
+            title: "prod-stack".into(),
+            pinned: false,
+            is_favorite: false,
             split_count: 2,
+            is_active: true,
             preview: None,
         }];
 
         let mut ctrl = InputController {
-            overlay: OverlayState::QuickSwitcher {
-                query: TextInput::default(),
+            overlay: OverlayState::RecentTabSwitcher {
                 selected: 10, // OOB after snapshot shrink
-                cmd_hold_cycling: false,
+                hold_cycling: false,
             },
             ..Default::default()
         };
@@ -4228,7 +5569,7 @@ mod tests {
         let out = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
         assert!(matches!(
             out,
-            InputOutcome::Send(ClientMsg::Action(CommandAction::SpawnFavorite(ref id))) if id == &FavoriteId::from("f1")
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t1")
         ));
 
         // TextPrompt rejects empty/whitespace SaveFavorite
@@ -4262,6 +5603,7 @@ mod tests {
                 ssh: None,
                 pending_reconnect_cmd: None,
                 mouse_mode: MouseMode::Sgr,
+                pane_title: None,
             },
             SplitLayoutInfo {
                 id: SplitId::from("right"),
@@ -4272,6 +5614,7 @@ mod tests {
                 ssh: None,
                 pending_reconnect_cmd: None,
                 mouse_mode: MouseMode::Sgr,
+                pane_title: None,
             },
         ];
         snap.borders = vec![BorderSegment {
@@ -4868,7 +6211,7 @@ mod tests {
 
         // Setting prev_tab = "" disables the shortcut and forwards Shift+Left to PTY
         let mut cfg = Config::default();
-        cfg.keys.prev_tab = String::new();
+        cfg.keys.prev_tab = KeyBindingList::empty();
         ctrl.apply_config(&cfg);
         let passthrough = ctrl.handle_key(
             KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
@@ -4952,17 +6295,16 @@ mod tests {
             InputOutcome::Send(ClientMsg::Action(CommandAction::SwitchLastWindow))
         ));
 
-        // 3. Single Cmd+P + release Super stays open in normal search mode
+        // 3. Single Cmd+P tap stays open in non-hold mode; releasing Super does NOT trigger anything
         ctrl.handle_key(
             KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
             Some(&snap),
         );
         assert!(matches!(
             ctrl.overlay,
-            OverlayState::QuickSwitcher {
+            OverlayState::RecentTabSwitcher {
                 selected: 0,
-                cmd_hold_cycling: false,
-                ..
+                hold_cycling: false,
             }
         ));
         let rel_single = ctrl.handle_key(
@@ -4975,10 +6317,42 @@ mod tests {
             Some(&snap),
         );
         assert!(matches!(rel_single, InputOutcome::None));
-        assert!(matches!(ctrl.overlay, OverlayState::QuickSwitcher { .. }));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::RecentTabSwitcher {
+                selected: 0,
+                hold_cycling: false,
+            }
+        ));
+        // Follow-up Cmd+P from open picker enters hold_cycling at 1 (t2) and releasing Super commits t2
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::RecentTabSwitcher {
+                selected: 1,
+                hold_cycling: true,
+            }
+        ));
+        let rel_followup = ctrl.handle_key(
+            KeyEvent {
+                code: KeyCode::Modifier(ModifierKeyCode::LeftSuper),
+                modifiers: KeyModifiers::NONE,
+                kind: KeyEventKind::Release,
+                state: crossterm::event::KeyEventState::NONE,
+            },
+            Some(&snap),
+        );
+        assert!(matches!(
+            rel_followup,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
+        ));
+        assert!(!ctrl.overlay.is_open());
 
         // 4. Tapping P while holding Cmd cycles forward & back, releasing Super commits selected tab
-        // Quick items order: [Favorite("api") -> 0, ActiveTab("t1") -> 1, ActiveTab("t2") -> 2]
+        // Recent tabs: [t1 (0), t2 (1)]
         ctrl.handle_key(
             KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
             Some(&snap),
@@ -4989,10 +6363,20 @@ mod tests {
         );
         assert!(matches!(
             ctrl.overlay,
-            OverlayState::QuickSwitcher {
-                selected: 2,
-                cmd_hold_cycling: true,
-                ..
+            OverlayState::RecentTabSwitcher {
+                selected: 1,
+                hold_cycling: true,
+            }
+        ));
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::RecentTabSwitcher {
+                selected: 0,
+                hold_cycling: true,
             }
         ));
         ctrl.handle_key(
@@ -5001,10 +6385,9 @@ mod tests {
         );
         assert!(matches!(
             ctrl.overlay,
-            OverlayState::QuickSwitcher {
+            OverlayState::RecentTabSwitcher {
                 selected: 1,
-                cmd_hold_cycling: true,
-                ..
+                hold_cycling: true,
             }
         ));
         let rel_commit = ctrl.handle_key(
@@ -5018,9 +6401,108 @@ mod tests {
         );
         assert!(matches!(
             rel_commit,
-            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t1")
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
         ));
         assert!(!ctrl.overlay.is_open());
+
+        // 4b. Single Ctrl+Tab immediately opens at selected=1 (hold_cycling=true) and release commits t2;
+        //     Ctrl+Tab -> Ctrl+Shift+Tab -> release LeftControl commits t1
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::RecentTabSwitcher {
+                selected: 1,
+                hold_cycling: true,
+            }
+        ));
+        let rel_ctrl_single = ctrl.handle_key(
+            KeyEvent {
+                code: KeyCode::Modifier(ModifierKeyCode::LeftControl),
+                modifiers: KeyModifiers::NONE,
+                kind: KeyEventKind::Release,
+                state: crossterm::event::KeyEventState::NONE,
+            },
+            Some(&snap),
+        );
+        assert!(matches!(
+            rel_ctrl_single,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
+        ));
+        assert!(!ctrl.overlay.is_open());
+
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            Some(&snap),
+        );
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::RecentTabSwitcher {
+                selected: 0,
+                hold_cycling: true,
+            }
+        ));
+        let rel_ctrl = ctrl.handle_key(
+            KeyEvent {
+                code: KeyCode::Modifier(ModifierKeyCode::LeftControl),
+                modifiers: KeyModifiers::NONE,
+                kind: KeyEventKind::Release,
+                state: crossterm::event::KeyEventState::NONE,
+            },
+            Some(&snap),
+        );
+        assert!(matches!(
+            rel_ctrl,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t1")
+        ));
+
+        // 4c. Ctrl+Shift+Tab from closed opens RecentTabSwitcher at oldest tab (len - 1) in hold-cycling mode
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            Some(&snap),
+        );
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::RecentTabSwitcher {
+                selected: 1,
+                hold_cycling: true,
+            }
+        ));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), Some(&snap));
+
+        // 4d. Prefix + p opens non-hold manual RecentTabSwitcher; k/j/Enter work without modifier hold
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            Some(&snap),
+        );
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::RecentTabSwitcher {
+                selected: 1,
+                hold_cycling: false,
+            }
+        ));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::RecentTabSwitcher { selected: 0, hold_cycling: false }
+        ));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), Some(&snap));
+        let manual_enter = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            manual_enter,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
+        ));
 
         // 5. SshPicker launches SSH host
         ctrl.overlay = OverlayState::SshPicker {
@@ -5082,8 +6564,55 @@ mod tests {
             theme_step,
             InputOutcome::Send(ClientMsg::Action(CommandAction::UpdateConfig(ref c))) if c.theme == "terminal"
         ));
-        // Toggle dim_inactive_splits (row 4)
+        // Step Side Padding (L/R) (row 3) and Bottom Padding (row 4)
+        ctrl.overlay = OverlayState::Settings { selected: 3 };
+        let side_inc =
+            ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            side_inc,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::UpdateConfig(ref c)))
+                if c.padding.left == 2 && c.padding.right == 2
+        ));
+        let side_dec1 =
+            ctrl.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            side_dec1,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::UpdateConfig(ref c)))
+                if c.padding.left == 1 && c.padding.right == 1
+        ));
+        let side_dec0 =
+            ctrl.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            side_dec0,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::UpdateConfig(ref c)))
+                if c.padding.left == 0 && c.padding.right == 0
+        ));
+
         ctrl.overlay = OverlayState::Settings { selected: 4 };
+        let bot_dec0 =
+            ctrl.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            bot_dec0,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::UpdateConfig(ref c)))
+                if c.padding.bottom == 0
+        ));
+        let bot_inc1 =
+            ctrl.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            bot_inc1,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::UpdateConfig(ref c)))
+                if c.padding.bottom == 1
+        ));
+        let bot_inc2 =
+            ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            bot_inc2,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::UpdateConfig(ref c)))
+                if c.padding.bottom == 2
+        ));
+
+        // Toggle dim_inactive_splits (row 6)
+        ctrl.overlay = OverlayState::Settings { selected: 6 };
         let dim_step =
             ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
         assert!(matches!(
@@ -5319,10 +6848,22 @@ mod tests {
         ));
         let grid = SplitGrid::new(80, 23);
         let hits = vec![
-            SearchHit { line_offset: -10, start_col: 2, end_col: 3, preview: "e".into() },
-            SearchHit { line_offset: -2, start_col: 4, end_col: 5, preview: "e".into() },
+            SearchHit {
+                line_offset: -10,
+                start_col: 2,
+                end_col: 3,
+                preview: "e".into(),
+                matched_text: "e".into(),
+            },
+            SearchHit {
+                line_offset: -2,
+                start_col: 4,
+                end_col: 5,
+                preview: "e".into(),
+                matched_text: "e".into(),
+            },
         ];
-        let res_out = ctrl.handle_search_results(SplitId::from("s1"), hits, Some(&grid));
+        let res_out = ctrl.handle_search_results(SplitId::from("s1"), hits, None, Some(&grid));
         assert!(matches!(
             res_out,
             InputOutcome::Send(ClientMsg::Scrollback {
@@ -5471,21 +7012,29 @@ mod tests {
                 start_col: 0,
                 end_col: 3,
                 preview: "foo".into(),
+                matched_text: "foo".into(),
             },
             SearchHit {
                 line_offset: -5,
                 start_col: 0,
                 end_col: 3,
                 preview: "foo".into(),
+                matched_text: "foo".into(),
             },
             SearchHit {
                 line_offset: 0,
                 start_col: 5,
                 end_col: 8,
                 preview: "foo".into(),
+                matched_text: "foo".into(),
             },
         ];
-        ctrl.handle_search_results(SplitId::from("s1"), search_hits, grids.get(&SplitId::from("s1")));
+        ctrl.handle_search_results(
+            SplitId::from("s1"),
+            search_hits,
+            None,
+            grids.get(&SplitId::from("s1")),
+        );
         // Default search starts at the bottom-most match (index 2, line_offset 0)
         assert!(matches!(
             ctrl.overlay,
@@ -5613,17 +7162,20 @@ mod tests {
                 start_col: 1,
                 end_col: 4,
                 preview: "foo".into(),
+                matched_text: "foo".into(),
             },
             SearchHit {
                 line_offset: -2,
                 start_col: 2,
                 end_col: 5,
                 preview: "foo".into(),
+                matched_text: "foo".into(),
             },
         ];
         let initial_goto = ctrl.handle_search_results(
             SplitId::from("s1"),
             sb_hits,
+            None,
             grids.get(&SplitId::from("s1")),
         );
         assert!(matches!(
@@ -5737,7 +7289,8 @@ mod tests {
         assert!(matches!(ctrl.overlay, OverlayState::CommandPalette { .. }));
         ctrl.overlay = OverlayState::None;
 
-        // 2. Cmd+P -> Cmd+P -> Release('p') without SUPER (when terminal drops bare modifier release) commits FocusTab
+        // 2. Cmd+P -> Cmd+P enters hold_cycling at selected=1 (t2), Shift+P steps back to 0 (t1),
+        //    Cmd+P steps to 1 (t2), and Release('p') without SUPER commits FocusTab
         ctrl.handle_key(
             KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
             Some(&snap),
@@ -5748,23 +7301,21 @@ mod tests {
         );
         assert!(matches!(
             ctrl.overlay,
-            OverlayState::QuickSwitcher {
+            OverlayState::RecentTabSwitcher {
                 selected: 1,
-                cmd_hold_cycling: true,
-                ..
+                hold_cycling: true,
             }
         ));
-        // Stepping back with stripped SHIFT ('P' + empty modifiers while cmd_hold_cycling or 'P' + SUPER)
+        // Stepping back with stripped SHIFT ('P' + empty modifiers while hold_cycling or 'P' + SUPER)
         ctrl.handle_key(
             KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SUPER),
             Some(&snap),
         );
         assert!(matches!(
             ctrl.overlay,
-            OverlayState::QuickSwitcher {
+            OverlayState::RecentTabSwitcher {
                 selected: 0,
-                cmd_hold_cycling: true,
-                ..
+                hold_cycling: true,
             }
         ));
         // Step forward again to selected=1 (t2)
@@ -5782,7 +7333,7 @@ mod tests {
             Some(&snap),
         );
         assert!(matches!(still_held, InputOutcome::None));
-        assert!(matches!(ctrl.overlay, OverlayState::QuickSwitcher { .. }));
+        assert!(matches!(ctrl.overlay, OverlayState::RecentTabSwitcher { .. }));
 
         // Release('p') after SUPER was released commits t2!
         let fallback_commit = ctrl.handle_key(
@@ -5881,8 +7432,10 @@ mod tests {
         ctrl.overlay = OverlayState::ScrollbackSearch {
             split_id: SplitId::from("s1"),
             query: TextInput::new("one two"),
+            mode: SearchMode::Plain,
             matches: vec![],
             selected: 0,
+            error: None,
         };
         let search_del = ctrl.handle_key(
             KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT),
@@ -6161,8 +7714,10 @@ mod tests {
         ctrl.overlay = OverlayState::ScrollbackSearch {
             split_id: SplitId::from("s1"),
             query: TextInput::default(),
+            mode: SearchMode::Plain,
             matches: vec![],
             selected: 0,
+            error: None,
         };
         ctrl.handle_mouse_at(down(4, 6), Some(&snap), &hits, &grids, t5);
         let search_edge = ctrl.handle_mouse_at(
@@ -6208,5 +7763,720 @@ mod tests {
             &grids,
             t6 + Duration::from_millis(40),
         );
+    }
+
+    #[test]
+    fn repeatable_prefix_mode_timing_and_fallthrough() {
+        let snap = sample_snapshot();
+        let mut ctrl = InputController::default();
+        let t0 = Instant::now();
+
+        // Prefix + L starts repeatable mode
+        ctrl.handle_key_at(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+            t0,
+        );
+        let r1 = ctrl.handle_key_at(
+            KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT),
+            Some(&snap),
+            t0 + Duration::from_millis(10),
+        );
+        assert!(matches!(
+            r1,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::ResizeSplit {
+                dir: Direction::Right,
+                ..
+            }))
+        ));
+        assert!(ctrl.next_prefix_repeat_at().is_some());
+
+        // Second L within timeout repeats resize without re-pressing prefix
+        let r2 = ctrl.handle_key_at(
+            KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT),
+            Some(&snap),
+            t0 + Duration::from_millis(200),
+        );
+        assert!(matches!(
+            r2,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::ResizeSplit {
+                dir: Direction::Right,
+                ..
+            }))
+        ));
+
+        // Pressing an unrelated key ('a') cancels repeat mode AND forwards 'a' to PTY without dropping it
+        let fwd = ctrl.handle_key_at(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            Some(&snap),
+            t0 + Duration::from_millis(300),
+        );
+        assert!(ctrl.next_prefix_repeat_at().is_none());
+        assert!(matches!(
+            fwd,
+            InputOutcome::Send(ClientMsg::InputBytes { ref bytes, .. }) if bytes == b"a"
+        ));
+
+        // Expiry after repeat_timeout_ms stops repeat mode
+        ctrl.handle_key_at(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+            t0 + Duration::from_secs(2),
+        );
+        ctrl.handle_key_at(
+            KeyEvent::new(KeyCode::Char('='), KeyModifiers::NONE),
+            Some(&snap),
+            t0 + Duration::from_secs(2),
+        );
+        assert!(ctrl.next_prefix_repeat_at().is_some());
+        let expired = ctrl.handle_key_at(
+            KeyEvent::new(KeyCode::Char('='), KeyModifiers::NONE),
+            Some(&snap),
+            t0 + Duration::from_secs(4),
+        );
+        assert!(ctrl.next_prefix_repeat_at().is_none());
+        assert!(matches!(
+            expired,
+            InputOutcome::Send(ClientMsg::InputBytes { ref bytes, .. }) if bytes == b"="
+        ));
+    }
+
+    #[test]
+    fn custom_prefix_chords_and_multi_key_aliases_override_defaults() {
+        let mut snap = sample_snapshot();
+        snap.tabs = vec![
+            termul_proto::TabSummary {
+                id: TabId::from("t1"),
+                title: "one".into(),
+                pinned: false,
+                is_favorite: false,
+                split_count: 1,
+                is_active: true,
+                preview: None,
+            },
+            termul_proto::TabSummary {
+                id: TabId::from("t2"),
+                title: "two".into(),
+                pinned: false,
+                is_favorite: false,
+                split_count: 1,
+                is_active: false,
+                preview: None,
+            },
+        ];
+
+        let mut cfg = Config::default();
+        cfg.keys.prev_tab = KeyBindingList::from_slice(&["shift+left", "alt+H"]);
+        cfg.keys.next_tab = KeyBindingList::from_slice(&["shift+right", "alt+L"]);
+        cfg.keys.prefix_chords.next_layout = KeyBindingList::single("space");
+        cfg.keys.prefix_chords.join_pane = KeyBindingList::single("j");
+        cfg.keys.prefix_chords.send_pane = KeyBindingList::single("s");
+        cfg.keys.prefix_chords.focus_first_tab = KeyBindingList::single("0");
+        cfg.keys.prefix_chords.focus_last_tab_index = KeyBindingList::single("9");
+        cfg.keys.prefix_chords.send_prefix = KeyBindingList::single("ctrl+a");
+
+        let mut ctrl = InputController::default();
+        ctrl.apply_config(&cfg);
+
+        // Multi-key alias Alt+Shift+H -> prev_tab
+        let prev = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('H'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+            Some(&snap),
+        );
+        assert!(matches!(
+            prev,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
+        ));
+
+        // Custom prefix chords take precedence over built-in defaults
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(
+            ctrl.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), Some(&snap)),
+            InputOutcome::Send(ClientMsg::Action(CommandAction::NextLayout))
+        ));
+
+        ctrl.prefix_repeat_until = None;
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::PanePicker {
+                mode: PaneTransferMode::Join,
+                ..
+            }
+        ));
+        ctrl.overlay = OverlayState::None;
+
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::PanePicker {
+                mode: PaneTransferMode::Send,
+                ..
+            }
+        ));
+        ctrl.overlay = OverlayState::None;
+
+        // prefix 0 -> first tab; prefix 9 -> last tab
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        let first_tab = ctrl.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            first_tab,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t1")
+        ));
+
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        let last_tab = ctrl.handle_key(KeyEvent::new(KeyCode::Char('9'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            last_tab,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
+        ));
+
+        // send_prefix sends Ctrl+A bytes to PTY
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        let sent = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(
+            sent,
+            InputOutcome::Send(ClientMsg::InputBytes { ref bytes, .. }) if bytes == &[0x01]
+        ));
+    }
+
+    #[test]
+    fn vim_navigator_passes_through_to_vim_and_switches_when_in_shell() {
+        let mut snap = sample_snapshot();
+        // Single split passes Ctrl+H through even with vim_navigator=true
+        let mut ctrl = InputController::default();
+        let cfg = Config {
+            vim_navigator: true,
+            ..Config::default()
+        };
+        ctrl.apply_config(&cfg);
+
+        let single_out = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(
+            single_out,
+            InputOutcome::Send(ClientMsg::InputBytes { .. })
+        ));
+
+        // Multi-split with shell focused -> FocusDirection(Left) & Ctrl+\ -> FocusLastSplit
+        snap.splits.push(SplitLayoutInfo {
+            id: SplitId::from("s2"),
+            rect: Rect::new(41, 1, 39, 23),
+            focused: false,
+            cwd: "/tmp".into(),
+            process_name: "zsh".into(),
+            ssh: None,
+            pending_reconnect_cmd: None,
+            mouse_mode: MouseMode::None,
+            pane_title: None,
+        });
+        let nav_out = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(
+            nav_out,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusDirection(Direction::Left)))
+        ));
+        let last_out = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(
+            last_out,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusLastSplit))
+        ));
+
+        // When focused split is running nvim, Ctrl+H passes through to nvim
+        snap.splits[0].process_name = "nvim".into();
+        let vim_out = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(
+            vim_out,
+            InputOutcome::Send(ClientMsg::InputBytes { .. })
+        ));
+    }
+
+    #[test]
+    fn pane_picker_path_picker_regex_search_and_copy_cwd() {
+        use termul_proto::SearchPreset;
+        let mut snap = sample_snapshot();
+        snap.tabs = vec![
+            termul_proto::TabSummary {
+                id: TabId::from("t1"),
+                title: "current".into(),
+                pinned: false,
+                is_favorite: false,
+                split_count: 1,
+                is_active: true,
+                preview: None,
+            },
+            termul_proto::TabSummary {
+                id: TabId::from("t2"),
+                title: "logs".into(),
+                pinned: false,
+                is_favorite: false,
+                split_count: 1,
+                is_active: false,
+                preview: None,
+            },
+        ];
+
+        let mut ctrl = InputController::default();
+
+        // 1. Copy CWD chord (`prefix Y`)
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        let cwd_out = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT),
+            Some(&snap),
+        );
+        assert!(matches!(cwd_out, InputOutcome::CopyClipboard(ref s) if s == "/tmp"));
+
+        // 2. PanePicker (`prefix @`), Tab toggles axis, Enter emits JoinPane
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::PanePicker {
+                mode: PaneTransferMode::Join,
+                axis: Axis::Horizontal,
+                ..
+            }
+        ));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::PanePicker {
+                axis: Axis::Vertical,
+                ..
+            }
+        ));
+        let join_out = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            join_out,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::JoinPane {
+                ref source_tab,
+                axis: Axis::Vertical,
+                ..
+            })) if source_tab == &TabId::from("t2")
+        ));
+        ctrl.overlay = OverlayState::None;
+
+        // 3. PathPicker (`prefix f`) -> ExtractPaneItems -> Ctrl+Y / Tab / Enter
+        let sample_items = vec![
+            ExtractedItem {
+                kind: ExtractedItemKind::FilePath,
+                display: "src/main.rs:12".into(),
+                target: "/tmp/src/main.rs".into(),
+                line: Some(12),
+                exists: true,
+                context: "error at src/main.rs:12".into(),
+            },
+            ExtractedItem {
+                kind: ExtractedItemKind::Url,
+                display: "https://example.com".into(),
+                target: "https://example.com".into(),
+                line: None,
+                exists: true,
+                context: "see https://example.com".into(),
+            },
+        ];
+        let open_pp = |ctrl: &mut InputController| {
+            ctrl.handle_key(
+                KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+                Some(&snap),
+            );
+            let req = ctrl.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), Some(&snap));
+            assert!(matches!(
+                req,
+                InputOutcome::Send(ClientMsg::ExtractPaneItems { .. })
+            ));
+            ctrl.handle_extracted_items(SplitId::from("s1"), sample_items.clone());
+        };
+        open_pp(&mut ctrl);
+        let copy_item = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(copy_item, InputOutcome::CopyClipboard(ref s) if s == "src/main.rs:12"));
+        assert!(!ctrl.overlay.is_open());
+
+        open_pp(&mut ctrl);
+        let paste_item = ctrl.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            paste_item,
+            InputOutcome::Send(ClientMsg::Paste { ref text, .. }) if text == "src/main.rs:12"
+        ));
+        assert!(!ctrl.overlay.is_open());
+
+        open_pp(&mut ctrl);
+        let open_file = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            open_file,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::OpenPathInEditor {
+                ref path,
+                line: Some(12),
+            })) if path == "/tmp/src/main.rs"
+        ));
+
+        open_pp(&mut ctrl);
+        ctrl.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), Some(&snap));
+        let open_url = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(open_url, InputOutcome::OpenUrl(ref u) if u == "https://example.com"));
+        ctrl.overlay = OverlayState::None;
+
+        // 4. ScrollbackSearch Ctrl+R toggles Regex, Tab cycles Preset, Ctrl+Y copies matched_text
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        let rx_toggle = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(
+            rx_toggle,
+            InputOutcome::Send(ClientMsg::SearchScrollback {
+                mode: SearchMode::Regex,
+                ..
+            })
+        ));
+        let preset_cycle = ctrl.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            preset_cycle,
+            InputOutcome::Send(ClientMsg::SearchScrollback {
+                mode: SearchMode::Preset(SearchPreset::Url),
+                ..
+            })
+        ));
+        ctrl.handle_search_results(
+            SplitId::from("s1"),
+            vec![SearchHit {
+                line_offset: -1,
+                start_col: 0,
+                end_col: 19,
+                preview: "https://example.com".into(),
+                matched_text: "https://example.com".into(),
+            }],
+            None,
+            None,
+        );
+        let copy_match = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(copy_match, InputOutcome::CopyClipboard(ref s) if s == "https://example.com"));
+    }
+
+    #[test]
+    fn move_tab_picker_and_cmd_p_hold_release_poller_and_modifier_press_fallback() {
+        use crossterm::event::ModifierKeyCode;
+        use termul_proto::{TabSummary, WindowSummary};
+
+        let mut snap = sample_snapshot();
+        snap.window_id = WindowId::from("w1");
+        snap.window_name = "main".into();
+        snap.windows = vec![
+            WindowSummary {
+                id: WindowId::from("w1"),
+                name: "main".into(),
+                tab_count: 2,
+                is_current: true,
+            },
+            WindowSummary {
+                id: WindowId::from("w2"),
+                name: "ops".into(),
+                tab_count: 1,
+                is_current: false,
+            },
+        ];
+        snap.tabs = vec![
+            TabSummary {
+                id: TabId::from("t1"),
+                title: "shell".into(),
+                pinned: false,
+                is_favorite: false,
+                split_count: 1,
+                is_active: true,
+                preview: None,
+            },
+            TabSummary {
+                id: TabId::from("t2"),
+                title: "logs".into(),
+                pinned: false,
+                is_favorite: false,
+                split_count: 1,
+                is_active: false,
+                preview: None,
+            },
+        ];
+
+        let mut ctrl = InputController::default();
+
+        // 1. prefix + m opens MoveTabPicker; Enter sends MoveTabToWindow(ops, follow=false)
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL), Some(&snap));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(ctrl.overlay, OverlayState::MoveTabPicker { selected: 0, .. }));
+        let move_existing = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            move_existing,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::MoveTabToWindow {
+                tab_id: None,
+                ref target_window,
+                follow: false,
+            })) if target_window == "ops"
+        ));
+
+        // Typing a brand-new window name + Shift+Enter sets follow=true
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL), Some(&snap));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), Some(&snap));
+        for ch in ['b', 'u', 'i', 'l', 'd'] {
+            ctrl.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), Some(&snap));
+        }
+        let move_new = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), Some(&snap));
+        assert!(matches!(
+            move_new,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::MoveTabToWindow {
+                tab_id: None,
+                ref target_window,
+                follow: true,
+            })) if target_window == "build"
+        ));
+
+        // 2. RecentTabSwitcher OS-modifier polling: single Cmd+P / Ctrl+Tab tap stays open without
+        // arming the poller or committing on release; 2nd press while modifier held enters hold_cycling,
+        // arms the 16ms poller, and commits FocusTab on release!
+        let t0 = Instant::now();
+        ctrl.handle_key_at_with_os_mods(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
+            Some(&snap),
+            t0,
+            Some(KeyModifiers::SUPER),
+        );
+        assert!(ctrl.next_quick_switcher_poll_at().is_none());
+        let no_commit_single = ctrl.poll_quick_switcher_hold_release_with(
+            Some(&snap),
+            t0 + Duration::from_millis(16),
+            Some(KeyModifiers::NONE),
+        );
+        assert!(matches!(no_commit_single, InputOutcome::None));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::RecentTabSwitcher {
+                selected: 0,
+                hold_cycling: false
+            }
+        ));
+
+        // Second Cmd+P while Cmd physically held enters hold_cycling + arms poll timer
+        ctrl.handle_key_at_with_os_mods(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
+            Some(&snap),
+            t0 + Duration::from_millis(24),
+            Some(KeyModifiers::SUPER),
+        );
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::RecentTabSwitcher {
+                selected: 1,
+                hold_cycling: true
+            }
+        ));
+        assert!(ctrl.next_quick_switcher_poll_at().is_some());
+
+        // Polling while Cmd still held returns None; polling once Cmd is released commits t2!
+        let still_held = ctrl.poll_quick_switcher_hold_release_with(
+            Some(&snap),
+            t0 + Duration::from_millis(40),
+            Some(KeyModifiers::SUPER),
+        );
+        assert!(matches!(still_held, InputOutcome::None));
+        let poll_commit = ctrl.poll_quick_switcher_hold_release_with(
+            Some(&snap),
+            t0 + Duration::from_millis(56),
+            Some(KeyModifiers::NONE),
+        );
+        assert!(matches!(
+            poll_commit,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
+        ));
+        assert!(!ctrl.overlay.is_open());
+        assert!(ctrl.next_quick_switcher_poll_at().is_none());
+
+        // 2b. Single Ctrl+Tab with OS modifier held immediately opens at selected=1,
+        //     arms the 16ms poller, and commits t2 when Ctrl is released!
+        ctrl.handle_key_at_with_os_mods(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL),
+            Some(&snap),
+            t0 + Duration::from_millis(60),
+            Some(KeyModifiers::CONTROL),
+        );
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::RecentTabSwitcher {
+                selected: 1,
+                hold_cycling: true
+            }
+        ));
+        assert!(ctrl.next_quick_switcher_poll_at().is_some());
+        let still_held_ctrl = ctrl.poll_quick_switcher_hold_release_with(
+            Some(&snap),
+            t0 + Duration::from_millis(76),
+            Some(KeyModifiers::CONTROL),
+        );
+        assert!(matches!(still_held_ctrl, InputOutcome::None));
+        let poll_commit_ctrl = ctrl.poll_quick_switcher_hold_release_with(
+            Some(&snap),
+            t0 + Duration::from_millis(92),
+            Some(KeyModifiers::NONE),
+        );
+        assert!(matches!(
+            poll_commit_ctrl,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
+        ));
+        assert!(!ctrl.overlay.is_open());
+        assert!(ctrl.next_quick_switcher_poll_at().is_none());
+
+        // Fast release on single Ctrl+Tab (OS reports NONE) commits t2 right away
+        let fast_ctrl_commit = ctrl.handle_key_at_with_os_mods(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL),
+            Some(&snap),
+            t0 + Duration::from_millis(100),
+            Some(KeyModifiers::NONE),
+        );
+        assert!(matches!(
+            fast_ctrl_commit,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
+        ));
+        assert!(!ctrl.overlay.is_open());
+
+        // 3. Single Cmd+P with OS reporting NONE stays open without committing;
+        //    follow-up Cmd+P with OS reporting NONE commits FocusTab("t2")!
+        ctrl.handle_key_at_with_os_mods(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
+            Some(&snap),
+            t0 + Duration::from_millis(120),
+            Some(KeyModifiers::NONE),
+        );
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::RecentTabSwitcher {
+                selected: 0,
+                hold_cycling: false
+            }
+        ));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), Some(&snap));
+
+        ctrl.handle_key_at_with_os_mods(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
+            Some(&snap),
+            t0 + Duration::from_millis(130),
+            Some(KeyModifiers::SUPER),
+        );
+        let fast_commit = ctrl.handle_key_at_with_os_mods(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
+            Some(&snap),
+            t0 + Duration::from_millis(140),
+            Some(KeyModifiers::NONE),
+        );
+        assert!(matches!(
+            fast_commit,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
+        ));
+        assert!(!ctrl.overlay.is_open());
+
+        // 4. Modifier(LeftSuper) after 2nd Cmd+P and Modifier(LeftControl) after 1st Ctrl+Tab
+        //    (crossterm release without :3) commit, while Repeat does not
+        ctrl.handle_key_at_with_os_mods(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
+            Some(&snap),
+            t0 + Duration::from_millis(200),
+            None,
+        );
+        ctrl.handle_key_at_with_os_mods(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
+            Some(&snap),
+            t0 + Duration::from_millis(210),
+            None,
+        );
+        let rep = ctrl.handle_key_at_with_os_mods(
+            KeyEvent::new_with_kind(
+                KeyCode::Modifier(ModifierKeyCode::LeftSuper),
+                KeyModifiers::SUPER,
+                KeyEventKind::Repeat,
+            ),
+            Some(&snap),
+            t0 + Duration::from_millis(220),
+            None,
+        );
+        assert!(matches!(rep, InputOutcome::None));
+        let press_rel = ctrl.handle_key_at_with_os_mods(
+            KeyEvent::new_with_kind(
+                KeyCode::Modifier(ModifierKeyCode::LeftSuper),
+                KeyModifiers::NONE,
+                KeyEventKind::Press,
+            ),
+            Some(&snap),
+            t0 + Duration::from_millis(240),
+            None,
+        );
+        assert!(matches!(
+            press_rel,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
+        ));
+
+        ctrl.handle_key_at_with_os_mods(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL),
+            Some(&snap),
+            t0 + Duration::from_millis(260),
+            None,
+        );
+        let press_rel_ctrl = ctrl.handle_key_at_with_os_mods(
+            KeyEvent::new_with_kind(
+                KeyCode::Modifier(ModifierKeyCode::LeftControl),
+                KeyModifiers::NONE,
+                KeyEventKind::Press,
+            ),
+            Some(&snap),
+            t0 + Duration::from_millis(280),
+            None,
+        );
+        assert!(matches!(
+            press_rel_ctrl,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
+        ));
     }
 }

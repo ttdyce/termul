@@ -6,11 +6,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use termul_core::{now_unix_secs, Axis, Direction, SplitId, SplitLeaf, SplitNode, Tab, TabId, TabLifecycle};
+use termul_core::{
+    now_unix_secs, Axis, Config, Direction, PaddingConfig, SplitId, SplitLeaf, SplitNode, Tab,
+    TabId, TabLifecycle,
+};
 use termul_proto::framing::{read_frame, write_frame};
 use termul_proto::{
-    ClientMsg, CommandAction, DirtyCell, MouseMode, ScrollbackAction, ScrollbackSelectionKind,
-    ServerMsg, UiSnapshot, FLAG_SELECTED, PROTOCOL_VERSION,
+    ClientMsg, CommandAction, DirtyCell, ExtractedItem, MouseMode, ScrollbackAction,
+    ScrollbackSelectionKind, SearchMode, SearchPreset, ServerMsg, UiSnapshot, FLAG_SELECTED,
+    PROTOCOL_VERSION,
 };
 use termul_store::Store;
 use tokio::net::unix::OwnedWriteHalf;
@@ -145,6 +149,8 @@ impl DaemonHarness {
             clipboard_texts: Vec::new(),
             notifications: Vec::new(),
             search_results: None,
+            search_error: None,
+            extracted_items: None,
             config_updates: Vec::new(),
         };
         client
@@ -201,6 +207,8 @@ struct TestClient {
     clipboard_texts: Vec<String>,
     notifications: Vec<String>,
     search_results: Option<Vec<termul_proto::SearchHit>>,
+    search_error: Option<String>,
+    extracted_items: Option<Vec<ExtractedItem>>,
     config_updates: Vec<termul_core::Config>,
 }
 
@@ -249,8 +257,12 @@ impl TestClient {
             ServerMsg::Notification { text, .. } => {
                 self.notifications.push(text.clone());
             }
-            ServerMsg::SearchResults { matches, .. } => {
+            ServerMsg::SearchResults { matches, error, .. } => {
                 self.search_results = Some(matches.clone());
+                self.search_error = error.clone();
+            }
+            ServerMsg::ExtractedItems { items, .. } => {
+                self.extracted_items = Some(items.clone());
             }
             ServerMsg::ConfigUpdated { config, .. } => {
                 self.config_updates.push((**config).clone());
@@ -338,7 +350,7 @@ async fn m1_core_pty_resize_detach_reattach() {
     c1.wait_until(Duration::from_secs(2), |c| {
         c.snapshot
             .as_ref()
-            .is_some_and(|s| s.splits[0].rect.width == 120 && s.splits[0].rect.height == 39)
+            .is_some_and(|s| s.splits[0].rect.width == 118 && s.splits[0].rect.height == 38)
     })
     .await;
 
@@ -491,6 +503,7 @@ async fn m3_scrollback_search_and_setup_keys() {
     c.send(ClientMsg::SearchScrollback {
         split_id: sid.clone(),
         query: "ROW_15_MARKER".to_string(),
+        mode: SearchMode::Plain,
     })
     .await;
     c.wait_until(Duration::from_secs(2), |cl| cl.search_results.is_some())
@@ -814,6 +827,7 @@ retention = "14d"
     c2.send(ClientMsg::SearchScrollback {
         split_id: sid1.clone(),
         query: "REBOOT_SURVIVE_XYZ".into(),
+        mode: SearchMode::Plain,
     })
     .await;
     c2.wait_until(Duration::from_secs(2), |cl| cl.search_results.is_some())
@@ -1353,8 +1367,8 @@ async fn m9_cli_oneshot_no_resize_and_sigterm_terminal_restore() {
     })
     .await;
     let snap = obs.snapshot.as_ref().unwrap();
-    assert_eq!(snap.splits[0].rect.width, 120);
-    assert_eq!(snap.splits[0].rect.height, 34);
+    assert_eq!(snap.splits[0].rect.width, 118);
+    assert_eq!(snap.splits[0].rect.height, 33);
 
     // 4. `termul ls` lists the running window and new tab
     let ls_out = Command::new(bin_path())
@@ -1480,15 +1494,15 @@ async fn quit_last_session_closes_window_and_status_bar_four_positions() {
     let mut h = DaemonHarness::new(None);
     let mut c = h.connect(100, 30).await;
 
-    // 1. Default status bar is Bottom: content starts at y=0, height=29
-    assert_eq!(c.snapshot.as_ref().unwrap().splits[0].rect, Rect::new(0, 0, 100, 29));
+    // 1. Default status bar is Bottom with default outer padding (1, 1, 1, 0): content at (1, 0, 98, 28)
+    assert_eq!(c.snapshot.as_ref().unwrap().splits[0].rect, Rect::new(1, 0, 98, 28));
 
     // 2. CLI `termul status-bar left|right|top|bottom` dynamically repositions splits
     for (arg, expected_rect) in [
-        ("left", Rect::new(24, 0, 76, 30)),
-        ("right", Rect::new(0, 0, 76, 30)),
-        ("top", Rect::new(0, 1, 100, 29)),
-        ("bottom", Rect::new(0, 0, 100, 29)),
+        ("left", Rect::new(25, 0, 74, 29)),
+        ("right", Rect::new(1, 0, 74, 29)),
+        ("top", Rect::new(1, 1, 98, 28)),
+        ("bottom", Rect::new(1, 0, 98, 28)),
     ] {
         let out = Command::new(bin_path())
             .args(["status-bar", arg])
@@ -1509,6 +1523,23 @@ async fn quit_last_session_closes_window_and_status_bar_four_positions() {
         })
         .await;
     }
+
+    // 2b. Live padding update via UpdateConfig persists and resizes splits
+    let zero_pad_cfg = Config {
+        padding: PaddingConfig::ZERO,
+        ..Config::default()
+    };
+    c.send(ClientMsg::Action(CommandAction::UpdateConfig(Box::new(
+        zero_pad_cfg,
+    ))))
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.splits.first().is_some_and(|sp| sp.rect == Rect::new(0, 0, 100, 29)))
+    })
+    .await;
+    assert_eq!(Config::load_checked(&h.cfg).unwrap().padding, PaddingConfig::ZERO);
 
     // 3. Create second window "second", exit its last shell -> closes "second" & migrates back to "main"
     c.send(ClientMsg::Action(CommandAction::CreateWindow {
@@ -1783,6 +1814,207 @@ async fn scrollback_mode_e2e() {
     c.wait_until(Duration::from_secs(3), |cl| {
         cl.display_offsets.get(&sid).copied().unwrap_or(1) == 0
             && cl.split_text(&sid).contains("EXIT_SB_OK")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tmux_features_e2e_pane_move_layout_focus_titles_search_extract_and_shell() {
+    let custom_cfg = r#"
+default_shell = "/bin/sh"
+use_pane_title = true
+"#;
+    let h = DaemonHarness::new(Some(custom_cfg));
+    let mut c = h.connect(100, 30).await;
+    let tab1_id = c.snapshot.as_ref().unwrap().active_tab.clone();
+    let split1_id = c.snapshot.as_ref().unwrap().focused_split.clone();
+
+    // Verify default_shell spawned /bin/sh and supports OSC 2 pane title + output
+    c.send(ClientMsg::InputBytes {
+        split_id: split1_id.clone(),
+        bytes: b"printf '\\033]2;custom-pane-title\\007'; echo 'URL https://termul.dev/docs commit deadbeef123'\n".to_vec(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(4), |cl| {
+        cl.split_text(&split1_id).contains("https://termul.dev/docs")
+            && cl.snapshot.as_ref().is_some_and(|s| {
+                s.tabs.iter().any(|t| t.id == tab1_id && t.title == "custom-pane-title")
+            })
+    })
+    .await;
+
+    // Regex & Preset SearchScrollback + invalid regex error + ExtractPaneItems
+    c.search_results = None;
+    c.send(ClientMsg::SearchScrollback {
+        split_id: split1_id.clone(),
+        query: String::new(),
+        mode: SearchMode::Preset(SearchPreset::Url),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| cl.search_results.is_some())
+        .await;
+    assert!(c
+        .search_results
+        .as_ref()
+        .unwrap()
+        .iter()
+        .any(|h| h.matched_text == "https://termul.dev/docs"));
+
+    c.search_results = None;
+    c.search_error = None;
+    c.send(ClientMsg::SearchScrollback {
+        split_id: split1_id.clone(),
+        query: "[unclosed".into(),
+        mode: SearchMode::Regex,
+    })
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| cl.search_error.is_some())
+        .await;
+
+    c.send(ClientMsg::ExtractPaneItems {
+        split_id: split1_id.clone(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| cl.extracted_items.is_some())
+        .await;
+    assert!(c
+        .extracted_items
+        .as_ref()
+        .unwrap()
+        .iter()
+        .any(|i| i.target == "https://termul.dev/docs"));
+
+    // Create tab 2, JoinPane from tab 2 into tab 1, then CLI `focus` / `layout` / `pane break`
+    c.send(ClientMsg::Action(CommandAction::NewTab {
+        title: Some("tab2".into()),
+        cmd: None,
+    }))
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.tabs.len() == 2 && s.active_tab != tab1_id)
+    })
+    .await;
+    let tab2_id = c.snapshot.as_ref().unwrap().active_tab.clone();
+    let split2_id = c.snapshot.as_ref().unwrap().focused_split.clone();
+
+    c.send(ClientMsg::Action(CommandAction::FocusTab(tab1_id.clone())))
+        .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.active_tab == tab1_id)
+    })
+    .await;
+
+    c.send(ClientMsg::Action(CommandAction::JoinPane {
+        source_tab: tab2_id,
+        source_split: Some(split2_id.clone()),
+        axis: Axis::Horizontal,
+    }))
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.tabs.len() == 1 && s.splits.len() == 2 && s.focused_split == split2_id)
+    })
+    .await;
+
+    let run_cli = |args: &[&str]| {
+        Command::new(bin_path())
+            .args(args)
+            .env("TERMUL_SOCKET", &h.sock)
+            .env("TERMUL_DB", &h.db)
+            .env("TERMUL_CONFIG", &h.cfg)
+            .env("TERMUL_NO_DAEMON_AUTOSTART", "1")
+            .output()
+            .expect("run termul cli")
+    };
+
+    // CLI `focus left` -> `focus last`
+    assert!(run_cli(&["focus", "left"]).status.success());
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.focused_split == split1_id)
+    })
+    .await;
+    assert!(run_cli(&["focus", "last"]).status.success());
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.focused_split == split2_id)
+    })
+    .await;
+
+    // CLI `layout even-v` stacks splits vertically (top/bottom)
+    assert!(run_cli(&["layout", "even-v"]).status.success());
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| {
+            s.splits.len() == 2 && s.splits[0].rect.x == s.splits[1].rect.x && s.splits[0].rect.y != s.splits[1].rect.y
+        })
+    })
+    .await;
+
+    // CLI `pane break` moves focused split into a new tab
+    assert!(run_cli(&["pane", "break"]).status.success());
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.tabs.len() == 2 && s.splits.len() == 1 && s.focused_split == split2_id)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn move_tab_to_window_e2e() {
+    let h = DaemonHarness::new(None);
+    let mut c = h.connect(100, 30).await;
+
+    c.send(ClientMsg::Action(CommandAction::NewTab {
+        title: Some("ops-job".into()),
+        cmd: None,
+    }))
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.tabs.len() == 2 && s.tabs.iter().any(|t| t.title == "ops-job"))
+    })
+    .await;
+
+    let run_cli = |args: &[&str]| {
+        Command::new(bin_path())
+            .args(args)
+            .env("TERMUL_SOCKET", &h.sock)
+            .env("TERMUL_DB", &h.db)
+            .env("TERMUL_CONFIG", &h.cfg)
+            .env("TERMUL_NO_DAEMON_AUTOSTART", "1")
+            .output()
+            .expect("run termul cli")
+    };
+
+    // Moving active tab "ops-job" to a new window "ops" creates "ops" with 1 tab
+    let out = run_cli(&["tab", "move", "ops"]);
+    assert!(out.status.success(), "tab move ops failed: {}", String::from_utf8_lossy(&out.stderr));
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| {
+            s.tabs.len() == 1
+                && s.windows.iter().any(|w| w.name == "ops" && w.tab_count == 1)
+        })
+    })
+    .await;
+
+    // Move remaining tab with --follow into "ops" -> "ops" now has 2 tabs and becomes current
+    let out2 = run_cli(&["tab", "move", "ops", "--follow"]);
+    assert!(out2.status.success(), "tab move ops --follow failed: {}", String::from_utf8_lossy(&out2.stderr));
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| {
+            s.window_name == "ops"
+                && s.tabs.len() == 2
+                && s.tabs.iter().any(|t| t.title == "ops-job")
+        })
     })
     .await;
 }

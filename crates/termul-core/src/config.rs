@@ -6,6 +6,11 @@ use tracing::warn;
 
 const MAX_DURATION_SECS: u64 = i64::MAX as u64;
 pub const DEFAULT_SIDEBAR_WIDTH: u16 = 24;
+pub const DEFAULT_PADDING_LEFT: u16 = 1;
+pub const DEFAULT_PADDING_RIGHT: u16 = 1;
+pub const DEFAULT_PADDING_BOTTOM: u16 = 1;
+pub const DEFAULT_PADDING_TOP: u16 = 0;
+pub const MAX_PADDING: u16 = 8;
 
 fn default_tab_bar_width() -> u16 {
     DEFAULT_SIDEBAR_WIDTH
@@ -13,6 +18,10 @@ fn default_tab_bar_width() -> u16 {
 
 fn default_dim_inactive_splits() -> bool {
     true
+}
+
+fn default_repeat_timeout_ms() -> u64 {
+    600
 }
 
 #[derive(Debug)]
@@ -50,6 +59,13 @@ pub struct Config {
     pub nerd_fonts: NerdFontsMode,
     #[serde(default = "default_dim_inactive_splits")]
     pub dim_inactive_splits: bool,
+    pub default_shell: Option<String>,
+    pub set_titles: bool,
+    pub use_pane_title: bool,
+    pub vim_navigator: bool,
+    #[serde(default = "default_repeat_timeout_ms")]
+    pub repeat_timeout_ms: u64,
+    pub padding: PaddingConfig,
     pub keys: KeysConfig,
     pub archive: ArchiveConfig,
     pub persistence: PersistenceConfig,
@@ -64,6 +80,12 @@ impl Default for Config {
             tab_bar_width: DEFAULT_SIDEBAR_WIDTH,
             nerd_fonts: NerdFontsMode::Auto,
             dim_inactive_splits: true,
+            default_shell: None,
+            set_titles: false,
+            use_pane_title: false,
+            vim_navigator: false,
+            repeat_timeout_ms: default_repeat_timeout_ms(),
+            padding: PaddingConfig::default(),
             keys: KeysConfig::default(),
             archive: ArchiveConfig::default(),
             persistence: PersistenceConfig::default(),
@@ -120,6 +142,96 @@ impl Config {
         }
         Ok(())
     }
+
+    /// Returns effective outer viewport padding clamped to the current terminal dimensions.
+    pub fn effective_padding(&self, cols: u16, rows: u16) -> PaddingConfig {
+        self.padding
+            .effective_for_size(cols, rows, self.tab_bar_position)
+    }
+
+    /// Computes `(bar_rect, content_rect)` taking `tab_bar_position`, `tab_bar_width`,
+    /// and outer viewport `padding` into account.
+    pub fn layout_rects(&self, cols: u16, rows: u16) -> (Rect, Rect) {
+        self.tab_bar_position
+            .layout_rects_with_padding(cols, rows, self.tab_bar_width, self.padding)
+    }
+}
+
+/// Configurable outer viewport padding in terminal cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaddingConfig {
+    pub left: u16,
+    pub right: u16,
+    pub bottom: u16,
+    pub top: u16,
+}
+
+impl Default for PaddingConfig {
+    fn default() -> Self {
+        Self {
+            left: DEFAULT_PADDING_LEFT,
+            right: DEFAULT_PADDING_RIGHT,
+            bottom: DEFAULT_PADDING_BOTTOM,
+            top: DEFAULT_PADDING_TOP,
+        }
+    }
+}
+
+impl PaddingConfig {
+    pub const ZERO: Self = Self {
+        left: 0,
+        right: 0,
+        bottom: 0,
+        top: 0,
+    };
+
+    pub fn is_zero(self) -> bool {
+        self.left == 0 && self.right == 0 && self.bottom == 0 && self.top == 0
+    }
+
+    pub fn clamped(self) -> Self {
+        Self {
+            left: self.left.min(MAX_PADDING),
+            right: self.right.min(MAX_PADDING),
+            bottom: self.bottom.min(MAX_PADDING),
+            top: self.top.min(MAX_PADDING),
+        }
+    }
+
+    /// Dynamically collapses padding on small terminals so the content and tab bar
+    /// always keep usable non-zero dimensions.
+    pub fn effective_for_size(self, cols: u16, rows: u16, pos: TabBarPosition) -> Self {
+        let p = self.clamped();
+        let min_inner_w: u16 = if pos.is_vertical() { 24 } else { 16 };
+        let min_inner_h: u16 = if pos.is_vertical() { 6 } else { 8 };
+        let avail_x = cols.saturating_sub(min_inner_w);
+        let avail_y = rows.saturating_sub(min_inner_h);
+
+        let fit_pair = |a: u16, b: u16, budget: u16| -> (u16, u16) {
+            if a.saturating_add(b) <= budget {
+                return (a, b);
+            }
+            if a == b {
+                let each = a.min(budget / 2);
+                return (each, each);
+            }
+            let half = budget / 2;
+            let a_fit = a.min(half);
+            let b_fit = b.min(budget.saturating_sub(a_fit));
+            let rem = budget.saturating_sub(a_fit.saturating_add(b_fit));
+            (a_fit.saturating_add(rem.min(a.saturating_sub(a_fit))), b_fit)
+        };
+
+        let (left, right) = fit_pair(p.left, p.right, avail_x);
+        let (top, bottom) = fit_pair(p.top, p.bottom, avail_y);
+        Self {
+            left,
+            right,
+            bottom,
+            top,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,38 +248,59 @@ impl TabBarPosition {
         matches!(self, Self::Left | Self::Right)
     }
 
-    /// Computes `(bar_rect, content_rect)` for a terminal of `(cols, rows)`.
+    /// Computes `(bar_rect, content_rect)` for a terminal of `(cols, rows)` without outer padding.
+    pub fn layout_rects(self, cols: u16, rows: u16, sidebar_width: u16) -> (Rect, Rect) {
+        self.layout_rects_with_padding(cols, rows, sidebar_width, PaddingConfig::ZERO)
+    }
+
+    /// Computes `(bar_rect, content_rect)` for a terminal of `(cols, rows)` with outer viewport padding.
     /// Both server (`content_area`) and client (`Renderer`) use this so splits,
     /// borders, and hit regions stay aligned.
-    pub fn layout_rects(self, cols: u16, rows: u16, sidebar_width: u16) -> (Rect, Rect) {
+    pub fn layout_rects_with_padding(
+        self,
+        cols: u16,
+        rows: u16,
+        sidebar_width: u16,
+        padding: PaddingConfig,
+    ) -> (Rect, Rect) {
         let cols = cols.max(1);
         let rows = rows.max(1);
+        let pad = padding.effective_for_size(cols, rows, self);
+        let ix = pad.left;
+        let iy = pad.top;
+        let iw = cols.saturating_sub(pad.left.saturating_add(pad.right)).max(1);
+        let ih = rows.saturating_sub(pad.top.saturating_add(pad.bottom)).max(1);
         match self {
             Self::Top => {
-                let bar = Rect::new(0, 0, cols, 1);
-                let content_y = 1u16.min(rows.saturating_sub(1));
-                let content = Rect::new(0, content_y, cols, rows.saturating_sub(1).max(1));
+                let bar = Rect::new(ix, iy, iw, 1);
+                let content_y = iy.saturating_add(1u16.min(ih.saturating_sub(1)));
+                let content = Rect::new(ix, content_y, iw, ih.saturating_sub(1).max(1));
                 (bar, content)
             }
             Self::Bottom => {
-                let bar_y = rows.saturating_sub(1);
-                let bar = Rect::new(0, bar_y, cols, 1);
-                let content = Rect::new(0, 0, cols, rows.saturating_sub(1).max(1));
+                let bar_y = iy.saturating_add(ih.saturating_sub(1));
+                let bar = Rect::new(ix, bar_y, iw, 1);
+                let content = Rect::new(ix, iy, iw, ih.saturating_sub(1).max(1));
                 (bar, content)
             }
             Self::Left => {
-                let max_bar = cols.saturating_sub(1).min(cols / 2);
+                let max_bar = iw.saturating_sub(1).min(iw / 2);
                 let bw = sidebar_width.clamp(8, 48).min(max_bar);
-                let bar = Rect::new(0, 0, bw, rows);
-                let content = Rect::new(bw, 0, cols.saturating_sub(bw).max(1), rows);
+                let bar = Rect::new(ix, iy, bw, ih);
+                let content = Rect::new(
+                    ix.saturating_add(bw),
+                    iy,
+                    iw.saturating_sub(bw).max(1),
+                    ih,
+                );
                 (bar, content)
             }
             Self::Right => {
-                let max_bar = cols.saturating_sub(1).min(cols / 2);
+                let max_bar = iw.saturating_sub(1).min(iw / 2);
                 let bw = sidebar_width.clamp(8, 48).min(max_bar);
-                let content_w = cols.saturating_sub(bw).max(1);
-                let bar = Rect::new(content_w, 0, cols.saturating_sub(content_w), rows);
-                let content = Rect::new(0, 0, content_w, rows);
+                let content_w = iw.saturating_sub(bw).max(1);
+                let bar = Rect::new(ix.saturating_add(content_w), iy, iw.saturating_sub(content_w), ih);
+                let content = Rect::new(ix, iy, content_w, ih);
                 (bar, content)
             }
         }
@@ -244,34 +377,274 @@ impl<'de> Deserialize<'de> for NerdFontsMode {
     }
 }
 
+/// One or more key combinations/chords bound to an action.
+/// Accepts either a single string or a list of strings in TOML (`""` disables the binding).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyBindingList(pub Vec<String>);
+
+impl KeyBindingList {
+    pub fn single(s: &str) -> Self {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            Self(Vec::new())
+        } else {
+            Self(vec![trimmed.to_string()])
+        }
+    }
+
+    pub fn from_slice(items: &[&str]) -> Self {
+        Self(
+            items
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+        )
+    }
+
+    pub fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn primary(&self) -> &str {
+        self.0.first().map(String::as_str).unwrap_or("")
+    }
+}
+
+impl From<&str> for KeyBindingList {
+    fn from(value: &str) -> Self {
+        Self::single(value)
+    }
+}
+
+impl From<String> for KeyBindingList {
+    fn from(value: String) -> Self {
+        Self::single(&value)
+    }
+}
+
+impl From<Vec<String>> for KeyBindingList {
+    fn from(values: Vec<String>) -> Self {
+        Self(
+            values
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        )
+    }
+}
+
+impl PartialEq<&str> for KeyBindingList {
+    fn eq(&self, other: &&str) -> bool {
+        if other.trim().is_empty() {
+            self.0.is_empty()
+        } else {
+            self.0.len() == 1 && self.0[0] == *other
+        }
+    }
+}
+
+impl Serialize for KeyBindingList {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            match self.0.len() {
+                0 => serializer.serialize_str(""),
+                1 => serializer.serialize_str(&self.0[0]),
+                _ => self.0.serialize(serializer),
+            }
+        } else {
+            self.0.serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for KeyBindingList {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            struct HumanVisitor;
+            impl<'de> serde::de::Visitor<'de> for HumanVisitor {
+                type Value = KeyBindingList;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a key binding string or array of key binding strings")
+                }
+
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(KeyBindingList::single(v))
+                }
+
+                fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(KeyBindingList::single(&v))
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(item) = seq.next_element::<String>()? {
+                        let trimmed = item.trim();
+                        if !trimmed.is_empty() {
+                            out.push(trimmed.to_string());
+                        }
+                    }
+                    Ok(KeyBindingList(out))
+                }
+            }
+            deserializer.deserialize_any(HumanVisitor)
+        } else {
+            let items = Vec::<String>::deserialize(deserializer)?;
+            Ok(KeyBindingList(items))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrefixChordsConfig {
+    pub last_tab: KeyBindingList,
+    #[serde(alias = "recent_tabs", alias = "recent_tab_switcher")]
+    pub quick_switcher: KeyBindingList,
+    pub command_palette: KeyBindingList,
+    pub key_bindings: KeyBindingList,
+    pub search: KeyBindingList,
+    pub new_tab: KeyBindingList,
+    pub close_split_or_tab: KeyBindingList,
+    pub split_horizontal: KeyBindingList,
+    pub split_vertical: KeyBindingList,
+    pub focus_left: KeyBindingList,
+    pub focus_down: KeyBindingList,
+    pub focus_up: KeyBindingList,
+    pub focus_right: KeyBindingList,
+    pub resize_left: KeyBindingList,
+    pub resize_down: KeyBindingList,
+    pub resize_up: KeyBindingList,
+    pub resize_right: KeyBindingList,
+    pub toggle_zoom: KeyBindingList,
+    pub toggle_pin: KeyBindingList,
+    pub save_favorite: KeyBindingList,
+    pub archive_tab: KeyBindingList,
+    pub archive_drawer: KeyBindingList,
+    pub window_switcher: KeyBindingList,
+    pub create_window: KeyBindingList,
+    pub rename_window: KeyBindingList,
+    pub delete_window: KeyBindingList,
+    pub next_window: KeyBindingList,
+    pub prev_window: KeyBindingList,
+    pub rename_tab: KeyBindingList,
+    pub next_tab: KeyBindingList,
+    pub prev_tab: KeyBindingList,
+    pub focus_first_tab: KeyBindingList,
+    pub focus_last_tab_index: KeyBindingList,
+    pub scrollback_mode: KeyBindingList,
+    pub scrollback_page_up: KeyBindingList,
+    pub detach: KeyBindingList,
+    pub send_prefix: KeyBindingList,
+    pub next_layout: KeyBindingList,
+    pub join_pane: KeyBindingList,
+    pub send_pane: KeyBindingList,
+    pub break_pane: KeyBindingList,
+    pub path_picker: KeyBindingList,
+    pub copy_cwd: KeyBindingList,
+    pub focus_last_split: KeyBindingList,
+    pub move_tab_to_window: KeyBindingList,
+}
+
+impl Default for PrefixChordsConfig {
+    fn default() -> Self {
+        Self {
+            last_tab: KeyBindingList::from_slice(&["tab"]),
+            quick_switcher: KeyBindingList::from_slice(&["p"]),
+            command_palette: KeyBindingList::from_slice(&[":", "space"]),
+            key_bindings: KeyBindingList::from_slice(&["?"]),
+            search: KeyBindingList::from_slice(&["/"]),
+            new_tab: KeyBindingList::from_slice(&["c"]),
+            close_split_or_tab: KeyBindingList::from_slice(&["x"]),
+            split_horizontal: KeyBindingList::from_slice(&["\\", "v"]),
+            split_vertical: KeyBindingList::from_slice(&["-", "s"]),
+            focus_left: KeyBindingList::from_slice(&["h", "left"]),
+            focus_down: KeyBindingList::from_slice(&["j", "down"]),
+            focus_up: KeyBindingList::from_slice(&["k", "up"]),
+            focus_right: KeyBindingList::from_slice(&["l", "right"]),
+            resize_left: KeyBindingList::from_slice(&["H"]),
+            resize_down: KeyBindingList::from_slice(&["J"]),
+            resize_up: KeyBindingList::from_slice(&["K"]),
+            resize_right: KeyBindingList::from_slice(&["L"]),
+            toggle_zoom: KeyBindingList::from_slice(&["z"]),
+            toggle_pin: KeyBindingList::from_slice(&["i"]),
+            save_favorite: KeyBindingList::from_slice(&["*"]),
+            archive_tab: KeyBindingList::from_slice(&["a"]),
+            archive_drawer: KeyBindingList::from_slice(&["A"]),
+            window_switcher: KeyBindingList::from_slice(&["w"]),
+            create_window: KeyBindingList::from_slice(&["W"]),
+            rename_window: KeyBindingList::from_slice(&["R"]),
+            delete_window: KeyBindingList::from_slice(&["X"]),
+            next_window: KeyBindingList::from_slice(&[")"]),
+            prev_window: KeyBindingList::from_slice(&["("]),
+            rename_tab: KeyBindingList::from_slice(&["r"]),
+            next_tab: KeyBindingList::from_slice(&["]", "}"]),
+            prev_tab: KeyBindingList::from_slice(&["{"]),
+            focus_first_tab: KeyBindingList::empty(),
+            focus_last_tab_index: KeyBindingList::from_slice(&["0"]),
+            scrollback_mode: KeyBindingList::from_slice(&["["]),
+            scrollback_page_up: KeyBindingList::from_slice(&["pageup"]),
+            detach: KeyBindingList::from_slice(&["d"]),
+            send_prefix: KeyBindingList::empty(),
+            next_layout: KeyBindingList::from_slice(&["="]),
+            join_pane: KeyBindingList::from_slice(&["@"]),
+            send_pane: KeyBindingList::from_slice(&[">"]),
+            break_pane: KeyBindingList::from_slice(&["!"]),
+            path_picker: KeyBindingList::from_slice(&["f"]),
+            copy_cwd: KeyBindingList::from_slice(&["Y"]),
+            focus_last_split: KeyBindingList::from_slice(&[";"]),
+            move_tab_to_window: KeyBindingList::from_slice(&["m"]),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeysConfig {
-    pub prefix: String,
-    pub quick_switcher: String,
-    pub command_palette: String,
-    pub search: String,
-    pub prev_tab: String,
-    pub next_tab: String,
-    pub prev_window: String,
-    pub next_window: String,
-    pub last_window: String,
-    pub settings: String,
+    pub prefix: KeyBindingList,
+    #[serde(alias = "recent_tabs", alias = "recent_tab_switcher")]
+    pub quick_switcher: KeyBindingList,
+    pub command_palette: KeyBindingList,
+    pub search: KeyBindingList,
+    pub new_tab: KeyBindingList,
+    pub prev_tab: KeyBindingList,
+    pub next_tab: KeyBindingList,
+    pub prev_window: KeyBindingList,
+    pub next_window: KeyBindingList,
+    pub last_window: KeyBindingList,
+    pub settings: KeyBindingList,
+    pub prefix_chords: PrefixChordsConfig,
 }
 
 impl Default for KeysConfig {
     fn default() -> Self {
         Self {
-            prefix: "ctrl+space".to_string(),
-            quick_switcher: "cmd+p".to_string(),
-            command_palette: "shift+cmd+p".to_string(),
-            search: "cmd+f".to_string(),
-            prev_tab: "shift+left".to_string(),
-            next_tab: "shift+right".to_string(),
-            prev_window: "ctrl+shift+left".to_string(),
-            next_window: "ctrl+shift+right".to_string(),
-            last_window: "alt+tab".to_string(),
-            settings: "cmd+,".to_string(),
+            prefix: KeyBindingList::single("ctrl+space"),
+            quick_switcher: KeyBindingList::from_slice(&["cmd+p", "ctrl+tab"]),
+            command_palette: KeyBindingList::single("shift+cmd+p"),
+            search: KeyBindingList::single("cmd+f"),
+            new_tab: KeyBindingList::single("cmd+t"),
+            prev_tab: KeyBindingList::single("shift+left"),
+            next_tab: KeyBindingList::single("shift+right"),
+            prev_window: KeyBindingList::single("ctrl+shift+left"),
+            next_window: KeyBindingList::single("ctrl+shift+right"),
+            last_window: KeyBindingList::single("alt+tab"),
+            settings: KeyBindingList::single("cmd+,"),
+            prefix_chords: PrefixChordsConfig::default(),
         }
     }
 }
@@ -539,5 +912,205 @@ retention = "999999999999y"
         assert_eq!(reloaded, custom);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_binding_list_and_new_tmux_config_options() {
+        let cfg: Config = toml::from_str(
+            r#"
+default_shell = "/usr/local/bin/fish"
+set_titles = true
+use_pane_title = true
+vim_navigator = true
+repeat_timeout_ms = 450
+
+[keys]
+prefix = "ctrl+a"
+prev_tab = ["shift+left", "alt+H"]
+next_tab = ["shift+right", "alt+L"]
+last_window = ""
+
+[keys.prefix_chords]
+next_layout = "space"
+join_pane = ["j", "@"]
+send_pane = "s"
+focus_first_tab = "0"
+focus_last_tab_index = "9"
+send_prefix = "ctrl+a"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.default_shell.as_deref(), Some("/usr/local/bin/fish"));
+        assert!(cfg.set_titles);
+        assert!(cfg.use_pane_title);
+        assert!(cfg.vim_navigator);
+        assert_eq!(cfg.repeat_timeout_ms, 450);
+
+        assert_eq!(cfg.keys.prefix, "ctrl+a");
+        assert_eq!(cfg.keys.prev_tab.as_slice(), &["shift+left", "alt+H"]);
+        assert_eq!(cfg.keys.next_tab.as_slice(), &["shift+right", "alt+L"]);
+        assert!(cfg.keys.last_window.is_empty());
+
+        assert_eq!(cfg.keys.prefix_chords.next_layout, "space");
+        assert_eq!(cfg.keys.prefix_chords.join_pane.as_slice(), &["j", "@"]);
+        assert_eq!(cfg.keys.prefix_chords.send_pane, "s");
+        assert_eq!(cfg.keys.prefix_chords.focus_first_tab, "0");
+        assert_eq!(cfg.keys.prefix_chords.focus_last_tab_index, "9");
+        assert_eq!(cfg.keys.prefix_chords.send_prefix, "ctrl+a");
+        // Unspecified chords retain defaults
+        assert_eq!(cfg.keys.prefix_chords.new_tab, "c");
+        assert_eq!(cfg.keys.prefix_chords.split_horizontal.as_slice(), &["\\", "v"]);
+        assert_eq!(cfg.keys.prefix_chords.move_tab_to_window, "m");
+
+        let custom_move: Config = toml::from_str(
+            r#"
+[keys.prefix_chords]
+move_tab_to_window = "M"
+"#,
+        )
+        .unwrap();
+        assert_eq!(custom_move.keys.prefix_chords.move_tab_to_window, "M");
+
+        // Default quick_switcher binds both cmd+p and ctrl+tab, and accepts aliases
+        let def = Config::default();
+        assert_eq!(def.keys.quick_switcher.as_slice(), &["cmd+p", "ctrl+tab"]);
+        let alias_recent_tabs: Config = toml::from_str(
+            r#"
+[keys]
+recent_tabs = "ctrl+tab"
+"#,
+        )
+        .unwrap();
+        assert_eq!(alias_recent_tabs.keys.quick_switcher.as_slice(), &["ctrl+tab"]);
+        let alias_recent_switcher: Config = toml::from_str(
+            r#"
+[keys]
+recent_tab_switcher = ["cmd+p", "alt+grave"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            alias_recent_switcher.keys.quick_switcher.as_slice(),
+            &["cmd+p", "alt+grave"]
+        );
+
+        // TOML round-trip
+        let dir = std::env::temp_dir().join(format!("termul-cfg-keys-{}", uuid::Uuid::new_v4()));
+        let saved = dir.join("config.toml");
+        cfg.save_to_path(&saved).unwrap();
+        let reloaded = Config::load_checked(&saved).unwrap();
+        assert_eq!(reloaded, cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn padding_config_defaults_clamping_layout_and_toml_roundtrip() {
+        let def = Config::default();
+        assert_eq!(
+            def.padding,
+            PaddingConfig {
+                left: 1,
+                right: 1,
+                bottom: 1,
+                top: 0,
+            }
+        );
+
+        // Default layout rects for all 4 tab bar positions on 100x30
+        assert_eq!(
+            def.layout_rects(100, 30),
+            (Rect::new(1, 28, 98, 1), Rect::new(1, 0, 98, 28))
+        );
+        let top_cfg = Config {
+            tab_bar_position: TabBarPosition::Top,
+            ..def.clone()
+        };
+        assert_eq!(
+            top_cfg.layout_rects(100, 30),
+            (Rect::new(1, 0, 98, 1), Rect::new(1, 1, 98, 28))
+        );
+        let left_cfg = Config {
+            tab_bar_position: TabBarPosition::Left,
+            ..def.clone()
+        };
+        assert_eq!(
+            left_cfg.layout_rects(100, 30),
+            (Rect::new(1, 0, 24, 29), Rect::new(25, 0, 74, 29))
+        );
+        let right_cfg = Config {
+            tab_bar_position: TabBarPosition::Right,
+            ..def.clone()
+        };
+        assert_eq!(
+            right_cfg.layout_rects(100, 30),
+            (Rect::new(75, 0, 24, 29), Rect::new(1, 0, 74, 29))
+        );
+
+        // Zero padding matches unpadded layout_rects
+        let zero_cfg = Config {
+            padding: PaddingConfig::ZERO,
+            ..def.clone()
+        };
+        assert_eq!(
+            zero_cfg.layout_rects(100, 30),
+            (Rect::new(0, 29, 100, 1), Rect::new(0, 0, 100, 29))
+        );
+
+        // Asymmetric [padding] TOML overrides & clamping at MAX_PADDING (8)
+        let custom: Config = toml::from_str(
+            r#"
+[padding]
+left = 3
+right = 20
+bottom = 2
+top = 1
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            custom.padding.clamped(),
+            PaddingConfig {
+                left: 3,
+                right: 8,
+                bottom: 2,
+                top: 1,
+            }
+        );
+
+        let dir = std::env::temp_dir().join(format!("termul-cfg-pad-{}", uuid::Uuid::new_v4()));
+        let saved = dir.join("config.toml");
+        custom.save_to_path(&saved).unwrap();
+        let reloaded = Config::load_checked(&saved).unwrap();
+        assert_eq!(reloaded.padding, custom.padding);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Tiny screen clamping collapses padding safely and preserves non-zero dimensions
+        for &(cols, rows) in &[(1u16, 1u16), (10, 5), (12, 6), (17, 8), (25, 7)] {
+            for pos in [
+                TabBarPosition::Bottom,
+                TabBarPosition::Top,
+                TabBarPosition::Left,
+                TabBarPosition::Right,
+            ] {
+                let c = Config {
+                    tab_bar_position: pos,
+                    padding: PaddingConfig {
+                        left: 4,
+                        right: 4,
+                        bottom: 3,
+                        top: 2,
+                    },
+                    ..Config::default()
+                };
+                let eff = c.effective_padding(cols, rows);
+                assert!(eff.left + eff.right < cols || cols <= 1);
+                assert!(eff.top + eff.bottom < rows || rows <= 1);
+                let (bar, content) = c.layout_rects(cols, rows);
+                assert!(content.width >= 1 && content.height >= 1);
+                assert!(content.right() <= cols && content.bottom() <= rows);
+                assert!(bar.right() <= cols && bar.bottom() <= rows);
+            }
+        }
     }
 }

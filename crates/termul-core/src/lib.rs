@@ -6,16 +6,17 @@ pub mod paths;
 pub mod ssh;
 pub mod theme;
 
-pub use bsp::{BorderSegment, Rect, RemoveResult};
+pub use bsp::{BorderSegment, ExtractResult, Rect, RemoveResult};
 pub use config::{
-    ArchiveConfig, Config, ConfigError, HydrateStrategy, KeysConfig, NerdFontsMode,
-    PersistenceConfig, ShowUserMode, SshConfig, SshStyleRule, TabBarPosition,
+    ArchiveConfig, Config, ConfigError, HydrateStrategy, KeyBindingList, KeysConfig, NerdFontsMode,
+    PaddingConfig, PersistenceConfig, PrefixChordsConfig, ShowUserMode, SshConfig, SshStyleRule,
+    TabBarPosition,
 };
 pub use model::{
-    now_unix_secs, Axis, BlueprintNode, Direction, FavoriteBlueprint, FavoriteId, PtyId, SplitId,
-    SplitLeaf, SplitNode, SshContext, Tab, TabId, TabLifecycle, Window, WindowId,
+    now_unix_secs, Axis, BlueprintNode, Direction, FavoriteBlueprint, FavoriteId, LayoutPreset,
+    PtyId, SplitId, SplitLeaf, SplitNode, SshContext, Tab, TabId, TabLifecycle, Window, WindowId,
 };
-pub use naming::{compute_tab_title, is_shell_process};
+pub use naming::{compute_tab_title, compute_tab_title_with_options, is_shell_process, is_vim_process};
 pub use paths::{
     config_path, db_path, pid_path, pid_path_for_socket, socket_path, socket_path_within_limit,
 };

@@ -8,7 +8,7 @@ use termul_client::overlays::format_key_bindings_plain;
 use termul_client::{
     kill_server, query_status, run_client, send_action, send_action_if_running, KillServerOutcome,
 };
-use termul_core::{config_path, Axis, Config, TabBarPosition};
+use termul_core::{config_path, Axis, Config, Direction, LayoutPreset, TabBarPosition, TabId};
 use termul_proto::CommandAction;
 
 #[derive(Debug, Parser)]
@@ -59,6 +59,18 @@ enum Commands {
     Window(WindowArgs),
     /// Split the focused pane
     Split(SplitArgs),
+    /// Focus an adjacent split or the last-used split (for vim-tmux-navigator integration)
+    Focus {
+        #[arg(value_enum)]
+        target: FocusTargetArg,
+    },
+    /// Apply or cycle split layout presets
+    Layout {
+        #[arg(value_enum)]
+        preset: LayoutArg,
+    },
+    /// Move panes between tabs (join, send, break)
+    Pane(PaneArgs),
     /// Archive the active tab
     Archive,
     /// Manage saved favorite blueprints
@@ -119,6 +131,14 @@ enum TabCmd {
     },
     /// Pin all active tabs in the current window
     PinAll,
+    /// Move the active tab to another window (creating it if it doesn't exist)
+    Move {
+        /// Destination window name or ID
+        window: String,
+        /// Switch the client to the destination window after moving
+        #[arg(long)]
+        follow: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -179,6 +199,64 @@ struct SplitArgs {
     /// Split vertically (top/bottom)
     #[arg(long)]
     vertical: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum FocusTargetArg {
+    Left,
+    Down,
+    Up,
+    Right,
+    #[value(alias = "prev")]
+    Last,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum LayoutArg {
+    Next,
+    #[value(name = "even-h", alias = "even-horizontal")]
+    EvenHorizontal,
+    #[value(name = "even-v", alias = "even-vertical")]
+    EvenVertical,
+    #[value(name = "main-h", alias = "main-horizontal")]
+    MainHorizontal,
+    #[value(name = "main-v", alias = "main-vertical")]
+    MainVertical,
+    Tiled,
+}
+
+#[derive(Debug, Args)]
+struct PaneArgs {
+    #[command(subcommand)]
+    cmd: PaneCmd,
+}
+
+#[derive(Debug, Subcommand)]
+enum PaneCmd {
+    /// Pull the focused pane from another tab into the active tab
+    Join {
+        /// Source tab (1-based index, tab ID, or title)
+        tab: String,
+        /// Split horizontally (side-by-side, default)
+        #[arg(long, conflicts_with = "vertical")]
+        horizontal: bool,
+        /// Split vertically (top/bottom)
+        #[arg(long)]
+        vertical: bool,
+    },
+    /// Send the active pane into another tab
+    Send {
+        /// Destination tab (1-based index, tab ID, or title)
+        tab: String,
+        /// Split horizontally (side-by-side, default)
+        #[arg(long, conflicts_with = "vertical")]
+        horizontal: bool,
+        /// Split vertically (top/bottom)
+        #[arg(long)]
+        vertical: bool,
+    },
+    /// Break the focused pane out into a new tab
+    Break,
 }
 
 #[derive(Debug, Args)]
@@ -288,6 +366,14 @@ async fn main() -> Result<()> {
                 send_action(CommandAction::NewTab { title, cmd }).await
             }
             TabCmd::PinAll => send_action(CommandAction::PinAllTabs).await,
+            TabCmd::Move { window, follow } => {
+                send_action(CommandAction::MoveTabToWindow {
+                    tab_id: None,
+                    target_window: window,
+                    follow,
+                })
+                .await
+            }
         },
         Some(Commands::Window(WindowArgs { cmd })) => match cmd {
             WindowCmd::List => {
@@ -354,6 +440,67 @@ async fn main() -> Result<()> {
             };
             send_action(CommandAction::Split(axis)).await
         }
+        Some(Commands::Focus { target }) => {
+            let action = match target {
+                FocusTargetArg::Left => CommandAction::FocusDirection(Direction::Left),
+                FocusTargetArg::Down => CommandAction::FocusDirection(Direction::Down),
+                FocusTargetArg::Up => CommandAction::FocusDirection(Direction::Up),
+                FocusTargetArg::Right => CommandAction::FocusDirection(Direction::Right),
+                FocusTargetArg::Last => CommandAction::FocusLastSplit,
+            };
+            send_action(action).await
+        }
+        Some(Commands::Layout { preset }) => {
+            let action = match preset {
+                LayoutArg::Next => CommandAction::NextLayout,
+                LayoutArg::EvenHorizontal => {
+                    CommandAction::ApplyLayout(LayoutPreset::EvenHorizontal)
+                }
+                LayoutArg::EvenVertical => CommandAction::ApplyLayout(LayoutPreset::EvenVertical),
+                LayoutArg::MainHorizontal => {
+                    CommandAction::ApplyLayout(LayoutPreset::MainHorizontal)
+                }
+                LayoutArg::MainVertical => CommandAction::ApplyLayout(LayoutPreset::MainVertical),
+                LayoutArg::Tiled => CommandAction::ApplyLayout(LayoutPreset::Tiled),
+            };
+            send_action(action).await
+        }
+        Some(Commands::Pane(PaneArgs { cmd })) => match cmd {
+            PaneCmd::Join {
+                tab,
+                horizontal,
+                vertical,
+            } => {
+                let _ = horizontal;
+                let axis = if vertical {
+                    Axis::Vertical
+                } else {
+                    Axis::Horizontal
+                };
+                let source_tab = resolve_other_tab_id(&tab).await?;
+                send_action(CommandAction::JoinPane {
+                    source_tab,
+                    source_split: None,
+                    axis,
+                })
+                .await
+            }
+            PaneCmd::Send {
+                tab,
+                horizontal,
+                vertical,
+            } => {
+                let _ = horizontal;
+                let axis = if vertical {
+                    Axis::Vertical
+                } else {
+                    Axis::Horizontal
+                };
+                let target_tab = resolve_other_tab_id(&tab).await?;
+                send_action(CommandAction::SendPane { target_tab, axis }).await
+            }
+            PaneCmd::Break => send_action(CommandAction::BreakPane).await,
+        },
         Some(Commands::Archive) => send_action(CommandAction::ArchiveTab(None)).await,
         Some(Commands::Favorite(FavoriteArgs { cmd })) => match cmd {
             FavoriteCmd::List => {
@@ -417,6 +564,52 @@ async fn resolve_favorite_id(name: &str) -> Result<termul_core::FavoriteId> {
         .find(|f| f.name == name)
         .map(|f| f.id.clone())
         .ok_or_else(|| anyhow::anyhow!("favorite '{name}' not found"))
+}
+
+async fn resolve_other_tab_id(spec: &str) -> Result<TabId> {
+    let Some(snap) = query_status().await? else {
+        anyhow::bail!("no termul server running");
+    };
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("tab target cannot be empty");
+    }
+    // 1. Exact TabId
+    if let Some(t) = snap
+        .tabs
+        .iter()
+        .find(|t| t.id.as_str() == trimmed && t.id != snap.active_tab)
+    {
+        return Ok(t.id.clone());
+    }
+    // 2. 1-based index
+    if let Ok(idx) = trimmed.parse::<usize>() {
+        if idx >= 1 {
+            if let Some(t) = snap.tabs.get(idx - 1) {
+                if t.id == snap.active_tab {
+                    anyhow::bail!("tab {idx} is already the active tab");
+                }
+                return Ok(t.id.clone());
+            }
+        }
+    }
+    // 3. Exact or substring title match (excluding active tab)
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(t) = snap
+        .tabs
+        .iter()
+        .find(|t| t.id != snap.active_tab && t.title.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(t.id.clone());
+    }
+    if let Some(t) = snap
+        .tabs
+        .iter()
+        .find(|t| t.id != snap.active_tab && t.title.to_ascii_lowercase().contains(&lower))
+    {
+        return Ok(t.id.clone());
+    }
+    anyhow::bail!("no other active tab matching '{trimmed}'")
 }
 
 fn is_truthy_env(val: Option<&std::ffi::OsStr>) -> bool {
@@ -594,5 +787,79 @@ mod tests {
 
         let man = Cli::try_parse_from(["termul", "man"]).unwrap();
         assert!(matches!(man.command, Some(Commands::Man)));
+    }
+
+    #[test]
+    fn cli_focus_layout_and_pane_parse() {
+        let f_left = Cli::try_parse_from(["termul", "focus", "left"]).unwrap();
+        assert!(matches!(
+            f_left.command,
+            Some(Commands::Focus {
+                target: FocusTargetArg::Left
+            })
+        ));
+        let f_last = Cli::try_parse_from(["termul", "focus", "prev"]).unwrap();
+        assert!(matches!(
+            f_last.command,
+            Some(Commands::Focus {
+                target: FocusTargetArg::Last
+            })
+        ));
+
+        let l_next = Cli::try_parse_from(["termul", "layout", "next"]).unwrap();
+        assert!(matches!(
+            l_next.command,
+            Some(Commands::Layout {
+                preset: LayoutArg::Next
+            })
+        ));
+        let l_tiled = Cli::try_parse_from(["termul", "layout", "tiled"]).unwrap();
+        assert!(matches!(
+            l_tiled.command,
+            Some(Commands::Layout {
+                preset: LayoutArg::Tiled
+            })
+        ));
+
+        let p_join = Cli::try_parse_from(["termul", "pane", "join", "2", "--vertical"]).unwrap();
+        assert!(matches!(
+            p_join.command,
+            Some(Commands::Pane(PaneArgs {
+                cmd: PaneCmd::Join {
+                    ref tab,
+                    horizontal: false,
+                    vertical: true
+                }
+            })) if tab == "2"
+        ));
+        let p_send = Cli::try_parse_from(["termul", "pane", "send", "logs"]).unwrap();
+        assert!(matches!(
+            p_send.command,
+            Some(Commands::Pane(PaneArgs {
+                cmd: PaneCmd::Send {
+                    ref tab,
+                    horizontal: false,
+                    vertical: false
+                }
+            })) if tab == "logs"
+        ));
+        let p_break = Cli::try_parse_from(["termul", "pane", "break"]).unwrap();
+        assert!(matches!(
+            p_break.command,
+            Some(Commands::Pane(PaneArgs {
+                cmd: PaneCmd::Break
+            }))
+        ));
+
+        let t_move = Cli::try_parse_from(["termul", "tab", "move", "ops", "--follow"]).unwrap();
+        assert!(matches!(
+            t_move.command,
+            Some(Commands::Tab(TabArgs {
+                cmd: TabCmd::Move {
+                    ref window,
+                    follow: true,
+                }
+            })) if window == "ops"
+        ));
     }
 }

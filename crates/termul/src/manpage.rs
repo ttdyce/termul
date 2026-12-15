@@ -52,6 +52,9 @@ Create a new tab in the current window, optionally running a command.
 .B tab pin\-all
 Pin all active tabs in the current window.
 .TP
+.BR "tab move" " " \fIWINDOW\fR " [" "\-\-follow" "]"
+Move the active tab to another window (creating it if needed; pass \fB\-\-follow\fR to switch to the target window).
+.TP
 .BR "window list" " (alias: " "win ls" ")"
 List all windows.
 .TP
@@ -72,6 +75,21 @@ Switch to the previously active window.
 .TP
 .BR "split" " [" "\-\-horizontal" "|" "\-\-vertical" "]"
 Split the active pane horizontally (side-by-side) or vertically (top/bottom).
+.TP
+.BR "focus" " " \fIleft|down|up|right|last\fR
+Focus an adjacent split in the active tab, or the previously focused split (\fBlast\fR, alias \fBprev\fR). Useful for Vim/Neovim \fBvim-tmux-navigator\fR integration.
+.TP
+.BR "layout" " " \fInext|even-h|even-v|main-h|main-v|tiled\fR
+Cycle to the next split layout preset (\fBnext\fR) or apply a named layout preset.
+.TP
+.BR "pane join" " " \fITAB\fR " [" "\-\-horizontal" "|" "\-\-vertical" "]"
+Move the focused pane from another tab (by 1-based index, tab ID, or title) into the active tab.
+.TP
+.BR "pane send" " " \fITAB\fR " [" "\-\-horizontal" "|" "\-\-vertical" "]"
+Send the active pane into another tab.
+.TP
+.B pane break
+Break the focused pane out of a multi-split tab into its own new tab.
 .TP
 .B archive
 Archive the currently active tab.
@@ -107,8 +125,15 @@ The default command prefix is
 .B Shift+Cmd+P
 Open the Command Palette.
 .TP
+.BR Cmd+P " / " Ctrl+Tab
+Open the Recent Tab Switcher in most-recently-used order. Single
 .B Cmd+P
-Open the Quick Switcher (hold Cmd and press P / Shift+P to cycle items, release Cmd to switch).
+opens the picker and stays open on release (follow-up
+.BR Cmd+P " / " Shift+Cmd+P
+cycles and switches on release);
+.B Ctrl+Tab
+.RB ( Ctrl+Shift+Tab )
+immediately pre-selects the previous tab and switches on Ctrl release.
 .TP
 .B Cmd+F
 Search scrollback (bottom-up by default).
@@ -135,11 +160,17 @@ Create new tab / close split or tab / rename active tab.
 .BR "\e" " or " "v" " / " "\-" " or " "s"
 Split right (horizontal) / split down (vertical).
 .TP
-.BR "h" ", " "j" ", " "k" ", " "l" " or Arrow keys"
-Focus adjacent split.
+.BR "h" ", " "j" ", " "k" ", " "l" " or Arrow keys / " ";"
+Focus adjacent split (repeatable) / focus last used split.
 .TP
 .BR "H" ", " "J" ", " "K" ", " "L"
-Resize active split.
+Resize active split (repeatable within \fBrepeat_timeout_ms\fR).
+.TP
+.BR "=" " / " "@" " / " ">" " / " "!"
+Cycle split layout preset (repeatable) / join pane from tab / send pane to tab / break pane into new tab.
+.TP
+.BR "f" " / " "Y"
+Open PathPicker (extract file paths and URLs from pane output) / copy focused pane CWD to clipboard.
 .TP
 .BR "z" " / " "i" " / " "*"
 Zoom split / pin or unpin tab / save tab as favorite.
@@ -150,11 +181,11 @@ Archive active tab / open Archive Drawer.
 .BR "{" " / " "}" " or " "]" " / " "1\-9" ", " "0" " / " "Tab"
 Previous tab / next tab / focus tab N or last / last used tab.
 .TP
-.BR "w" " / " "W" " / " "R" " / " "X" " / " "(" " / " ")"
-Window switcher / create / rename / delete / prev window / next window.
+.BR "w" " / " "m" " / " "W" " / " "R" " / " "X" " / " "(" " / " ")"
+Window switcher / move active tab to another window / create / rename / delete / prev window / next window.
 .TP
 .BR "p" " / " ":" " or " "Space" " / " "?"
-Quick Switcher / Command Palette / Keyboard Shortcuts overlay.
+Recent Tab Switcher / Command Palette / Keyboard Shortcuts overlay.
 .TP
 .BR "[" " / " "PageUp" " / " "/" " / " "d"
 Enter Scrollback Mode at viewport / enter Scrollback Mode and page up / search scrollback / detach client.
@@ -195,7 +226,25 @@ to jump to the next older match, and
 .B Shift+Enter
 or
 .B Down
-to return to the previous newer match. Dragging across a split while searching selects and copies text without closing search.
+to return to the previous newer match. Press
+.B Ctrl+R
+(or
+.BR Opt+R )
+to toggle regex search,
+.B Ctrl+G
+or
+.B Tab
+to cycle presets (URLs, file paths, git hashes, IP addresses, numbers), and
+.B Ctrl+Y
+to copy the currently selected match. Dragging across a split while searching selects and copies text without closing search.
+.PP
+When
+.B vim_navigator = true
+is enabled,
+.B Ctrl+h/j/k/l
+and
+.B Ctrl+\e
+switch splits directly in multi-split tabs while passing through to Vim/Neovim when focused.
 .PP
 All text inputs and forwarded shell prompts support cursor movement and editing via
 .BR Left / Right ,
@@ -209,10 +258,10 @@ and
 .SH FILES
 .TP
 .I ~/.config/termul/config.toml
-User configuration (theme, status bar placement/width, Nerd Fonts, key bindings, archive timeouts, SSH badges).
+User configuration (theme, status bar placement/width, \fB[padding]\fR viewport margins \fBleft\fR/\fBright\fR/\fBbottom\fR/\fBtop\fR — also configurable live in Settings via \fBCmd+,\fR, Nerd Fonts, \fBdefault_shell\fR, \fBset_titles\fR, \fBuse_pane_title\fR, \fBvim_navigator\fR, \fBrepeat_timeout_ms\fR, single or multi-key \fB[keys]\fR aliases, \fB[keys.prefix_chords]\fR remapping, archive timeouts, SSH badges).
 .TP
 .I ~/.ssh/config
-SSH host aliases discovered automatically for Quick Switcher and \fBtermul ssh\fR.
+SSH host aliases discovered automatically for the SSH picker and \fBtermul ssh\fR.
 .TP
 .I man/termul.1
 Generated Unix man page bundled in the repository.

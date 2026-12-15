@@ -1,8 +1,9 @@
 use crate::overlays::{
-    filter_archived_tabs, filter_favorites, filter_key_bindings, filter_palette_entries,
-    filter_quick_items, filter_ssh_hosts, format_key_display, fuzzy_match_indices, KeyBindingItem,
-    OverlayState, PromptKind, QuickItem, QuickItemKind, ScrollbackSearchDir, ScrollbackState,
-    TextInput, SETTINGS_ROW_COUNT,
+    filter_archived_tabs, filter_extracted_items, filter_favorites, filter_key_bindings,
+    filter_move_tab_windows, filter_palette_entries, filter_pane_picker_tabs,
+    filter_ssh_hosts, format_key_display, fuzzy_match_indices, recent_tab_list, KeyBindingItem,
+    OverlayState, PaneTransferMode, PromptKind, ScrollbackSearchDir, ScrollbackState, TextInput,
+    SETTINGS_ROW_COUNT,
 };
 use crate::ui_kit::{
     dim_color_toward, draw_list_row, draw_modal, draw_preview_card, draw_rounded_pill,
@@ -28,9 +29,9 @@ use termul_core::{
     TabBarPosition, TabId, Theme, ThemeColor,
 };
 use termul_proto::{
-    CellColor, CharFindKind, CursorShape, CursorState, DirtyCell, ScrollbackSelectionKind,
-    SearchHit, UiSnapshot, FLAG_BOLD, FLAG_DIM, FLAG_INVERSE, FLAG_ITALIC, FLAG_SELECTED,
-    FLAG_STRIKETHROUGH, FLAG_UNDERLINE, FLAG_WIDE_CHAR_SPACER,
+    CellColor, CharFindKind, CursorShape, CursorState, DirtyCell, ExtractedItemKind,
+    ScrollbackSelectionKind, SearchHit, SearchMode, UiSnapshot, FLAG_BOLD, FLAG_DIM, FLAG_INVERSE,
+    FLAG_ITALIC, FLAG_SELECTED, FLAG_STRIKETHROUGH, FLAG_UNDERLINE, FLAG_WIDE_CHAR_SPACER,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -300,6 +301,7 @@ impl Renderer {
         self.back.reset();
 
         let theme = Theme::by_name(&config.theme);
+        self.draw_viewport_padding(area, config, &theme);
         let mut hits = HitRegions::default();
         let mut desired_cursor: Option<(u16, u16, CursorShape)> = None;
 
@@ -430,10 +432,7 @@ impl Renderer {
         }
 
         if let Some(notice) = notification {
-            let (_, content) =
-                config
-                    .tab_bar_position
-                    .layout_rects(area.width, area.height, config.tab_bar_width);
+            let (_, content) = config.layout_rects(area.width, area.height);
             let ny = if content.height >= 4 {
                 content.bottom().saturating_sub(2)
             } else {
@@ -487,10 +486,7 @@ impl Renderer {
         glyphs: &Glyphs,
         snap: &UiSnapshot,
     ) {
-        let (_, content) =
-            config
-                .tab_bar_position
-                .layout_rects(area.width, area.height, config.tab_bar_width);
+        let (_, content) = config.layout_rects(area.width, area.height);
         if content.height == 0 || content.width == 0 {
             return;
         }
@@ -503,9 +499,9 @@ impl Renderer {
             .add_modifier(Modifier::BOLD);
         let muted = Style::default().fg(theme_color(theme.fg_muted));
         let subtle = Style::default().fg(theme_color(theme.fg_subtle));
-        let prefix = format_key_display(&config.keys.prefix);
-        let switcher = format_key_display(&config.keys.quick_switcher);
-        let palette = format_key_display(&config.keys.command_palette);
+        let prefix = format_key_display(config.keys.prefix.primary());
+        let switcher = format_key_display(config.keys.quick_switcher.primary());
+        let palette = format_key_display(config.keys.command_palette.primary());
         let rule = glyphs.h_rule.repeat(24.min(content.width.saturating_sub(4) as usize));
 
         let prefix_cap = format!(" {prefix} c ");
@@ -548,7 +544,7 @@ impl Renderer {
             vec![
                 (switcher_cap.clone(), key_style),
                 (
-                    format!("{}Quick switcher", pad_after(&switcher_cap)),
+                    format!("{}Recent tabs", pad_after(&switcher_cap)),
                     subtle,
                 ),
             ],
@@ -582,6 +578,51 @@ impl Renderer {
         }
     }
 
+    fn draw_viewport_padding(&mut self, area: RatatuiRect, config: &Config, theme: &Theme) {
+        let pad = config.effective_padding(area.width, area.height);
+        if pad.is_zero() {
+            return;
+        }
+        let frame_style = Style::default()
+            .fg(theme_color(theme.fg_subtle))
+            .bg(theme_color(theme.frame_bg));
+        if pad.top > 0 {
+            fill_rect(
+                &mut self.back,
+                RatatuiRect::new(0, 0, area.width, pad.top),
+                frame_style,
+            );
+        }
+        if pad.bottom > 0 {
+            let by = area.height.saturating_sub(pad.bottom);
+            fill_rect(
+                &mut self.back,
+                RatatuiRect::new(0, by, area.width, pad.bottom),
+                frame_style,
+            );
+        }
+        let mid_y = pad.top;
+        let mid_bottom = area.height.saturating_sub(pad.bottom);
+        let mid_h = mid_bottom.saturating_sub(mid_y);
+        if mid_h > 0 {
+            if pad.left > 0 {
+                fill_rect(
+                    &mut self.back,
+                    RatatuiRect::new(0, mid_y, pad.left, mid_h),
+                    frame_style,
+                );
+            }
+            if pad.right > 0 {
+                let rx = area.width.saturating_sub(pad.right);
+                fill_rect(
+                    &mut self.back,
+                    RatatuiRect::new(rx, mid_y, pad.right, mid_h),
+                    frame_style,
+                );
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_tab_bar(
         &mut self,
@@ -594,10 +635,7 @@ impl Renderer {
         prefix_active: bool,
         tab_drag: Option<&TabDragOverlay>,
     ) -> HitRegions {
-        let (bar_rect, _) =
-            config
-                .tab_bar_position
-                .layout_rects(area.width, area.height, config.tab_bar_width);
+        let (bar_rect, _) = config.layout_rects(area.width, area.height);
         if bar_rect.width == 0 || bar_rect.height == 0 {
             return HitRegions::default();
         }
@@ -644,6 +682,12 @@ impl Renderer {
             ..Default::default()
         };
 
+        let eff_pad = config.effective_padding(self.back.area.width, self.back.area.height);
+        let dock_outer_bg = if !eff_pad.is_zero() {
+            theme_color(theme.frame_bg)
+        } else {
+            RColor::Reset
+        };
         let bar_bg = theme_color(theme.bar_bg);
         let rounded_dock = theme.bar_bg != ThemeColor::Reset && bar_rect.width >= 20;
         let (mut x, mut right_x) = if rounded_dock {
@@ -652,13 +696,19 @@ impl Renderer {
                 bar_rect.x,
                 bar_y,
                 bar_rect.width,
-                Style::default().fg(theme_color(theme.fg)).bg(RColor::Reset),
+                Style::default().fg(theme_color(theme.fg)).bg(dock_outer_bg),
             );
-            let outer_pad = if bar_rect.width >= 30 { 1u16 } else { 0 };
+            let outer_pad = if eff_pad.left > 0 || eff_pad.right > 0 {
+                0u16
+            } else if bar_rect.width >= 30 {
+                1u16
+            } else {
+                0
+            };
             let cap_l = bar_rect.x.saturating_add(outer_pad);
             let cap_r = bar_rect.right().saturating_sub(outer_pad);
             if !glyphs.pill_l.is_empty() && cap_r > cap_l.saturating_add(4) {
-                let cap_st = Style::default().fg(bar_bg).bg(RColor::Reset);
+                let cap_st = Style::default().fg(bar_bg).bg(dock_outer_bg);
                 put_str(&mut self.back, cap_l, bar_y, glyphs.pill_l, cap_st, cap_r);
                 let inner_start = cap_l.saturating_add(1);
                 let inner_end = cap_r.saturating_sub(1);
@@ -912,7 +962,7 @@ impl Renderer {
                 if i > 0 && !tab.pinned && snap.tabs[i - 1].pinned {
                     total_w = total_w.saturating_add(pin_sep_w);
                 }
-                let spans = build_tab_spans(i, tab, max_t, prefix_active, theme, glyphs);
+                let spans = build_tab_spans(i, tab, max_t, prefix_active, false, false, theme, glyphs);
                 total_w = total_w.saturating_add(spans_width(&spans));
             }
             total_w <= avail
@@ -924,8 +974,19 @@ impl Renderer {
             .iter()
             .enumerate()
             .map(|(i, tab)| {
-                let mut spans = build_tab_spans(i, tab, max_title, prefix_active, theme, glyphs);
                 let is_dragged = tab_drag.is_some_and(|d| d.dragged_tab == tab.id);
+                let is_drop_target =
+                    tab_drag.is_some_and(|d| d.target_index == Some(i) && d.dragged_tab != tab.id);
+                let mut spans = build_tab_spans(
+                    i,
+                    tab,
+                    max_title,
+                    prefix_active,
+                    is_dragged,
+                    is_drop_target,
+                    theme,
+                    glyphs,
+                );
                 if is_dragged {
                     for (_, st) in &mut spans {
                         *st = st.add_modifier(Modifier::DIM | Modifier::ITALIC);
@@ -1178,17 +1239,23 @@ impl Renderer {
             tab_bar_rect: bar_rect,
             ..Default::default()
         };
+        let eff_pad = config.effective_padding(self.back.area.width, self.back.area.height);
+        let card_outer_bg = if !eff_pad.is_zero() {
+            theme_color(theme.frame_bg)
+        } else {
+            RColor::Reset
+        };
         let bar_bg = theme_color(theme.bar_bg);
         let rounded_card = glyphs.rounded && bar_rect.width >= 10 && bar_rect.height >= 6;
         let (content_rect, inner_x, inner_right) = if rounded_card {
             fill_rect(
                 &mut self.back,
                 RatatuiRect::new(bar_rect.x, bar_rect.y, bar_rect.width, bar_rect.height),
-                Style::default().fg(theme_color(theme.fg)).bg(RColor::Reset),
+                Style::default().fg(theme_color(theme.fg)).bg(card_outer_bg),
             );
             let border_st = Style::default()
                 .fg(theme_color(theme.border_inactive))
-                .bg(RColor::Reset);
+                .bg(card_outer_bg);
             let x0 = bar_rect.x;
             let x1 = bar_rect.right().saturating_sub(1);
             let y0 = bar_rect.y;
@@ -1538,6 +1605,8 @@ impl Renderer {
             let is_dragged = tab_drag.is_some_and(|d| d.dragged_tab == tab.id);
             let is_drop_target =
                 tab_drag.is_some_and(|d| d.target_index == Some(i) && d.dragged_tab != tab.id);
+            let active_accent = tab.is_active && !is_dragged && !is_drop_target;
+            let reverse_active = active_accent && theme.tab_active_bg == ThemeColor::Reset;
             let bg = if is_dragged || is_drop_target {
                 theme.surface_alt
             } else if tab.is_active {
@@ -1548,12 +1617,16 @@ impl Renderer {
                 theme.bar_bg
             };
             let bgc = theme_color(bg);
+            let mut row_bg_style = Style::default().bg(bgc);
+            if reverse_active {
+                row_bg_style = row_bg_style.add_modifier(Modifier::REVERSED);
+            }
             fill_row(
                 &mut self.back,
                 inner_x,
                 ry,
                 inner_w,
-                Style::default().bg(bgc),
+                row_bg_style,
             );
 
             let mut spans = build_vertical_tab_spans(
@@ -1569,6 +1642,9 @@ impl Renderer {
             for (_, st) in &mut spans {
                 if is_dragged {
                     *st = st.add_modifier(Modifier::DIM | Modifier::ITALIC);
+                }
+                if reverse_active {
+                    *st = st.add_modifier(Modifier::REVERSED);
                 }
                 if st.bg.is_none() {
                     *st = st.bg(bgc);
@@ -1609,11 +1685,7 @@ impl Renderer {
         if w == 0 || h == 0 {
             return;
         }
-        let (_, content_rect) = config.tab_bar_position.layout_rects(
-            self.back.area.width,
-            self.back.area.height,
-            config.tab_bar_width,
-        );
+        let (_, content_rect) = config.layout_rects(self.back.area.width, self.back.area.height);
 
         let mut vmask = vec![false; w * h];
         let mut hmask = vec![false; w * h];
@@ -1723,11 +1795,7 @@ impl Renderer {
                 };
                 let straight_v = if ascii { "|" } else { "│" };
                 let straight_h = if ascii { "-" } else { "─" };
-                let (_, content) = config.tab_bar_position.layout_rects(
-                    self.back.area.width,
-                    self.back.area.height,
-                    config.tab_bar_width,
-                );
+                let (_, content) = config.layout_rects(self.back.area.width, self.back.area.height);
                 if fr.x > content.x && fr.height >= 3 {
                     let ty = fr.y.saturating_add((fr.height / 3).max(1));
                     try_tick(&mut self.back, fr.x - 1, ty, straight_v, glyphs.focus_r);
@@ -1756,11 +1824,7 @@ impl Renderer {
         theme: &Theme,
         glyphs: &Glyphs,
     ) {
-        let (_, content) = config.tab_bar_position.layout_rects(
-            self.back.area.width,
-            self.back.area.height,
-            config.tab_bar_width,
-        );
+        let (_, content) = config.layout_rects(self.back.area.width, self.back.area.height);
 
         for split in &snap.splits {
             let has_top_border = split.rect.y > content.y
@@ -1940,30 +2004,29 @@ impl Renderer {
     ) -> Option<(u16, u16, CursorShape)> {
         match overlay {
             OverlayState::None => None,
-            OverlayState::QuickSwitcher {
-                query,
+            OverlayState::RecentTabSwitcher {
                 selected,
-                cmd_hold_cycling,
+                hold_cycling,
             } => {
-                let items = filter_quick_items(snap, query.as_str());
-                let sel = (*selected).min(items.len().saturating_sub(1));
+                let tabs = recent_tab_list(snap);
+                let sel = (*selected).min(tabs.len().saturating_sub(1));
                 let modal = modal_rect(
                     area,
-                    (area.width * 7 / 10).clamp(60, 108),
-                    (area.height * 3 / 5).clamp(11, 26),
+                    (area.width * 7 / 10).clamp(56, 100),
+                    (area.height * 3 / 5).clamp(10, 22),
                     true,
                 );
-                let badge = (!items.is_empty()).then(|| format!("{}/{}", sel + 1, items.len()));
-                let hints = if *cmd_hold_cycling {
+                let badge = (!tabs.is_empty()).then(|| format!("{}/{}", sel + 1, tabs.len()));
+                let hints = if *hold_cycling {
                     [
-                        ("p/⇧p", "cycle"),
-                        ("release ⌘", "switch"),
-                        ("esc", "cancel"),
+                        ("p/tab", "next"),
+                        ("⇧", "prev"),
+                        ("release", "switch"),
                     ]
                 } else {
                     [
                         (glyphs.up_down, "navigate"),
-                        (glyphs.enter, "open"),
+                        (glyphs.enter, "switch"),
                         ("esc", "close"),
                     ]
                 };
@@ -1974,21 +2037,21 @@ impl Renderer {
                     theme,
                     glyphs,
                     &ModalSpec {
-                        title: if *cmd_hold_cycling {
-                            "Quick Switcher (release Cmd to switch)"
+                        title: if *hold_cycling {
+                            "Recent Tabs (release modifier to switch)"
                         } else {
-                            "Quick Switcher"
+                            "Recent Tabs"
                         },
-                        icon: glyphs.search,
+                        icon: glyphs.workspace,
                         badge,
                         danger: false,
-                        input: Some((query, "Search tabs, favorites, archive…")),
+                        input: None,
                         hints: &hints,
                     },
                 );
                 let body = layout.body;
-                if items.is_empty() {
-                    draw_empty_modal_msg(&mut self.back, body, "No matches", theme);
+                if tabs.is_empty() {
+                    draw_empty_modal_msg(&mut self.back, body, "No open tabs", theme);
                 } else if body.height > 0 && body.width > 0 {
                     let show_preview = body.width >= 68 && body.height >= 7;
                     let (list_rect, preview_rect) = if show_preview {
@@ -2006,34 +2069,11 @@ impl Renderer {
                         (body, None)
                     };
 
-                    // Build visual display rows with section headers above groups
-                    enum QuickDisplayRow<'a> {
-                        Header(&'static str),
-                        Item(usize, &'a QuickItem),
-                    }
-                    let mut display_rows: Vec<QuickDisplayRow<'_>> = Vec::new();
-                    let mut last_group: Option<&str> = None;
-                    let mut sel_display_idx = 0usize;
-                    for (i, item) in items.iter().enumerate() {
-                        if last_group != Some(item.group) {
-                            let hdr = match item.kind {
-                                QuickItemKind::Favorite(_) => "FAVORITES",
-                                QuickItemKind::ActiveTab(_) => "OPEN TABS",
-                                QuickItemKind::ArchivedTab(_) => "ARCHIVED",
-                            };
-                            display_rows.push(QuickDisplayRow::Header(hdr));
-                            last_group = Some(item.group);
-                        }
-                        if i == sel {
-                            sel_display_idx = display_rows.len();
-                        }
-                        display_rows.push(QuickDisplayRow::Item(i, item));
-                    }
-
                     let vis = list_rect.height as usize;
-                    let (start, end) = window_slice(display_rows.len(), sel_display_idx, vis);
-                    for (row_idx, row) in display_rows
+                    let (start, end) = window_slice(tabs.len(), sel, vis);
+                    for (row_idx, (i, tab)) in tabs
                         .iter()
+                        .enumerate()
                         .skip(start)
                         .take(end - start)
                         .enumerate()
@@ -2044,57 +2084,50 @@ impl Renderer {
                             list_rect.width,
                             1,
                         );
-                        match row {
-                            QuickDisplayRow::Header(hdr) => {
-                                draw_section_header(&mut self.back, row_rect, hdr, theme, glyphs);
-                            }
-                            QuickDisplayRow::Item(i, item) => {
-                                let icon_span = match &item.kind {
-                                    QuickItemKind::Favorite(_) => (
-                                        glyphs.star.to_string(),
-                                        Style::default().fg(theme_color(theme.warning)),
-                                    ),
-                                    QuickItemKind::ActiveTab(_) => (
-                                        glyphs.dot_on.to_string(),
-                                        Style::default().fg(theme_color(theme.info)),
-                                    ),
-                                    QuickItemKind::ArchivedTab(_) => (
-                                        glyphs.archive.to_string(),
-                                        Style::default().fg(theme_color(theme.fg_subtle)),
-                                    ),
-                                };
-                                let is_sel = *i == sel;
-                                let base_fg = if is_sel {
-                                    theme.selection_fg
-                                } else {
-                                    theme.fg
-                                };
-                                let base_st = Style::default().fg(theme_color(base_fg));
-                                let match_st = Style::default()
-                                    .fg(theme_color(theme.accent))
-                                    .add_modifier(Modifier::BOLD);
-                                let indices = fuzzy_match_indices(&item.label, query.as_str());
-                                let mut left = vec![icon_span, ("  ".to_string(), Style::default())];
-                                left.extend(highlight_spans(&item.label, &indices, base_st, match_st));
-                                let right = if show_preview {
-                                    Vec::new()
-                                } else {
-                                    vec![(
-                                        item.detail.clone(),
-                                        Style::default().fg(theme_color(theme.fg_muted)),
-                                    )]
-                                };
-                                draw_list_row(
-                                    &mut self.back,
-                                    row_rect,
-                                    theme,
-                                    glyphs,
-                                    is_sel,
-                                    &left,
-                                    &right,
-                                );
-                            }
-                        }
+                        let is_sel = i == sel;
+                        let is_cur = tab.id == snap.active_tab;
+                        let idx_label = if i < 9 {
+                            format!("{} ", i + 1)
+                        } else {
+                            "  ".to_string()
+                        };
+                        let dot = if is_cur { glyphs.dot_on } else { glyphs.dot_off };
+                        let dot_color = if is_cur { theme.info } else { theme.fg_muted };
+                        let base_fg = if is_sel {
+                            theme.selection_fg
+                        } else {
+                            theme.fg
+                        };
+                        let left = vec![
+                            (idx_label, Style::default().fg(theme_color(theme.fg_muted))),
+                            (dot.to_string(), Style::default().fg(theme_color(dot_color))),
+                            ("  ".to_string(), Style::default()),
+                            (tab.title.clone(), Style::default().fg(theme_color(base_fg))),
+                        ];
+                        let right = if show_preview {
+                            Vec::new()
+                        } else {
+                            let prefix = if is_cur {
+                                "current · "
+                            } else if tab.pinned {
+                                "pinned · "
+                            } else {
+                                ""
+                            };
+                            vec![(
+                                format!("{prefix}{} split(s)", tab.split_count),
+                                Style::default().fg(theme_color(theme.fg_muted)),
+                            )]
+                        };
+                        draw_list_row(
+                            &mut self.back,
+                            row_rect,
+                            theme,
+                            glyphs,
+                            is_sel,
+                            &left,
+                            &right,
+                        );
                     }
 
                     let sb_x = if show_preview {
@@ -2106,89 +2139,46 @@ impl Renderer {
                         &mut self.back,
                         sb_x,
                         list_rect,
-                        display_rows.len(),
+                        tabs.len(),
                         start,
                         vis,
                         theme,
                         glyphs,
                     );
 
-                    if let (Some(prect), Some(sel_item)) = (preview_rect, items.get(sel)) {
-                        match &sel_item.kind {
-                            QuickItemKind::Favorite(fid) => {
-                                let fav = snap.favorites.iter().find(|f| &f.id == fid);
-                                let sub = fav
-                                    .map(|f| format!("{} split(s)", f.split_count))
-                                    .unwrap_or_default();
-                                draw_preview_card(
-                                    &mut self.back,
-                                    prect,
-                                    &sel_item.label,
-                                    &sub,
-                                    Some((
-                                        &format!("{} Blueprint", glyphs.star),
-                                        theme.warning,
-                                        theme.warning_bg,
-                                    )),
-                                    fav.and_then(|f| f.preview.as_ref()),
-                                    config,
-                                    theme,
-                                    glyphs,
-                                );
-                            }
-                            QuickItemKind::ActiveTab(tid) => {
-                                let tab = snap.tabs.iter().find(|t| &t.id == tid);
-                                let sub = tab
-                                    .map(|t| {
-                                        if t.pinned {
-                                            format!("pinned · {} split(s)", t.split_count)
-                                        } else {
-                                            format!("{} split(s)", t.split_count)
-                                        }
-                                    })
-                                    .unwrap_or_default();
-                                draw_preview_card(
-                                    &mut self.back,
-                                    prect,
-                                    &sel_item.label,
-                                    &sub,
-                                    Some((
-                                        &format!("{} Active", glyphs.dot_on),
-                                        theme.info,
-                                        theme.info_bg,
-                                    )),
-                                    tab.and_then(|t| t.preview.as_ref()),
-                                    config,
-                                    theme,
-                                    glyphs,
-                                );
-                            }
-                            QuickItemKind::ArchivedTab(tid) => {
-                                let arch = snap.archived_tabs.iter().find(|a| &a.id == tid);
-                                let (badge_txt, bfg, bbg) = if arch.is_some_and(|a| a.warm) {
-                                    (format!("{} Warm", glyphs.dot_on), theme.success, theme.success_bg)
-                                } else {
-                                    (format!("{} Cold", glyphs.dot_off), theme.fg_muted, theme.surface_alt)
-                                };
-                                let sub = arch
-                                    .map(|a| format!("{} · {} split(s)", a.window_name, a.split_count))
-                                    .unwrap_or_default();
-                                draw_preview_card(
-                                    &mut self.back,
-                                    prect,
-                                    &sel_item.label,
-                                    &sub,
-                                    Some((&badge_txt, bfg, bbg)),
-                                    arch.and_then(|a| a.preview.as_ref()),
-                                    config,
-                                    theme,
-                                    glyphs,
-                                );
-                            }
-                        }
+                    if let (Some(prect), Some(sel_tab)) = (preview_rect, tabs.get(sel)) {
+                        let sub = if sel_tab.pinned {
+                            format!("pinned · {} split(s)", sel_tab.split_count)
+                        } else {
+                            format!("{} split(s)", sel_tab.split_count)
+                        };
+                        let (badge_txt, bfg, bbg) = if sel_tab.id == snap.active_tab {
+                            (
+                                format!("{} Current", glyphs.dot_on),
+                                theme.info,
+                                theme.info_bg,
+                            )
+                        } else {
+                            (
+                                format!("{} Recent", glyphs.dot_off),
+                                theme.fg_muted,
+                                theme.surface_alt,
+                            )
+                        };
+                        draw_preview_card(
+                            &mut self.back,
+                            prect,
+                            &sel_tab.title,
+                            &sub,
+                            Some((&badge_txt, bfg, bbg)),
+                            sel_tab.preview.as_ref(),
+                            config,
+                            theme,
+                            glyphs,
+                        );
                     }
                 }
-                layout.cursor.map(|(cx, cy)| (cx, cy, CursorShape::Beam))
+                None
             }
             OverlayState::SshPicker { query, selected } => {
                 let hosts = filter_ssh_hosts(snap, query.as_str());
@@ -2427,7 +2417,7 @@ impl Renderer {
                 let modal = modal_rect(
                     area,
                     (area.width * 3 / 5).clamp(58, 86),
-                    18,
+                    22,
                     false,
                 );
                 let hints = [
@@ -2462,6 +2452,20 @@ impl Renderer {
                     TabBarPosition::Top => "top",
                     TabBarPosition::Left => "left",
                     TabBarPosition::Right => "right",
+                };
+                let side_pad_label = if config.padding.left == config.padding.right {
+                    match config.padding.left {
+                        0 => "off".to_string(),
+                        1 => "1 col".to_string(),
+                        n => format!("{n} cols"),
+                    }
+                } else {
+                    format!("{}/{} cols", config.padding.left, config.padding.right)
+                };
+                let bottom_pad_label = match config.padding.bottom {
+                    0 => "off".to_string(),
+                    1 => "1 row".to_string(),
+                    n => format!("{n} rows"),
                 };
                 let cfg_path_str = termul_core::config_path().display().to_string();
 
@@ -2500,17 +2504,27 @@ impl Renderer {
                     }),
                     SettingsLine::Row(SettingRow {
                         idx: 3,
+                        label: "Side Padding (L/R)",
+                        control: SettingControl::Cycle(side_pad_label),
+                    }),
+                    SettingsLine::Row(SettingRow {
+                        idx: 4,
+                        label: "Bottom Padding",
+                        control: SettingControl::Cycle(bottom_pad_label),
+                    }),
+                    SettingsLine::Row(SettingRow {
+                        idx: 5,
                         label: "Nerd Fonts",
                         control: SettingControl::Cycle(nerd_label.to_string()),
                     }),
                     SettingsLine::Row(SettingRow {
-                        idx: 4,
+                        idx: 6,
                         label: "Dim Inactive Splits",
                         control: SettingControl::Toggle(config.dim_inactive_splits, None),
                     }),
                     SettingsLine::Header("BEHAVIOR"),
                     SettingsLine::Row(SettingRow {
-                        idx: 5,
+                        idx: 7,
                         label: "Auto-Archive Tabs",
                         control: SettingControl::Toggle(
                             config.archive.enabled,
@@ -2521,18 +2535,33 @@ impl Renderer {
                         ),
                     }),
                     SettingsLine::Row(SettingRow {
-                        idx: 6,
+                        idx: 8,
                         label: "Restore Tabs on Reboot",
                         control: SettingControl::Toggle(config.persistence.restore_on_reboot, None),
                     }),
                     SettingsLine::Row(SettingRow {
-                        idx: 7,
+                        idx: 9,
                         label: "SSH Context Indicator",
                         control: SettingControl::Toggle(config.ssh.enabled, None),
                     }),
+                    SettingsLine::Row(SettingRow {
+                        idx: 10,
+                        label: "Vim Navigator (Ctrl+h/j/k/l)",
+                        control: SettingControl::Toggle(config.vim_navigator, None),
+                    }),
+                    SettingsLine::Row(SettingRow {
+                        idx: 11,
+                        label: "Sync Terminal Title",
+                        control: SettingControl::Toggle(config.set_titles, None),
+                    }),
+                    SettingsLine::Row(SettingRow {
+                        idx: 12,
+                        label: "Use Pane Title (OSC 0/2)",
+                        control: SettingControl::Toggle(config.use_pane_title, None),
+                    }),
                     SettingsLine::Header("CONFIGURATION"),
                     SettingsLine::Row(SettingRow {
-                        idx: 8,
+                        idx: 13,
                         label: "Open config.toml",
                         control: SettingControl::Action(cfg_path_str),
                     }),
@@ -2940,8 +2969,10 @@ impl Renderer {
             OverlayState::ScrollbackSearch {
                 split_id,
                 query,
+                mode,
                 matches,
                 selected,
+                error,
             } => draw_floating_search_pill(
                 &mut self.back,
                 area,
@@ -2952,6 +2983,8 @@ impl Renderer {
                 hits,
                 split_id,
                 glyphs.search,
+                *mode,
+                error.as_deref(),
                 query,
                 matches.len(),
                 *selected,
@@ -2973,6 +3006,8 @@ impl Renderer {
                         hits,
                         &sb.split_id,
                         prefix_sym,
+                        sb.search_mode,
+                        sb.search_error.as_deref(),
                         &sb.search_query,
                         sb.search_matches.len(),
                         sb.search_selected.unwrap_or(0),
@@ -3065,6 +3100,392 @@ impl Renderer {
                             format!("{} tabs", w.tab_count),
                             Style::default().fg(theme_color(theme.fg_muted)),
                         )];
+                        let row_rect = RatatuiRect::new(
+                            body.x,
+                            body.y.saturating_add(row_idx as u16),
+                            body.width,
+                            1,
+                        );
+                        draw_list_row(
+                            &mut self.back,
+                            row_rect,
+                            theme,
+                            glyphs,
+                            is_sel,
+                            &left,
+                            &right,
+                        );
+                    }
+                    draw_scrollbar(
+                        &mut self.back,
+                        modal.right().saturating_sub(1),
+                        body,
+                        filtered.len(),
+                        start,
+                        vis,
+                        theme,
+                        glyphs,
+                    );
+                }
+                layout.cursor.map(|(cx, cy)| (cx, cy, CursorShape::Beam))
+            }
+            OverlayState::MoveTabPicker { query, selected } => {
+                let filtered = filter_move_tab_windows(snap, query.as_str());
+                let sel = (*selected).min(filtered.len().saturating_sub(1));
+                let modal = modal_rect(
+                    area,
+                    (area.width * 3 / 5).clamp(56, 96),
+                    (area.height * 3 / 5).clamp(10, 26),
+                    true,
+                );
+                let active_title = snap
+                    .tabs
+                    .iter()
+                    .find(|t| t.is_active)
+                    .map(|t| truncate_width(&t.title, 24));
+                let hints = [
+                    (glyphs.enter, "move"),
+                    (glyphs.shift_enter, "move & switch"),
+                    ("esc", "close"),
+                ];
+                let layout = draw_modal(
+                    &mut self.back,
+                    area,
+                    modal,
+                    theme,
+                    glyphs,
+                    &ModalSpec {
+                        title: "Move Tab to Window",
+                        icon: glyphs.workspace,
+                        badge: active_title,
+                        danger: false,
+                        input: Some((query, "Filter or type new window name…")),
+                        hints: &hints,
+                    },
+                );
+                let body = layout.body;
+                if filtered.is_empty() {
+                    let trimmed = query.as_str().trim();
+                    if !trimmed.is_empty() && trimmed != snap.window_name && body.height > 0 && body.width > 0 {
+                        let left = vec![(
+                            format!("+ Create window “{}” & move tab", trimmed),
+                            Style::default().fg(theme_color(theme.accent)),
+                        )];
+                        let row_rect = RatatuiRect::new(body.x, body.y, body.width, 1);
+                        draw_list_row(&mut self.back, row_rect, theme, glyphs, true, &left, &[]);
+                    } else {
+                        draw_empty_modal_msg(
+                            &mut self.back,
+                            body,
+                            "No other windows — type a new name and press Enter",
+                            theme,
+                        );
+                    }
+                } else if body.height > 0 && body.width > 0 {
+                    let vis = body.height as usize;
+                    let (start, end) = window_slice(filtered.len(), sel, vis);
+                    for (row_idx, (i, w)) in filtered
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(end - start)
+                        .enumerate()
+                    {
+                        let is_sel = i == sel;
+                        let base_fg = if is_sel {
+                            theme.selection_fg
+                        } else {
+                            theme.fg
+                        };
+                        let base_st = Style::default().fg(theme_color(base_fg));
+                        let match_st = Style::default()
+                            .fg(theme_color(theme.accent))
+                            .add_modifier(Modifier::BOLD);
+                        let indices = fuzzy_match_indices(&w.name, query.as_str());
+                        let mut left = vec![
+                            (glyphs.dot_off.to_string(), Style::default().fg(theme_color(theme.fg_subtle))),
+                            ("  ".to_string(), Style::default()),
+                        ];
+                        left.extend(highlight_spans(&w.name, &indices, base_st, match_st));
+                        let right = vec![(
+                            format!("{} tabs", w.tab_count),
+                            Style::default().fg(theme_color(theme.fg_muted)),
+                        )];
+                        let row_rect = RatatuiRect::new(
+                            body.x,
+                            body.y.saturating_add(row_idx as u16),
+                            body.width,
+                            1,
+                        );
+                        draw_list_row(
+                            &mut self.back,
+                            row_rect,
+                            theme,
+                            glyphs,
+                            is_sel,
+                            &left,
+                            &right,
+                        );
+                    }
+                    draw_scrollbar(
+                        &mut self.back,
+                        modal.right().saturating_sub(1),
+                        body,
+                        filtered.len(),
+                        start,
+                        vis,
+                        theme,
+                        glyphs,
+                    );
+                }
+                layout.cursor.map(|(cx, cy)| (cx, cy, CursorShape::Beam))
+            }
+            OverlayState::PanePicker {
+                mode,
+                query,
+                selected,
+                axis,
+            } => {
+                let tabs = filter_pane_picker_tabs(snap, query.as_str());
+                let sel = (*selected).min(tabs.len().saturating_sub(1));
+                let modal = modal_rect(
+                    area,
+                    (area.width * 7 / 10).clamp(60, 108),
+                    (area.height * 3 / 5).clamp(11, 26),
+                    true,
+                );
+                let title = match mode {
+                    PaneTransferMode::Join => "Join Pane from Tab",
+                    PaneTransferMode::Send => "Send Pane to Tab",
+                };
+                let badge = Some(match axis {
+                    Axis::Horizontal => "Split: Right".to_string(),
+                    Axis::Vertical => "Split: Down".to_string(),
+                });
+                let hints = [
+                    (glyphs.enter, "move"),
+                    ("Tab", "orientation"),
+                    ("esc", "close"),
+                ];
+                let layout = draw_modal(
+                    &mut self.back,
+                    area,
+                    modal,
+                    theme,
+                    glyphs,
+                    &ModalSpec {
+                        title,
+                        icon: glyphs.workspace,
+                        badge,
+                        danger: false,
+                        input: Some((query, "Filter target tab…")),
+                        hints: &hints,
+                    },
+                );
+                let body = layout.body;
+                if tabs.is_empty() {
+                    draw_empty_modal_msg(&mut self.back, body, "No other open tabs", theme);
+                } else if body.height > 0 && body.width > 0 {
+                    let show_preview = body.width >= 68 && body.height >= 7;
+                    let (list_rect, preview_rect) = if show_preview {
+                        let lw = (body.width * 56 / 100).max(26);
+                        (
+                            RatatuiRect::new(body.x, body.y, lw, body.height),
+                            Some(RatatuiRect::new(
+                                body.x.saturating_add(lw + 1),
+                                body.y,
+                                body.width.saturating_sub(lw + 1),
+                                body.height,
+                            )),
+                        )
+                    } else {
+                        (body, None)
+                    };
+                    let vis = list_rect.height as usize;
+                    let (start, end) = window_slice(tabs.len(), sel, vis);
+                    for (row_idx, (i, t)) in tabs
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(end - start)
+                        .enumerate()
+                    {
+                        let is_sel = i == sel;
+                        let base_fg = if is_sel {
+                            theme.selection_fg
+                        } else {
+                            theme.fg
+                        };
+                        let base_st = Style::default().fg(theme_color(base_fg));
+                        let match_st = Style::default()
+                            .fg(theme_color(theme.accent))
+                            .add_modifier(Modifier::BOLD);
+                        let indices = fuzzy_match_indices(&t.title, query.as_str());
+                        let mut left = vec![
+                            (
+                                glyphs.bullet.to_string(),
+                                Style::default().fg(theme_color(theme.info)),
+                            ),
+                            ("  ".to_string(), Style::default()),
+                        ];
+                        left.extend(highlight_spans(&t.title, &indices, base_st, match_st));
+                        let right = if show_preview {
+                            Vec::new()
+                        } else {
+                            vec![(
+                                format!("{} split(s)", t.split_count),
+                                Style::default().fg(theme_color(theme.fg_muted)),
+                            )]
+                        };
+                        let row_rect = RatatuiRect::new(
+                            list_rect.x,
+                            list_rect.y.saturating_add(row_idx as u16),
+                            list_rect.width,
+                            1,
+                        );
+                        draw_list_row(
+                            &mut self.back,
+                            row_rect,
+                            theme,
+                            glyphs,
+                            is_sel,
+                            &left,
+                            &right,
+                        );
+                    }
+                    draw_scrollbar(
+                        &mut self.back,
+                        if show_preview {
+                            list_rect.right()
+                        } else {
+                            modal.right().saturating_sub(1)
+                        },
+                        list_rect,
+                        tabs.len(),
+                        start,
+                        vis,
+                        theme,
+                        glyphs,
+                    );
+                    if let (Some(prect), Some(t)) = (preview_rect, tabs.get(sel)) {
+                        draw_preview_card(
+                            &mut self.back,
+                            prect,
+                            &t.title,
+                            &format!("{} split(s)", t.split_count),
+                            t.pinned.then_some((
+                                &format!("{} Pinned", glyphs.pin),
+                                theme.info,
+                                theme.info_bg,
+                            )),
+                            t.preview.as_ref(),
+                            config,
+                            theme,
+                            glyphs,
+                        );
+                    }
+                }
+                layout.cursor.map(|(cx, cy)| (cx, cy, CursorShape::Beam))
+            }
+            OverlayState::PathPicker {
+                query,
+                items,
+                selected,
+                loading,
+                ..
+            } => {
+                let filtered = filter_extracted_items(items, query.as_str());
+                let sel = (*selected).min(filtered.len().saturating_sub(1));
+                let modal = modal_rect(
+                    area,
+                    (area.width * 4 / 5).clamp(62, 114),
+                    (area.height * 4 / 5).clamp(12, 30),
+                    true,
+                );
+                let badge = if *loading {
+                    Some("…".to_string())
+                } else {
+                    Some(filtered.len().to_string())
+                };
+                let hints = [
+                    (glyphs.enter, "open"),
+                    ("^Y", "copy"),
+                    ("Tab", "paste"),
+                    ("esc", "close"),
+                ];
+                let layout = draw_modal(
+                    &mut self.back,
+                    area,
+                    modal,
+                    theme,
+                    glyphs,
+                    &ModalSpec {
+                        title: "Path & URL Picker",
+                        icon: glyphs.search,
+                        badge,
+                        danger: false,
+                        input: Some((query, "Filter paths or URLs…")),
+                        hints: &hints,
+                    },
+                );
+                let body = layout.body;
+                if *loading {
+                    draw_empty_modal_msg(&mut self.back, body, "Scanning pane output…", theme);
+                } else if filtered.is_empty() {
+                    draw_empty_modal_msg(&mut self.back, body, "No paths or URLs found", theme);
+                } else if body.height > 0 && body.width > 0 {
+                    let vis = body.height as usize;
+                    let (start, end) = window_slice(filtered.len(), sel, vis);
+                    let max_ctx_w = ((body.width as usize) / 3).clamp(10, 38);
+                    for (row_idx, (i, item)) in filtered
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(end - start)
+                        .enumerate()
+                    {
+                        let is_sel = i == sel;
+                        let base_fg = if is_sel {
+                            theme.selection_fg
+                        } else {
+                            theme.fg
+                        };
+                        let base_st = Style::default().fg(theme_color(base_fg));
+                        let match_st = Style::default()
+                            .fg(theme_color(theme.accent))
+                            .add_modifier(Modifier::BOLD);
+                        let (kind_sym, kind_col, exists_mark) = match item.kind {
+                            ExtractedItemKind::Url => (glyphs.ssh, theme.info, ""),
+                            ExtractedItemKind::FilePath => (
+                                glyphs.bullet,
+                                if item.exists {
+                                    theme.success
+                                } else {
+                                    theme.fg_muted
+                                },
+                                if item.exists { "✓ " } else { "  " },
+                            ),
+                        };
+                        let indices = fuzzy_match_indices(&item.display, query.as_str());
+                        let mut left = vec![
+                            (
+                                kind_sym.to_string(),
+                                Style::default().fg(theme_color(kind_col)),
+                            ),
+                            (
+                                format!(" {exists_mark}"),
+                                Style::default().fg(theme_color(theme.success)),
+                            ),
+                        ];
+                        left.extend(highlight_spans(&item.display, &indices, base_st, match_st));
+                        let right = if body.width >= 56 && !item.context.is_empty() {
+                            vec![(
+                                truncate_width(&item.context, max_ctx_w),
+                                Style::default().fg(theme_color(theme.fg_subtle)),
+                            )]
+                        } else {
+                            Vec::new()
+                        };
                         let row_rect = RatatuiRect::new(
                             body.x,
                             body.y.saturating_add(row_idx as u16),
@@ -3526,31 +3947,34 @@ fn map_cell_color(c: CellColor) -> Option<RColor> {
 
 type TabRenderSeg = (usize, Vec<(String, Style)>, u16);
 
+#[allow(clippy::too_many_arguments)]
 fn build_tab_spans(
     idx: usize,
     tab: &termul_proto::TabSummary,
     max_title: usize,
     prefix_active: bool,
+    is_dragged: bool,
+    is_drop_target: bool,
     theme: &Theme,
     glyphs: &Glyphs,
 ) -> Vec<(String, Style)> {
+    let active_accent = tab.is_active && !is_dragged && !is_drop_target;
+    let reverse_active = active_accent && theme.tab_active_bg == ThemeColor::Reset;
     let mut spans = Vec::new();
-    if tab.is_active {
-        spans.push((
-            glyphs.notch.to_string(),
-            Style::default().fg(theme_color(theme.accent)),
-        ));
-    } else {
-        spans.push((" ".to_string(), Style::default()));
-    }
+    spans.push((" ".to_string(), Style::default()));
     if idx < 9 {
-        let idx_style = if prefix_active {
+        let idx_style = if active_accent {
+            let st = Style::default()
+                .fg(theme_color(theme.tab_active_fg))
+                .add_modifier(Modifier::BOLD);
+            if prefix_active {
+                st.add_modifier(Modifier::UNDERLINED)
+            } else {
+                st
+            }
+        } else if prefix_active {
             Style::default()
                 .fg(theme_color(theme.warning))
-                .add_modifier(Modifier::BOLD)
-        } else if tab.is_active {
-            Style::default()
-                .fg(theme_color(theme.accent))
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme_color(theme.fg_subtle))
@@ -3558,9 +3982,14 @@ fn build_tab_spans(
         spans.push((format!("{} ", idx + 1), idx_style));
     }
     if tab.pinned {
+        let pin_fg = if active_accent {
+            theme.tab_active_fg
+        } else {
+            theme.info
+        };
         spans.push((
             icon_prefix(glyphs.pin),
-            Style::default().fg(theme_color(theme.info)),
+            Style::default().fg(theme_color(pin_fg)),
         ));
     }
     let title_limit = if tab.pinned {
@@ -3568,35 +3997,47 @@ fn build_tab_spans(
     } else {
         max_title
     };
-    let mut title_style = if tab.is_active {
+    let title_style = if active_accent {
+        Style::default()
+            .fg(theme_color(theme.tab_active_fg))
+            .add_modifier(Modifier::BOLD)
+    } else if tab.is_active {
         Style::default()
             .fg(theme_color(theme.fg))
             .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(theme_color(theme.fg_muted))
     };
-    if tab.is_active && theme.tab_active_bg == ThemeColor::Reset {
-        title_style = title_style.add_modifier(Modifier::UNDERLINED);
-    }
     spans.push((truncate_width(&tab.title, title_limit), title_style));
 
     if tab.is_favorite {
+        let star_fg = if active_accent {
+            theme.tab_active_fg
+        } else {
+            theme.warning
+        };
         spans.push((
             format!(" {}", glyphs.star),
-            Style::default().fg(theme_color(theme.warning)),
+            Style::default().fg(theme_color(star_fg)),
         ));
     }
     if tab.split_count > 1 {
+        let split_fg = if active_accent {
+            theme.tab_active_fg
+        } else {
+            theme.fg_subtle
+        };
         spans.push((
             format!(" {}{}", glyphs.bullet, tab.split_count),
-            Style::default().fg(theme_color(if tab.is_active {
-                theme.fg_muted
-            } else {
-                theme.fg_subtle
-            })),
+            Style::default().fg(theme_color(split_fg)),
         ));
     }
     spans.push((" ".to_string(), Style::default()));
+    if reverse_active {
+        for (_, st) in &mut spans {
+            *st = st.add_modifier(Modifier::REVERSED);
+        }
+    }
     spans
 }
 
@@ -3611,6 +4052,7 @@ fn build_vertical_tab_spans(
     theme: &Theme,
     glyphs: &Glyphs,
 ) -> Vec<(String, Style)> {
+    let active_accent = tab.is_active && !is_dragged && !is_drop_target;
     let mut spans = Vec::new();
     let lead = if is_dragged {
         ("↕ ".to_string(), Style::default().fg(theme_color(theme.warning)))
@@ -3621,10 +4063,12 @@ fn build_vertical_tab_spans(
                 .fg(theme_color(theme.accent))
                 .add_modifier(Modifier::BOLD),
         )
-    } else if tab.is_active {
+    } else if active_accent {
         (
-            format!("{} ", glyphs.notch),
-            Style::default().fg(theme_color(theme.accent)),
+            format!("{} ", glyphs.focus_r),
+            Style::default()
+                .fg(theme_color(theme.tab_active_fg))
+                .add_modifier(Modifier::BOLD),
         )
     } else {
         ("  ".to_string(), Style::default())
@@ -3632,13 +4076,18 @@ fn build_vertical_tab_spans(
     spans.push(lead);
 
     if idx < 9 {
-        let idx_style = if prefix_active {
+        let idx_style = if active_accent {
+            let st = Style::default()
+                .fg(theme_color(theme.tab_active_fg))
+                .add_modifier(Modifier::BOLD);
+            if prefix_active {
+                st.add_modifier(Modifier::UNDERLINED)
+            } else {
+                st
+            }
+        } else if prefix_active {
             Style::default()
                 .fg(theme_color(theme.warning))
-                .add_modifier(Modifier::BOLD)
-        } else if tab.is_active {
-            Style::default()
-                .fg(theme_color(theme.accent))
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme_color(theme.fg_subtle))
@@ -3646,33 +4095,49 @@ fn build_vertical_tab_spans(
         spans.push((format!("{} ", idx + 1), idx_style));
     }
     if tab.pinned {
+        let pin_fg = if active_accent {
+            theme.tab_active_fg
+        } else {
+            theme.info
+        };
         spans.push((
             icon_prefix(glyphs.pin),
-            Style::default().fg(theme_color(theme.info)),
+            Style::default().fg(theme_color(pin_fg)),
         ));
     }
-    let mut title_style = if tab.is_active {
+    let title_style = if active_accent {
+        Style::default()
+            .fg(theme_color(theme.tab_active_fg))
+            .add_modifier(Modifier::BOLD)
+    } else if tab.is_active {
         Style::default()
             .fg(theme_color(theme.fg))
             .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(theme_color(theme.fg_muted))
     };
-    if tab.is_active && theme.tab_active_bg == ThemeColor::Reset {
-        title_style = title_style.add_modifier(Modifier::UNDERLINED);
-    }
     spans.push((truncate_width(&tab.title, max_title), title_style));
 
     if tab.is_favorite {
+        let star_fg = if active_accent {
+            theme.tab_active_fg
+        } else {
+            theme.warning
+        };
         spans.push((
             format!(" {}", glyphs.star),
-            Style::default().fg(theme_color(theme.warning)),
+            Style::default().fg(theme_color(star_fg)),
         ));
     }
     if tab.split_count > 1 {
+        let split_fg = if active_accent {
+            theme.tab_active_fg
+        } else {
+            theme.fg_subtle
+        };
         spans.push((
             format!(" {}{}", glyphs.bullet, tab.split_count),
-            Style::default().fg(theme_color(theme.fg_subtle)),
+            Style::default().fg(theme_color(split_fg)),
         ));
     }
     spans
@@ -3828,6 +4293,8 @@ fn draw_floating_search_pill(
     hits: &mut HitRegions,
     split_id: &SplitId,
     prefix_sym: &str,
+    mode: SearchMode,
+    error: Option<&str>,
     input: &TextInput,
     matches_len: usize,
     selected: usize,
@@ -3837,12 +4304,7 @@ fn draw_floating_search_pill(
         .iter()
         .find(|s| &s.id == split_id)
         .map(|s| s.rect)
-        .unwrap_or_else(|| {
-            config
-                .tab_bar_position
-                .layout_rects(area.width, area.height, config.tab_bar_width)
-                .1
-        });
+        .unwrap_or_else(|| config.layout_rects(area.width, area.height).1);
     let pill_y = split_rect.y.min(area.height.saturating_sub(1));
     let split_right = split_rect.right().min(area.width);
     let split_w = split_right.saturating_sub(split_rect.x);
@@ -3850,7 +4312,7 @@ fn draw_floating_search_pill(
         return None;
     }
     let (pill_x, pill_w) = if split_w >= 30 {
-        let pw = (split_w * 3 / 5).clamp(24, 38).min(split_w.saturating_sub(2));
+        let pw = (split_w * 3 / 5).clamp(28, 46).min(split_w.saturating_sub(2));
         let px = split_right
             .saturating_sub(pw.saturating_add(1))
             .max(split_rect.x);
@@ -3909,24 +4371,46 @@ fn draw_floating_search_pill(
         Style::default().fg(theme_color(theme.fg_muted)).bg(bg),
         inner_right,
     );
+    if let Some(badge) = mode.short_badge() {
+        cx_left = put_str_end(
+            back,
+            cx_left,
+            pill_y,
+            &format!("[{badge}] "),
+            Style::default()
+                .fg(theme_color(theme.info))
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+            inner_right,
+        );
+    }
 
-    let count_str = if matches_len == 0 {
-        "0/0".to_string()
-    } else {
-        format!("{}/{}", sel + 1, matches_len)
-    };
-    let count_style = if input.is_empty() {
-        Style::default().fg(theme_color(theme.fg_subtle)).bg(bg)
+    let (count_str, count_style) = if error.is_some() {
+        (
+            "ERR".to_string(),
+            Style::default()
+                .fg(theme_color(theme.danger))
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        )
     } else if matches_len == 0 {
-        Style::default()
-            .fg(theme_color(theme.danger))
-            .bg(bg)
-            .add_modifier(Modifier::BOLD)
+        let st = if input.is_empty() && matches!(mode, SearchMode::Plain | SearchMode::Regex) {
+            Style::default().fg(theme_color(theme.fg_subtle)).bg(bg)
+        } else {
+            Style::default()
+                .fg(theme_color(theme.danger))
+                .bg(bg)
+                .add_modifier(Modifier::BOLD)
+        };
+        ("0/0".to_string(), st)
     } else {
-        Style::default()
-            .fg(theme_color(theme.fg_muted))
-            .bg(bg)
-            .add_modifier(Modifier::BOLD)
+        (
+            format!("{}/{}", sel + 1, matches_len),
+            Style::default()
+                .fg(theme_color(theme.fg_muted))
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        )
     };
 
     let mut right_spans: Vec<(String, Style)> = vec![(format!(" {count_str} "), count_style)];
@@ -3955,11 +4439,16 @@ fn draw_floating_search_pill(
     let avail_cols = q_max.saturating_sub(cx_left).max(1) as usize;
     let (visible, cursor_col) = input.visible_window(avail_cols);
     if input.is_empty() {
+        let placeholder = match mode {
+            SearchMode::Plain => "Find…",
+            SearchMode::Regex => "Regex…",
+            SearchMode::Preset(_) => "Filter…",
+        };
         put_str(
             back,
             cx_left,
             pill_y,
-            "Find…",
+            placeholder,
             Style::default()
                 .fg(theme_color(theme.fg_subtle))
                 .bg(bg)
@@ -4150,6 +4639,7 @@ fn cell_in_selection(col: u16, line: i64, sel: &SelectionOverlay) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use termul_core::PaddingConfig;
 
     #[test]
     fn overlay_window_slice_keeps_selected_visible() {
@@ -4174,6 +4664,7 @@ mod tests {
             start_col: 1,
             end_col: 4,
             preview: "hello".into(),
+            matched_text: "ell".into(),
         }];
         let mut back = Buffer::empty(RatatuiRect::new(0, 0, 10, 2));
         draw_split_grid(&mut back, rect, &grid, None, Some((&hits, 0)), None, false, &theme);
@@ -4250,6 +4741,7 @@ mod tests {
                 ssh: None,
                 pending_reconnect_cmd: None,
                 mouse_mode: MouseMode::None,
+                pane_title: None,
             }],
             borders: vec![],
             focused_ssh: None,
@@ -4268,6 +4760,7 @@ mod tests {
             }],
             favorites: vec![],
             ssh_hosts: vec![],
+            recent_tabs: vec![],
         }
     }
 
@@ -4305,10 +4798,9 @@ mod tests {
                 },
                 input: "".into(),
             },
-            OverlayState::QuickSwitcher {
-                query: "sh".into(),
+            OverlayState::RecentTabSwitcher {
                 selected: 99, // intentionally OOB
-                cmd_hold_cycling: false,
+                hold_cycling: false,
             },
             OverlayState::SshPicker {
                 query: "".into(),
@@ -4331,6 +4823,30 @@ mod tests {
                 query: TextInput::default(),
                 selected: 99,
             },
+            OverlayState::MoveTabPicker {
+                query: TextInput::default(),
+                selected: 99,
+            },
+            OverlayState::PanePicker {
+                mode: PaneTransferMode::Join,
+                query: "sh".into(),
+                selected: 99,
+                axis: Axis::Horizontal,
+            },
+            OverlayState::PathPicker {
+                split_id: SplitId::from("s1"),
+                query: "rs".into(),
+                items: vec![termul_proto::ExtractedItem {
+                    kind: ExtractedItemKind::FilePath,
+                    display: "src/main.rs:10".into(),
+                    target: "/tmp/src/main.rs".into(),
+                    line: Some(10),
+                    exists: true,
+                    context: "fn main()".into(),
+                }],
+                selected: 99,
+                loading: false,
+            },
             OverlayState::KeyBindings {
                 query: "scroll".into(),
                 selected: 99,
@@ -4338,8 +4854,10 @@ mod tests {
             OverlayState::ScrollbackSearch {
                 split_id: SplitId::from("missing"),
                 query: "err".into(),
+                mode: SearchMode::Regex,
                 matches: vec![],
                 selected: 5,
+                error: Some("invalid".into()),
             },
             OverlayState::Scrollback(Box::new(ScrollbackState::new(SplitId::from("s1")))),
             OverlayState::Scrollback(Box::new(ScrollbackState {
@@ -4488,6 +5006,7 @@ mod tests {
             archived_tabs: Vec::new(),
             favorites: Vec::new(),
             ssh_hosts: Vec::new(),
+            recent_tabs: Vec::new(),
         };
 
         for pos in [
@@ -4500,7 +5019,7 @@ mod tests {
                 tab_bar_position: pos,
                 ..Default::default()
             };
-            let (bar_rect, content_rect) = pos.layout_rects(100, 30, cfg.tab_bar_width);
+            let (bar_rect, content_rect) = cfg.layout_rects(100, 30);
             snap.splits = vec![SplitLayoutInfo {
                 id: SplitId::from("s1"),
                 rect: content_rect,
@@ -4510,6 +5029,7 @@ mod tests {
                 ssh: None,
                 pending_reconnect_cmd: None,
                 mouse_mode: termul_proto::MouseMode::None,
+                pane_title: None,
             }];
 
             let mut r = Renderer::new(100, 30);
@@ -4569,7 +5089,9 @@ mod tests {
             30,
             &Config::default(),
             Some(&snap),
-            &OverlayState::Settings { selected: 8 },
+            &OverlayState::Settings {
+                selected: SETTINGS_ROW_COUNT - 1,
+            },
             false,
             None,
             None,
@@ -4643,11 +5165,9 @@ mod tests {
             hits.tab_rects.iter().any(|(id, _)| id == &TabId::from("t6")),
             "active tab t6 must stay visible when horizontal tabs overflow"
         );
-        let bar_text = buffer_to_plain(&r.back)
-            .lines()
-            .last()
-            .unwrap()
-            .to_string();
+        let bar_text: String = (0..72)
+            .map(|x| r.back.cell((x, hits.tab_bar_rect.y)).unwrap().symbol().to_string())
+            .collect();
         assert!(bar_text.contains('‹') || bar_text.contains('<'), "bar_text={bar_text:?}");
         assert!(bar_text.contains('+'), "bar_text={bar_text:?}");
     }
@@ -4668,6 +5188,7 @@ mod tests {
                 ssh: None,
                 pending_reconnect_cmd: None,
                 mouse_mode: MouseMode::None,
+                pane_title: None,
             },
             SplitLayoutInfo {
                 id: SplitId::from("s2"),
@@ -4678,6 +5199,7 @@ mod tests {
                 ssh: None,
                 pending_reconnect_cmd: None,
                 mouse_mode: MouseMode::None,
+                pane_title: None,
             },
         ];
         snap.borders = vec![BorderSegment {
@@ -4693,7 +5215,10 @@ mod tests {
         seed_lines(&mut r, &SplitId::from("s1"), 19, 10, &["inactive"]);
         seed_lines(&mut r, &SplitId::from("s2"), 20, 10, &["focused"]);
 
-        let cfg = Config::default();
+        let cfg = Config {
+            padding: PaddingConfig::ZERO,
+            ..Default::default()
+        };
         r.compose_frame(
             40,
             11,
@@ -4775,8 +5300,10 @@ mod tests {
             &OverlayState::ScrollbackSearch {
                 split_id: SplitId::from("s1"),
                 query: "err".into(),
+                mode: SearchMode::Plain,
                 matches: vec![],
                 selected: 0,
+                error: None,
             },
             false,
             None,
@@ -4791,7 +5318,10 @@ mod tests {
     #[test]
     fn scrollback_mode_renders_badge_cursor_selection_and_search_pill() {
         let theme = Theme::obsidian();
-        let cfg = Config::default();
+        let cfg = Config {
+            padding: PaddingConfig::ZERO,
+            ..Default::default()
+        };
         let mut snap = test_snapshot();
         snap.splits[0].rect = termul_core::Rect::new(0, 0, 80, 19);
 
@@ -4931,6 +5461,7 @@ mod tests {
         ];
 
         let mut r = Renderer::new(100, 20);
+        let (bar_rect, _) = cfg.layout_rects(100, 20);
         r.compose_frame_with_glyphs(
             100,
             20,
@@ -4944,18 +5475,27 @@ mod tests {
             &g_nerd,
         );
         let bar_row: String = (0..100)
-            .map(|x| r.back.cell((x, 19)).unwrap().symbol().to_string())
+            .map(|x| r.back.cell((x, bar_rect.y)).unwrap().symbol().to_string())
             .collect();
         assert!(bar_row.contains('\u{e0b6}'), "expected left rounded cap in {bar_row:?}");
         assert!(bar_row.contains('\u{e0b4}'), "expected right rounded cap in {bar_row:?}");
         assert!(bar_row.contains('┃'), "expected pinned/unpinned separator in {bar_row:?}");
         assert_ne!(theme.tab_pinned_bg, theme.bar_bg);
+        assert_eq!(
+            r.back.cell((0, 0)).unwrap().bg,
+            theme_color(theme.frame_bg)
+        );
+        assert_eq!(
+            r.back.cell((0, 19)).unwrap().bg,
+            theme_color(theme.frame_bg)
+        );
 
         // Vertical Left sidebar draws rounded frame and PINNED/TABS headers
         let left_cfg = Config {
             tab_bar_position: TabBarPosition::Left,
             ..Default::default()
         };
+        let (left_bar, _) = left_cfg.layout_rects(100, 20);
         let mut rv = Renderer::new(100, 20);
         rv.compose_frame_with_glyphs(
             100,
@@ -4969,14 +5509,24 @@ mod tests {
             None,
             &g_nerd,
         );
-        let top_side: String = (0..24)
-            .map(|x| rv.back.cell((x, 0)).unwrap().symbol().to_string())
+        let top_side: String = (left_bar.x..left_bar.right())
+            .map(|x| rv.back.cell((x, left_bar.y)).unwrap().symbol().to_string())
             .collect();
-        let bot_side: String = (0..24)
-            .map(|x| rv.back.cell((x, 19)).unwrap().symbol().to_string())
+        let bot_side: String = (left_bar.x..left_bar.right())
+            .map(|x| {
+                rv.back
+                    .cell((x, left_bar.bottom().saturating_sub(1)))
+                    .unwrap()
+                    .symbol()
+                    .to_string()
+            })
             .collect();
         assert!(top_side.starts_with('╭') && top_side.ends_with('╮'), "top={top_side:?}");
         assert!(bot_side.starts_with('╰') && bot_side.ends_with('╯'), "bot={bot_side:?}");
+        assert_eq!(
+            rv.back.cell((left_bar.x, left_bar.y)).unwrap().bg,
+            theme_color(theme.frame_bg)
+        );
         let side_plain = buffer_to_plain(&rv.back);
         assert!(side_plain.contains("PINNED"));
         assert!(side_plain.contains("TABS"));
@@ -5279,6 +5829,7 @@ mod tests {
                     ssh: None,
                     pending_reconnect_cmd: None,
                     mouse_mode: MouseMode::None,
+                pane_title: None,
                 },
                 SplitLayoutInfo {
                     id: SplitId::from("sb"),
@@ -5294,6 +5845,7 @@ mod tests {
                     }),
                     pending_reconnect_cmd: None,
                     mouse_mode: MouseMode::None,
+                pane_title: None,
                 },
                 SplitLayoutInfo {
                     id: SplitId::from("sc"),
@@ -5309,6 +5861,7 @@ mod tests {
                     }),
                     pending_reconnect_cmd: None,
                     mouse_mode: MouseMode::None,
+                pane_title: None,
                 },
             ],
             borders: vec![
@@ -5363,6 +5916,7 @@ mod tests {
                 },
             ],
             ssh_hosts: vec!["prod-api".into(), "staging-db".into()],
+            recent_tabs: vec![],
         };
 
         let mut cfg = Config::default();
@@ -5473,16 +6027,15 @@ mod tests {
         }
         cfg.theme = "obsidian".to_string();
 
-        // 3. QuickSwitcher with fuzzy highlight + section headers + BSP preview card
+        // 3. RecentTabSwitcher in MRU order + BSP preview card
         r.compose_frame_with_glyphs(
             110,
             30,
             &cfg,
             Some(&snap),
-            &OverlayState::QuickSwitcher {
-                query: "api".into(),
-                selected: 0,
-                cmd_hold_cycling: false,
+            &OverlayState::RecentTabSwitcher {
+                selected: 1,
+                hold_cycling: true,
             },
             false,
             None,
@@ -5490,7 +6043,12 @@ mod tests {
             None,
             &g_unicode,
         );
-        record("4. QuickSwitcher (query=api + BSP preview)", &r.back);
+        let plain_recent = buffer_to_plain(&r.back);
+        assert!(plain_recent.contains("Recent Tabs"));
+        assert!(!plain_recent.contains("Search tabs, favorites, archive"));
+        assert!(!plain_recent.contains("FAVORITES"));
+        assert!(!plain_recent.contains("ARCHIVED"));
+        record("4. RecentTabSwitcher (MRU + BSP preview)", &r.back);
 
         // 4. Settings with sections + live swatches + toggles
         r.compose_frame_with_glyphs(
@@ -5534,21 +6092,25 @@ mod tests {
             &OverlayState::ScrollbackSearch {
                 split_id: SplitId::from("sb"),
                 query: "err".into(),
+                mode: SearchMode::Plain,
                 matches: vec![
                     SearchHit {
                         line_offset: 2,
                         start_col: 0,
                         end_col: 5,
                         preview: "ERROR".into(),
+                        matched_text: "ERROR".into(),
                     },
                     SearchHit {
                         line_offset: 3,
                         start_col: 1,
                         end_col: 4,
                         preview: "err".into(),
+                        matched_text: "err".into(),
                     },
                 ],
                 selected: 0,
+                error: None,
             },
             false,
             None,
@@ -5564,13 +6126,14 @@ mod tests {
         zoomed_snap.borders.clear();
         zoomed_snap.splits = vec![SplitLayoutInfo {
             id: SplitId::from("sb"),
-            rect: Rect::new(0, 0, 110, 29),
+            rect: cfg.layout_rects(110, 30).1,
             focused: true,
             cwd: "/var/log".into(),
             process_name: "ssh".into(),
             ssh: snap.focused_ssh.clone(),
             pending_reconnect_cmd: None,
             mouse_mode: MouseMode::None,
+            pane_title: None,
         }];
         r.compose_frame_with_glyphs(
             110,
@@ -5591,7 +6154,7 @@ mod tests {
             tab_bar_position: TabBarPosition::Left,
             ..cfg.clone()
         };
-        let (_, left_content) = left_cfg.tab_bar_position.layout_rects(110, 30, left_cfg.tab_bar_width);
+        let (_, left_content) = left_cfg.layout_rects(110, 30);
         let mut left_snap = snap.clone();
         left_snap.splits = vec![SplitLayoutInfo {
             id: SplitId::from("sa"),
@@ -5602,6 +6165,7 @@ mod tests {
             ssh: None,
             pending_reconnect_cmd: None,
             mouse_mode: MouseMode::None,
+            pane_title: None,
         }];
         left_snap.borders.clear();
         r.compose_frame_with_glyphs(
@@ -5638,7 +6202,7 @@ mod tests {
         );
         record("10. Empty State", &r.back);
 
-        // 10. Small terminal 60x12 with QuickSwitcher (preview collapses cleanly)
+        // 10. Small terminal 60x12 with RecentTabSwitcher (preview collapses cleanly)
         let mut r_small = Renderer::new(60, 12);
         let mut small_snap = snap.clone();
         small_snap.splits = vec![SplitLayoutInfo {
@@ -5650,6 +6214,7 @@ mod tests {
             ssh: None,
             pending_reconnect_cmd: None,
             mouse_mode: MouseMode::None,
+            pane_title: None,
         }];
         small_snap.borders.clear();
         r_small.compose_frame_with_glyphs(
@@ -5657,10 +6222,9 @@ mod tests {
             12,
             &cfg,
             Some(&small_snap),
-            &OverlayState::QuickSwitcher {
-                query: TextInput::default(),
+            &OverlayState::RecentTabSwitcher {
                 selected: 0,
-                cmd_hold_cycling: false,
+                hold_cycling: false,
             },
             false,
             None,
@@ -5668,7 +6232,7 @@ mod tests {
             None,
             &g_unicode,
         );
-        record("11. Small 60x12 QuickSwitcher", &r_small.back);
+        record("11. Small 60x12 RecentTabSwitcher", &r_small.back);
 
         let out_path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -5676,5 +6240,371 @@ mod tests {
         );
         std::fs::create_dir_all(std::path::Path::new(out_path).parent().unwrap()).unwrap();
         std::fs::write(out_path, all_ansi).unwrap();
+    }
+
+    #[test]
+    fn pane_picker_path_picker_and_search_mode_pills_render() {
+        use termul_proto::{ExtractedItem, SearchPreset, TabSummary};
+
+        let mut snap = test_snapshot();
+        snap.tabs.push(TabSummary {
+            id: TabId::from("t2"),
+            title: "worker-logs".into(),
+            pinned: true,
+            is_favorite: false,
+            split_count: 2,
+            is_active: false,
+            preview: None,
+        });
+        snap.splits[0].rect = Rect::new(0, 0, 80, 20);
+        let cfg = Config::default();
+        let mut r = Renderer::new(80, 22);
+
+        // PanePicker modal
+        let (_, cursor) = r.compose_frame(
+            80,
+            22,
+            &cfg,
+            Some(&snap),
+            &OverlayState::PanePicker {
+                mode: PaneTransferMode::Join,
+                query: TextInput::default(),
+                selected: 0,
+                axis: Axis::Horizontal,
+            },
+            false,
+            None,
+            None,
+            None,
+        );
+        assert!(cursor.is_some());
+        let pp_txt = buffer_to_plain(&r.back);
+        assert!(pp_txt.contains("Join Pane from Tab"));
+        assert!(pp_txt.contains("worker-logs"));
+
+        // PathPicker modal
+        let _ = r.compose_frame(
+            80,
+            22,
+            &cfg,
+            Some(&snap),
+            &OverlayState::PathPicker {
+                split_id: SplitId::from("s1"),
+                query: TextInput::default(),
+                items: vec![
+                    ExtractedItem {
+                        kind: ExtractedItemKind::FilePath,
+                        display: "src/lib.rs:42".into(),
+                        target: "/tmp/src/lib.rs".into(),
+                        line: Some(42),
+                        exists: true,
+                        context: "error in src/lib.rs:42".into(),
+                    },
+                    ExtractedItem {
+                        kind: ExtractedItemKind::Url,
+                        display: "https://termul.dev".into(),
+                        target: "https://termul.dev".into(),
+                        line: None,
+                        exists: true,
+                        context: "open https://termul.dev".into(),
+                    },
+                ],
+                selected: 0,
+                loading: false,
+            },
+            false,
+            None,
+            None,
+            None,
+        );
+        let path_txt = buffer_to_plain(&r.back);
+        assert!(path_txt.contains("Path & URL Picker"));
+        assert!(path_txt.contains("src/lib.rs:42"));
+
+        // Search pill with preset badge and regex error indicator
+        let _ = r.compose_frame(
+            80,
+            22,
+            &cfg,
+            Some(&snap),
+            &OverlayState::ScrollbackSearch {
+                split_id: SplitId::from("s1"),
+                query: "[bad".into(),
+                mode: SearchMode::Preset(SearchPreset::Url),
+                matches: vec![],
+                selected: 0,
+                error: Some("unclosed class".into()),
+            },
+            false,
+            None,
+            None,
+            None,
+        );
+        let pill_txt = buffer_to_plain(&r.back);
+        assert!(pill_txt.contains("[URL]"));
+        assert!(pill_txt.contains("ERR"));
+    }
+
+    #[test]
+    fn viewport_padding_blends_with_themes_and_all_bar_positions() {
+        let g_nerd = Glyphs::for_tier(GlyphTier::Nerd);
+        for &theme_name in Theme::AVAILABLE_NAMES {
+            let theme = Theme::by_name(theme_name);
+            for pos in [
+                TabBarPosition::Bottom,
+                TabBarPosition::Top,
+                TabBarPosition::Left,
+                TabBarPosition::Right,
+            ] {
+                let cfg = Config {
+                    theme: theme_name.to_string(),
+                    tab_bar_position: pos,
+                    ..Default::default()
+                };
+                let (bar_rect, content_rect) = cfg.layout_rects(80, 24);
+                let mut snap = test_snapshot();
+                snap.splits[0].rect = content_rect;
+
+                let mut r = Renderer::new(80, 24);
+                seed_lines(&mut r, &SplitId::from("s1"), content_rect.width, content_rect.height, &["$ echo hi"]);
+                r.compose_frame_with_glyphs(
+                    80,
+                    24,
+                    &cfg,
+                    Some(&snap),
+                    &OverlayState::None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    &g_nerd,
+                );
+
+                // Left, right, and bottom outer viewport padding cells use theme.frame_bg
+                let expected_frame = theme_color(theme.frame_bg);
+                if theme_name == "terminal" {
+                    assert_eq!(expected_frame, RColor::Reset);
+                } else {
+                    assert_ne!(expected_frame, RColor::Reset);
+                }
+                assert_eq!(r.back.cell((0, 0)).unwrap().bg, expected_frame);
+                assert_eq!(r.back.cell((79, 0)).unwrap().bg, expected_frame);
+                assert_eq!(r.back.cell((0, 23)).unwrap().bg, expected_frame);
+                assert_eq!(r.back.cell((40, 23)).unwrap().bg, expected_frame);
+                assert_eq!(r.back.cell((79, 23)).unwrap().bg, expected_frame);
+
+                // Content cells keep host terminal Reset background
+                assert_eq!(
+                    r.back.cell((content_rect.x, content_rect.y)).unwrap().bg,
+                    RColor::Reset
+                );
+
+                // Rounded dock caps & sidebar card corners blend cleanly onto frame_bg
+                if theme_name != "terminal" {
+                    if !pos.is_vertical() {
+                        let left_cap = r.back.cell((bar_rect.x, bar_rect.y)).unwrap();
+                        let right_cap = r
+                            .back
+                            .cell((bar_rect.right().saturating_sub(1), bar_rect.y))
+                            .unwrap();
+                        assert_eq!(left_cap.symbol(), g_nerd.pill_l);
+                        assert_eq!(left_cap.fg, theme_color(theme.bar_bg));
+                        assert_eq!(left_cap.bg, expected_frame);
+                        assert_eq!(right_cap.symbol(), g_nerd.pill_r);
+                        assert_eq!(right_cap.fg, theme_color(theme.bar_bg));
+                        assert_eq!(right_cap.bg, expected_frame);
+                    } else {
+                        let tl = r.back.cell((bar_rect.x, bar_rect.y)).unwrap();
+                        let br = r
+                            .back
+                            .cell((
+                                bar_rect.right().saturating_sub(1),
+                                bar_rect.bottom().saturating_sub(1),
+                            ))
+                            .unwrap();
+                        assert_eq!(tl.symbol(), "╭");
+                        assert_eq!(tl.bg, expected_frame);
+                        assert_eq!(br.symbol(), "╯");
+                        assert_eq!(br.bg, expected_frame);
+                    }
+                }
+            }
+        }
+
+        // PaddingConfig::ZERO restores zero-margin layout and Reset cap/corner backgrounds
+        let zero_cfg = Config {
+            padding: PaddingConfig::ZERO,
+            ..Default::default()
+        };
+        let (zbar, zcontent) = zero_cfg.layout_rects(80, 24);
+        assert_eq!(zcontent, Rect::new(0, 0, 80, 23));
+        let mut snap = test_snapshot();
+        snap.splits[0].rect = zcontent;
+        let mut rz = Renderer::new(80, 24);
+        rz.compose_frame_with_glyphs(
+            80,
+            24,
+            &zero_cfg,
+            Some(&snap),
+            &OverlayState::None,
+            false,
+            None,
+            None,
+            None,
+            &g_nerd,
+        );
+        // Zero-pad dock keeps its inner 1-col outer_pad and uses Reset outside caps
+        assert_eq!(rz.back.cell((0, zbar.y)).unwrap().bg, RColor::Reset);
+        assert_eq!(rz.back.cell((1, zbar.y)).unwrap().symbol(), g_nerd.pill_l);
+        assert_eq!(rz.back.cell((1, zbar.y)).unwrap().bg, RColor::Reset);
+
+        // Tiny screens render safely without panics
+        for &(w, h) in &[(1u16, 1u16), (10, 5), (12, 6)] {
+            let mut rt = Renderer::new(w, h);
+            let _ = rt.compose_frame_with_glyphs(
+                w,
+                h,
+                &Config::default(),
+                Some(&snap),
+                &OverlayState::None,
+                false,
+                None,
+                None,
+                None,
+                &g_nerd,
+            );
+        }
+    }
+
+    #[test]
+    fn active_tab_highlight_and_move_tab_picker_render() {
+        use termul_proto::{TabSummary, WindowSummary};
+
+        let g_nerd = Glyphs::for_tier(GlyphTier::Nerd);
+        let mut snap = test_snapshot();
+        snap.windows = vec![
+            WindowSummary {
+                id: termul_core::WindowId::from("w1"),
+                name: "main".into(),
+                tab_count: 2,
+                is_current: true,
+            },
+            WindowSummary {
+                id: termul_core::WindowId::from("w2"),
+                name: "ops".into(),
+                tab_count: 1,
+                is_current: false,
+            },
+        ];
+        snap.tabs = vec![
+            TabSummary {
+                id: TabId::from("t1"),
+                title: "alpha".into(),
+                pinned: false,
+                is_favorite: false,
+                split_count: 1,
+                is_active: true,
+                preview: None,
+            },
+            TabSummary {
+                id: TabId::from("t2"),
+                title: "beta".into(),
+                pinned: false,
+                is_favorite: false,
+                split_count: 1,
+                is_active: false,
+                preview: None,
+            },
+        ];
+
+        for &theme_name in Theme::AVAILABLE_NAMES {
+            let theme = Theme::by_name(theme_name);
+            for pos in [TabBarPosition::Bottom, TabBarPosition::Left] {
+                let cfg = Config {
+                    theme: theme_name.to_string(),
+                    tab_bar_position: pos,
+                    ..Default::default()
+                };
+                let mut r = Renderer::new(90, 22);
+                let (hits, _) = r.compose_frame_with_glyphs(
+                    90,
+                    22,
+                    &cfg,
+                    Some(&snap),
+                    &OverlayState::None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    &g_nerd,
+                );
+                let active_rect = hits.tab_rects[0].1;
+                let inactive_rect = hits.tab_rects[1].1;
+                // Find the 'a' cell of "alpha" inside active_rect
+                let mut found_title_cell = None;
+                for x in active_rect.x..active_rect.right() {
+                    let cell = r.back.cell((x, active_rect.y)).unwrap();
+                    if cell.symbol() == "a" {
+                        found_title_cell = Some(cell);
+                        break;
+                    }
+                }
+                let tcell = found_title_cell.expect("active tab title cell");
+                let icell = r.back.cell((inactive_rect.x + 1, inactive_rect.y)).unwrap();
+                if theme_name == "terminal" {
+                    assert!(
+                        tcell.modifier.contains(Modifier::REVERSED | Modifier::BOLD),
+                        "expected REVERSED | BOLD on terminal active tab ({pos:?})"
+                    );
+                } else {
+                    assert_eq!(tcell.bg, theme_color(theme.tab_active_bg));
+                    assert_eq!(tcell.bg, theme_color(theme.accent));
+                    assert_eq!(tcell.fg, theme_color(theme.tab_active_fg));
+                    assert!(tcell.modifier.contains(Modifier::BOLD));
+                    assert_ne!(tcell.bg, icell.bg);
+                }
+            }
+        }
+
+        // MoveTabPicker lists other windows (excluding current "main") and offers create prompt
+        let mut rm = Renderer::new(90, 24);
+        rm.compose_frame_with_glyphs(
+            90,
+            24,
+            &Config::default(),
+            Some(&snap),
+            &OverlayState::MoveTabPicker {
+                query: TextInput::default(),
+                selected: 0,
+            },
+            false,
+            None,
+            None,
+            None,
+            &g_nerd,
+        );
+        let plain = buffer_to_plain(&rm.back);
+        assert!(plain.contains("Move Tab to Window"));
+        assert!(plain.contains("ops"));
+        assert!(plain.contains("1 tabs"));
+
+        rm.compose_frame_with_glyphs(
+            90,
+            24,
+            &Config::default(),
+            Some(&snap),
+            &OverlayState::MoveTabPicker {
+                query: TextInput::new("deploy"),
+                selected: 0,
+            },
+            false,
+            None,
+            None,
+            None,
+            &g_nerd,
+        );
+        let create_plain = buffer_to_plain(&rm.back);
+        assert!(create_plain.contains("Create window"));
+        assert!(create_plain.contains("deploy"));
     }
 }

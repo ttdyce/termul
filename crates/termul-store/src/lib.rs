@@ -568,6 +568,7 @@ impl Store {
                     ssh,
                     pty_id: None,
                     pending_reconnect_cmd: None,
+                    pane_title: None,
                 };
                 splits_by_tab
                     .entry(tab_id)
