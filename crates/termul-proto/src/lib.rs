@@ -6,7 +6,7 @@ use termul_core::{
     TabId, WindowId,
 };
 
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 7;
 
 pub const FLAG_BOLD: u16 = 1 << 0;
 pub const FLAG_ITALIC: u16 = 1 << 1;
@@ -16,6 +16,7 @@ pub const FLAG_INVERSE: u16 = 1 << 4;
 pub const FLAG_STRIKETHROUGH: u16 = 1 << 5;
 pub const FLAG_WIDE_CHAR: u16 = 1 << 6;
 pub const FLAG_WIDE_CHAR_SPACER: u16 = 1 << 7;
+pub const FLAG_SELECTED: u16 = 1 << 8;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
@@ -50,16 +51,79 @@ pub enum ClientMsg {
         split_id: SplitId,
         delta: i32,
     },
+    Scrollback {
+        split_id: SplitId,
+        action: ScrollbackAction,
+    },
     CopySelection {
         split_id: SplitId,
         start_col: u16,
-        start_row: u16,
+        start_row: i32,
         end_col: u16,
-        end_row: u16,
+        end_row: i32,
     },
     QueryStatus,
     Detach,
     Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScrollbackMotion {
+    Up,
+    Down,
+    Left,
+    Right,
+    LineStart,
+    FirstNonBlank,
+    LineEnd,
+    ScreenTop,
+    ScreenMiddle,
+    ScreenBottom,
+    WordForward,
+    WordBackward,
+    WordEnd,
+    BigWordForward,
+    BigWordBackward,
+    BigWordEnd,
+    ParagraphUp,
+    ParagraphDown,
+    MatchingBracket,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CharFindKind {
+    Forward,
+    Backward,
+    TillForward,
+    TillBackward,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScrollbackSelectionKind {
+    Char,
+    Line,
+    Block,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScrollbackAction {
+    Enter { scroll_page_up: bool },
+    Exit,
+    Motion { motion: ScrollbackMotion, count: u32 },
+    ScrollPages(i32),
+    ScrollHalfPages(i32),
+    ScrollViewportLines(i32),
+    GotoHistoryTop,
+    GotoHistoryBottom,
+    GotoHistoryLine(u32),
+    GotoPoint { line_offset: i32, col: u16 },
+    GotoViewportPos { col: u16, row: u16 },
+    FindChar { kind: CharFindKind, ch: char, count: u32 },
+    ToggleSelection(ScrollbackSelectionKind),
+    ClearSelection,
+    SwapSelectionAnchor,
+    YankSelection,
+    YankLine,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -149,6 +213,7 @@ pub enum ServerMsg {
         cursor: CursorState,
         dirty_cells: Vec<DirtyCell>,
         display_offset: u32,
+        history_size: u32,
         clear_first: bool,
     },
     ActionAck {

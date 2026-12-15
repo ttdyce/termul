@@ -5,7 +5,6 @@ pub mod terminal;
 mod ui_kit;
 
 use crate::input::{InputController, InputOutcome};
-use crate::overlays::OverlayState;
 use crate::renderer::{HitRegions, Renderer};
 use crate::terminal::{write_osc52_clipboard, TerminalGuard};
 use anyhow::{bail, Context, Result};
@@ -322,15 +321,18 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
     let mut next_render_at: Option<tokio::time::Instant> = None;
 
     let loop_res: Result<()> = loop {
-        let timer_deadline = match (
+        let timer_deadline = [
             next_render_at,
-            notification.as_ref().map(|(_, exp)| tokio::time::Instant::from_std(*exp)),
-        ) {
-            (Some(r), Some(n)) => Some(r.min(n)),
-            (Some(r), None) => Some(r),
-            (None, Some(n)) => Some(n),
-            (None, None) => None,
-        };
+            notification
+                .as_ref()
+                .map(|(_, exp)| tokio::time::Instant::from_std(*exp)),
+            input
+                .next_drag_scroll_at()
+                .map(tokio::time::Instant::from_std),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
 
         tokio::select! {
             _ = async {
@@ -340,13 +342,35 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                     std::future::pending::<()>().await;
                 }
             } => {
+                let now_tokio = tokio::time::Instant::now();
+                let now_std = Instant::now();
                 if let Some((_, expires)) = &notification {
-                    if Instant::now() >= *expires {
+                    if now_std >= *expires {
                         notification = None;
                         dirty_render = true;
                     }
                 }
-                if dirty_render {
+                match input.poll_drag_scroll_at(&renderer.split_grids, now_std) {
+                    InputOutcome::None => {}
+                    InputOutcome::Redraw => {
+                        dirty_render = true;
+                    }
+                    InputOutcome::Send(msg) => {
+                        write_frame(&mut writer, &msg).await?;
+                        dirty_render = true;
+                    }
+                    InputOutcome::SendMany(msgs) => {
+                        for m in msgs {
+                            write_frame(&mut writer, &m).await?;
+                        }
+                        dirty_render = true;
+                    }
+                    InputOutcome::Detach | InputOutcome::Shutdown => break Ok(()),
+                }
+                if next_render_at.is_some_and(|t| now_tokio >= t) {
+                    next_render_at = None;
+                }
+                if dirty_render && next_render_at.is_none() {
                     let sel = input.mouse.selection_overlay();
                     let drag = input.mouse.tab_drag_overlay();
                     let notice_str = notification.as_ref().map(|(t, _)| t.as_str());
@@ -363,7 +387,6 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                     )?;
                     dirty_render = false;
                 }
-                next_render_at = None;
             }
             _ = sigterm.recv() => {
                 let _ = write_frame(&mut writer, &ClientMsg::Detach).await;
@@ -457,13 +480,20 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                         }
                     }
                     Event::Resize(nc, nr) => {
-                        cols = nc.max(1);
+                        let new_cols = nc.max(1);
+                        if new_cols != cols {
+                            input.on_terminal_width_changed();
+                        }
+                        cols = new_cols;
                         rows = nr.max(1);
                         renderer.resize(cols, rows);
                         write_frame(&mut writer, &ClientMsg::Resize { cols, rows }).await?;
                         dirty_render = true;
                     }
-                    Event::FocusGained | Event::FocusLost => {}
+                    Event::FocusGained => {}
+                    Event::FocusLost => {
+                        input.stop_drag_scroll();
+                    }
                 }
             }
             maybe_frame = server_rx.recv() => {
@@ -473,11 +503,17 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                             config = *cfg;
                             input.apply_config(&config);
                             renderer.retain_splits(&state);
+                            if let Some(exit_msg) = input.sync_with_snapshot(&state) {
+                                write_frame(&mut writer, &exit_msg).await?;
+                            }
                             snapshot = Some(*state);
                             dirty_render = true;
                         }
                         ServerMsg::StateDelta(state) => {
                             renderer.retain_splits(&state);
+                            if let Some(exit_msg) = input.sync_with_snapshot(&state) {
+                                write_frame(&mut writer, &exit_msg).await?;
+                            }
                             snapshot = Some(*state);
                             dirty_render = true;
                         }
@@ -486,6 +522,7 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                             cursor,
                             dirty_cells,
                             display_offset,
+                            history_size,
                             clear_first,
                         } => {
                             let (sc, sr) = snapshot
@@ -494,30 +531,36 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                                 .map(|sp| (sp.rect.width, sp.rect.height))
                                 .unwrap_or((cols, rows.saturating_sub(1).max(1)));
                             renderer.apply_grid_damage(
-                                split_id,
+                                split_id.clone(),
                                 sc,
                                 sr,
                                 cursor,
                                 &dirty_cells,
                                 display_offset,
+                                history_size,
                                 clear_first,
                             );
+                            input.on_grid_damage(&split_id, renderer.split_grids.get(&split_id));
                             dirty_render = true;
                         }
                         ServerMsg::SearchResults { split_id, matches } => {
-                            if let OverlayState::ScrollbackSearch {
-                                split_id: ref cur_sid,
-                                matches: ref mut cur_matches,
-                                ref mut selected,
-                                ..
-                            } = input.overlay
-                            {
-                                if cur_sid == &split_id {
-                                    *selected = matches.len().saturating_sub(1);
-                                    *cur_matches = matches;
+                            let grid = renderer.split_grids.get(&split_id);
+                            match input.handle_search_results(split_id, matches, grid) {
+                                InputOutcome::Send(msg) => {
+                                    write_frame(&mut writer, &msg).await?;
+                                    dirty_render = true;
                                 }
+                                InputOutcome::SendMany(msgs) => {
+                                    for m in msgs {
+                                        write_frame(&mut writer, &m).await?;
+                                    }
+                                    dirty_render = true;
+                                }
+                                InputOutcome::Redraw | InputOutcome::None => {
+                                    dirty_render = true;
+                                }
+                                InputOutcome::Detach | InputOutcome::Shutdown => break Ok(()),
                             }
-                            dirty_render = true;
                         }
                         ServerMsg::ClipboardText { text } => {
                             let msg = match write_osc52_clipboard(&text) {
@@ -569,11 +612,6 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                 }
             }
         }
-
-        terminal::set_kitty_modifier_release_tracking(matches!(
-            input.overlay,
-            OverlayState::QuickSwitcher { .. }
-        ));
 
         if dirty_render && next_render_at.is_none() {
             next_render_at = Some(tokio::time::Instant::now() + Duration::from_millis(8));

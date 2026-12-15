@@ -1,8 +1,10 @@
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermDamage, TermMode};
+use alacritty_terminal::vi_mode::ViMotion;
 use alacritty_terminal::vte::ansi::{Color, CursorShape as VtCursorShape, NamedColor, Processor};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
@@ -10,8 +12,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use termul_core::SplitId;
 use termul_proto::{
-    CellColor, CursorShape, CursorState, DirtyCell, MouseMode, SearchHit, ServerMsg, FLAG_BOLD,
-    FLAG_DIM, FLAG_INVERSE, FLAG_ITALIC, FLAG_STRIKETHROUGH, FLAG_UNDERLINE, FLAG_WIDE_CHAR,
+    CellColor, CharFindKind, CursorShape, CursorState, DirtyCell, MouseMode, ScrollbackAction,
+    ScrollbackMotion, ScrollbackSelectionKind, SearchHit, ServerMsg, FLAG_BOLD, FLAG_DIM,
+    FLAG_INVERSE, FLAG_ITALIC, FLAG_SELECTED, FLAG_STRIKETHROUGH, FLAG_UNDERLINE, FLAG_WIDE_CHAR,
     FLAG_WIDE_CHAR_SPACER,
 };
 use termul_store::{SavedCell, SavedLine, ScrollbackSnapshot};
@@ -360,6 +363,423 @@ impl VtSplit {
         }
     }
 
+    pub fn in_scrollback_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::VI)
+    }
+
+    pub fn history_size(&self) -> usize {
+        self.term.grid().history_size()
+    }
+
+    pub fn display_offset(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+
+    pub fn enter_scrollback_mode(&mut self, scroll_page_up: bool) {
+        if !self.in_scrollback_mode() {
+            self.term.toggle_vi_mode();
+        }
+        self.term.selection = None;
+        if scroll_page_up {
+            self.scroll_pages(1);
+        }
+    }
+
+    pub fn exit_scrollback_mode(&mut self) -> bool {
+        let had_selection = self.term.selection.take().is_some();
+        let was_vi = if self.in_scrollback_mode() {
+            self.term.toggle_vi_mode();
+            true
+        } else {
+            false
+        };
+        let scrolled = self.scroll_to_bottom();
+        had_selection || was_vi || scrolled
+    }
+
+    fn sync_vi_selection(&mut self) {
+        let point = self.term.vi_mode_cursor.point;
+        if let Some(sel) = self.term.selection.as_mut().filter(|s| !s.is_empty()) {
+            sel.update(point, Side::Left);
+            sel.include_all();
+        }
+    }
+
+    fn first_non_blank_col(&self, line: Line) -> Column {
+        let grid = self.term.grid();
+        let line_cells = &grid[line];
+        for c in 0..grid.columns() {
+            let cell = &line_cells[Column(c)];
+            if !cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                && cell.c != ' '
+                && cell.c != '\t'
+                && cell.c != '\0'
+            {
+                return Column(c);
+            }
+        }
+        Column(0)
+    }
+
+    fn scroll_with_cursor(&mut self, lines: i32) {
+        let prev_line = self.term.vi_mode_cursor.point.line.0;
+        self.term.scroll_display(Scroll::Delta(lines));
+        let new_offset = self.term.grid().display_offset() as i32;
+        let vp_top = -new_offset;
+        let vp_bot = vp_top + self.term.bottommost_line().0;
+        let topmost = self.term.topmost_line().0;
+        let bottommost = self.term.bottommost_line().0;
+        let target = prev_line
+            .saturating_sub(lines)
+            .clamp(topmost, bottommost)
+            .clamp(vp_top, vp_bot);
+        self.term.vi_mode_cursor.point.line = Line(target);
+        let last_col = self.term.last_column();
+        self.term.vi_mode_cursor.point.column =
+            self.term.vi_mode_cursor.point.column.min(last_col);
+        self.sync_vi_selection();
+    }
+
+    pub fn scroll_pages(&mut self, pages: i32) {
+        let page = (self.rows as i32).max(1);
+        self.scroll_with_cursor(pages.clamp(-10_000, 10_000).saturating_mul(page));
+    }
+
+    pub fn scroll_half_pages(&mut self, half_pages: i32) {
+        let half = ((self.rows as i32) / 2).max(1);
+        self.scroll_with_cursor(half_pages.clamp(-10_000, 10_000).saturating_mul(half));
+    }
+
+    pub fn apply_scrollback_action(&mut self, action: ScrollbackAction) -> Option<String> {
+        match action {
+            ScrollbackAction::Enter { scroll_page_up } => {
+                self.enter_scrollback_mode(scroll_page_up);
+                return None;
+            }
+            ScrollbackAction::Exit => {
+                self.exit_scrollback_mode();
+                return None;
+            }
+            _ => {}
+        }
+
+        if !self.in_scrollback_mode() {
+            return None;
+        }
+
+        match action {
+            ScrollbackAction::Enter { .. } | ScrollbackAction::Exit => unreachable!(),
+            ScrollbackAction::Motion { motion, count } => {
+                let count = count.clamp(1, 10_000);
+                match motion {
+                    ScrollbackMotion::ScreenTop => {
+                        let disp = self.term.grid().display_offset() as i32;
+                        let top = (-disp)
+                            .clamp(self.term.topmost_line().0, self.term.bottommost_line().0);
+                        let line = Line(top);
+                        let col = self.first_non_blank_col(line);
+                        self.term.vi_goto_point(Point::new(line, col));
+                    }
+                    ScrollbackMotion::ScreenMiddle => {
+                        let disp = self.term.grid().display_offset() as i32;
+                        let screen_lines = self.term.grid().screen_lines() as i32;
+                        let mid = (-disp + (screen_lines - 1) / 2)
+                            .clamp(self.term.topmost_line().0, self.term.bottommost_line().0);
+                        let line = Line(mid);
+                        let col = self.first_non_blank_col(line);
+                        self.term.vi_goto_point(Point::new(line, col));
+                    }
+                    ScrollbackMotion::ScreenBottom => {
+                        let disp = self.term.grid().display_offset() as i32;
+                        let screen_lines = self.term.grid().screen_lines() as i32;
+                        let bot = (-disp + screen_lines - 1)
+                            .clamp(self.term.topmost_line().0, self.term.bottommost_line().0);
+                        let line = Line(bot);
+                        let col = self.first_non_blank_col(line);
+                        self.term.vi_goto_point(Point::new(line, col));
+                    }
+                    ScrollbackMotion::Up => {
+                        let cur = self.term.vi_mode_cursor.point;
+                        let top = self.term.topmost_line().0;
+                        let bot = self.term.bottommost_line().0;
+                        let target = cur.line.0.saturating_sub(count as i32).clamp(top, bot);
+                        let col = cur.column.min(self.term.last_column());
+                        self.term.vi_goto_point(Point::new(Line(target), col));
+                    }
+                    ScrollbackMotion::Down => {
+                        let cur = self.term.vi_mode_cursor.point;
+                        let top = self.term.topmost_line().0;
+                        let bot = self.term.bottommost_line().0;
+                        let target = cur.line.0.saturating_add(count as i32).clamp(top, bot);
+                        let col = cur.column.min(self.term.last_column());
+                        self.term.vi_goto_point(Point::new(Line(target), col));
+                    }
+                    ScrollbackMotion::LineStart => self.term.vi_motion(ViMotion::First),
+                    ScrollbackMotion::FirstNonBlank => self.term.vi_motion(ViMotion::FirstOccupied),
+                    ScrollbackMotion::LineEnd => self.term.vi_motion(ViMotion::Last),
+                    ScrollbackMotion::MatchingBracket => self.term.vi_motion(ViMotion::Bracket),
+                    ScrollbackMotion::Left
+                    | ScrollbackMotion::Right
+                    | ScrollbackMotion::WordForward
+                    | ScrollbackMotion::WordBackward
+                    | ScrollbackMotion::WordEnd
+                    | ScrollbackMotion::BigWordForward
+                    | ScrollbackMotion::BigWordBackward
+                    | ScrollbackMotion::BigWordEnd
+                    | ScrollbackMotion::ParagraphUp
+                    | ScrollbackMotion::ParagraphDown => {
+                        let vm = match motion {
+                            ScrollbackMotion::Left => ViMotion::Left,
+                            ScrollbackMotion::Right => ViMotion::Right,
+                            ScrollbackMotion::WordForward => ViMotion::SemanticRight,
+                            ScrollbackMotion::WordBackward => ViMotion::SemanticLeft,
+                            ScrollbackMotion::WordEnd => ViMotion::SemanticRightEnd,
+                            ScrollbackMotion::BigWordForward => ViMotion::WordRight,
+                            ScrollbackMotion::BigWordBackward => ViMotion::WordLeft,
+                            ScrollbackMotion::BigWordEnd => ViMotion::WordRightEnd,
+                            ScrollbackMotion::ParagraphUp => ViMotion::ParagraphUp,
+                            ScrollbackMotion::ParagraphDown => ViMotion::ParagraphDown,
+                            _ => unreachable!(),
+                        };
+                        for _ in 0..count {
+                            self.term.vi_motion(vm);
+                        }
+                    }
+                }
+            }
+            ScrollbackAction::ScrollPages(n) => self.scroll_pages(n),
+            ScrollbackAction::ScrollHalfPages(n) => self.scroll_half_pages(n),
+            ScrollbackAction::ScrollViewportLines(delta) => {
+                self.term
+                    .scroll_display(Scroll::Delta(delta.clamp(-100_000, 100_000)));
+                self.sync_vi_selection();
+            }
+            ScrollbackAction::GotoHistoryTop => {
+                self.term.scroll_display(Scroll::Top);
+                let top = self.term.topmost_line();
+                let col = self.first_non_blank_col(top);
+                self.term.vi_goto_point(Point::new(top, col));
+            }
+            ScrollbackAction::GotoHistoryBottom => {
+                self.term.scroll_display(Scroll::Bottom);
+                let bot = self.term.bottommost_line();
+                let col = self.first_non_blank_col(bot);
+                self.term.vi_goto_point(Point::new(bot, col));
+            }
+            ScrollbackAction::GotoHistoryLine(n) => {
+                let top = self.term.topmost_line().0;
+                let bot = self.term.bottommost_line().0;
+                let target = top
+                    .saturating_add(n.saturating_sub(1).min(i32::MAX as u32) as i32)
+                    .clamp(top, bot);
+                let disp = self.term.grid().display_offset() as i32;
+                let screen_lines = self.term.grid().screen_lines() as i32;
+                if target < -disp || target >= (-disp + screen_lines) {
+                    self.scroll_to_offset(target);
+                }
+                let line = Line(target);
+                let col = self.first_non_blank_col(line);
+                self.term.vi_goto_point(Point::new(line, col));
+            }
+            ScrollbackAction::GotoPoint { line_offset, col } => {
+                let top = self.term.topmost_line().0;
+                let bot = self.term.bottommost_line().0;
+                let target_line = line_offset.clamp(top, bot);
+                let disp = self.term.grid().display_offset() as i32;
+                let screen_lines = self.term.grid().screen_lines() as i32;
+                if target_line < -disp || target_line >= (-disp + screen_lines) {
+                    self.scroll_to_offset(target_line);
+                }
+                let clamped_col = Column((col as usize).min(self.term.last_column().0));
+                self.term
+                    .vi_goto_point(Point::new(Line(target_line), clamped_col));
+            }
+            ScrollbackAction::GotoViewportPos { col, row } => {
+                let disp = self.term.grid().display_offset() as i32;
+                let top = self.term.topmost_line().0;
+                let bot = self.term.bottommost_line().0;
+                let target_line = (row as i32 - disp).clamp(top, bot);
+                let clamped_col = Column((col as usize).min(self.term.last_column().0));
+                self.term
+                    .vi_goto_point(Point::new(Line(target_line), clamped_col));
+            }
+            ScrollbackAction::FindChar { kind, ch, count } => {
+                let cur = self.term.vi_mode_cursor.point;
+                let grid = self.term.grid();
+                let line_cells = &grid[cur.line];
+                let num_cols = grid.columns();
+                let cur_col = cur.column.0;
+                let count = count.clamp(1, 1000) as usize;
+                let mut target_col: Option<usize> = None;
+                match kind {
+                    CharFindKind::Forward | CharFindKind::TillForward => {
+                        let mut seen = 0usize;
+                        for c in (cur_col + 1)..num_cols {
+                            let cell = &line_cells[Column(c)];
+                            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                                continue;
+                            }
+                            if cell.c == ch {
+                                if kind == CharFindKind::TillForward
+                                    && count == 1
+                                    && c == cur_col + 1
+                                {
+                                    continue;
+                                }
+                                seen += 1;
+                                if seen == count {
+                                    let mut dest = if kind == CharFindKind::TillForward {
+                                        c.saturating_sub(1)
+                                    } else {
+                                        c
+                                    };
+                                    if dest > 0
+                                        && line_cells[Column(dest)]
+                                            .flags
+                                            .contains(Flags::WIDE_CHAR_SPACER)
+                                    {
+                                        dest -= 1;
+                                    }
+                                    if dest != cur_col {
+                                        target_col = Some(dest);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    CharFindKind::Backward | CharFindKind::TillBackward => {
+                        let mut seen = 0usize;
+                        for c in (0..cur_col).rev() {
+                            let cell = &line_cells[Column(c)];
+                            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                                continue;
+                            }
+                            if cell.c == ch {
+                                if kind == CharFindKind::TillBackward
+                                    && count == 1
+                                    && c + 1 == cur_col
+                                {
+                                    continue;
+                                }
+                                seen += 1;
+                                if seen == count {
+                                    let mut dest = if kind == CharFindKind::TillBackward {
+                                        (c + 1).min(num_cols.saturating_sub(1))
+                                    } else {
+                                        c
+                                    };
+                                    if dest > 0
+                                        && line_cells[Column(dest)]
+                                            .flags
+                                            .contains(Flags::WIDE_CHAR_SPACER)
+                                    {
+                                        dest = (dest + 1).min(num_cols.saturating_sub(1));
+                                    }
+                                    if dest != cur_col {
+                                        target_col = Some(dest);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(col) = target_col {
+                    self.term.vi_mode_cursor.point.column = Column(col);
+                    self.sync_vi_selection();
+                }
+            }
+            ScrollbackAction::ToggleSelection(kind) => {
+                let target_ty = match kind {
+                    ScrollbackSelectionKind::Char => SelectionType::Simple,
+                    ScrollbackSelectionKind::Line => SelectionType::Lines,
+                    ScrollbackSelectionKind::Block => SelectionType::Block,
+                };
+                let cursor = self.term.vi_mode_cursor.point;
+                match self.term.selection.as_mut() {
+                    Some(sel) if sel.ty == target_ty => {
+                        self.term.selection = None;
+                    }
+                    Some(sel) => {
+                        sel.ty = target_ty;
+                        sel.update(cursor, Side::Left);
+                        sel.include_all();
+                    }
+                    None => {
+                        let mut sel = Selection::new(target_ty, cursor, Side::Left);
+                        sel.include_all();
+                        self.term.selection = Some(sel);
+                    }
+                }
+            }
+            ScrollbackAction::ClearSelection => {
+                self.term.selection = None;
+            }
+            ScrollbackAction::SwapSelectionAnchor => {
+                let cursor = self.term.vi_mode_cursor.point;
+                let (ty, range) = self
+                    .term
+                    .selection
+                    .as_ref()
+                    .and_then(|s| s.to_range(&self.term).map(|r| (s.ty, r)))?;
+                let opposite = match ty {
+                    SelectionType::Simple | SelectionType::Semantic => {
+                        if range.start == cursor {
+                            range.end
+                        } else {
+                            range.start
+                        }
+                    }
+                    SelectionType::Lines => {
+                        let target_line = if range.start.line == cursor.line {
+                            range.end.line
+                        } else {
+                            range.start.line
+                        };
+                        Point::new(target_line, cursor.column)
+                    }
+                    SelectionType::Block => {
+                        let target_line = if range.start.line == cursor.line {
+                            range.end.line
+                        } else {
+                            range.start.line
+                        };
+                        let target_col = if range.start.column == cursor.column {
+                            range.end.column
+                        } else {
+                            range.start.column
+                        };
+                        Point::new(target_line, target_col)
+                    }
+                };
+                let mut sel = Selection::new(ty, cursor, Side::Left);
+                sel.update(opposite, Side::Left);
+                sel.include_all();
+                self.term.selection = Some(sel);
+                self.term.vi_goto_point(opposite);
+            }
+            ScrollbackAction::YankSelection => {
+                let text = self.term.selection_to_string().filter(|s| !s.is_empty());
+                self.exit_scrollback_mode();
+                return text;
+            }
+            ScrollbackAction::YankLine => {
+                let line = self.term.vi_mode_cursor.point.line;
+                let start = self.term.line_search_left(Point::new(line, Column(0)));
+                let end = self.term.line_search_right(Point::new(line, Column(0)));
+                let raw = self.term.bounds_to_string(start, end);
+                let trimmed = raw.trim_end_matches(['\n', ' ']).to_string();
+                let text = (!trimmed.is_empty()).then_some(trimmed);
+                self.exit_scrollback_mode();
+                return text;
+            }
+        }
+        None
+    }
+
     pub fn scroll_to_offset(&mut self, target_line_offset: i32) {
         // Scroll so that `target_line_offset` (0 = live top, negative = history) is visible near middle.
         let half = (self.rows as i64) / 2;
@@ -377,11 +797,13 @@ impl VtSplit {
 
     pub fn extract_damage(&mut self, split_id: &SplitId, force_full: bool) -> Option<ServerMsg> {
         let display_offset = self.term.grid().display_offset();
+        let history_size = self.term.grid().history_size();
         let screen_lines = self.term.grid().screen_lines();
         let num_cols = self.term.grid().columns();
+        let in_vi = self.in_scrollback_mode();
 
         // Determine damaged lines first.
-        let mut full = force_full || display_offset > 0;
+        let mut full = force_full || display_offset > 0 || in_vi;
         let mut partial_lines: Vec<(usize, usize, usize)> = Vec::new();
         if !full {
             match self.term.damage() {
@@ -400,6 +822,15 @@ impl VtSplit {
             return None;
         }
 
+        let (vt_cursor_point, vt_cursor_shape, sel_range) = {
+            let renderable = self.term.renderable_content();
+            (
+                renderable.cursor.point,
+                renderable.cursor.shape,
+                renderable.selection,
+            )
+        };
+
         let mut dirty_cells = Vec::new();
         let grid = self.term.grid();
 
@@ -413,13 +844,24 @@ impl VtSplit {
                 let line_cells = &grid[grid_line];
                 for col in 0..num_cols {
                     let cell = &line_cells[Column(col)];
+                    let mut flags = map_flags(cell.flags);
+                    if let Some(sr) = sel_range {
+                        let pt = Point::new(grid_line, Column(col));
+                        if sr.contains(pt)
+                            || (cell.flags.contains(Flags::WIDE_CHAR)
+                                && col + 1 < num_cols
+                                && sr.contains(Point::new(grid_line, Column(col + 1))))
+                        {
+                            flags |= FLAG_SELECTED;
+                        }
+                    }
                     dirty_cells.push(DirtyCell {
                         col: col as u16,
                         row: row as u16,
                         ch: cell.c,
                         fg: map_color(cell.fg),
                         bg: map_color(cell.bg),
-                        flags: map_flags(cell.flags),
+                        flags,
                     });
                 }
             }
@@ -445,16 +887,14 @@ impl VtSplit {
             }
         }
 
-        let renderable = self.term.renderable_content();
-        let vt_cursor = renderable.cursor;
-        let cursor_row_i32 = vt_cursor.point.line.0 + display_offset as i32;
-        let cursor_visible = vt_cursor.shape != VtCursorShape::Hidden
+        let cursor_row_i32 = vt_cursor_point.line.0 + display_offset as i32;
+        let cursor_visible = vt_cursor_shape != VtCursorShape::Hidden
             && cursor_row_i32 >= 0
             && cursor_row_i32 < screen_lines as i32;
         let cursor = CursorState {
-            col: (vt_cursor.point.column.0 as u16).min(self.cols.saturating_sub(1)),
+            col: (vt_cursor_point.column.0 as u16).min(self.cols.saturating_sub(1)),
             row: cursor_row_i32.max(0) as u16,
-            shape: map_cursor_shape(vt_cursor.shape),
+            shape: map_cursor_shape(vt_cursor_shape),
             visible: cursor_visible,
         };
 
@@ -465,6 +905,7 @@ impl VtSplit {
             cursor,
             dirty_cells,
             display_offset: display_offset.min(u32::MAX as usize) as u32,
+            history_size: history_size.min(u32::MAX as usize) as u32,
             clear_first: full,
         })
     }
@@ -472,14 +913,14 @@ impl VtSplit {
     pub fn extract_selection(
         &self,
         start_col: u16,
-        start_row: u16,
+        start_row: i32,
         end_col: u16,
-        end_row: u16,
+        end_row: i32,
     ) -> String {
         let grid = self.term.grid();
-        let display_offset = grid.display_offset() as i32;
         let num_cols = grid.columns();
-        let screen_lines = grid.screen_lines();
+        let topmost = grid.topmost_line().0;
+        let bottommost = grid.bottommost_line().0;
 
         let (sr, sc, er, ec) = if (start_row, start_col) <= (end_row, end_col) {
             (start_row, start_col, end_row, end_col)
@@ -487,26 +928,34 @@ impl VtSplit {
             (end_row, end_col, start_row, start_col)
         };
 
+        if er < topmost || sr > bottommost || num_cols == 0 {
+            return String::new();
+        }
+
+        let clamped_sr = sr.max(topmost);
+        let clamped_er = er.min(bottommost);
+        let max_col = num_cols - 1;
+
         let mut out = String::new();
-        for row in sr..=er {
-            if row as usize >= screen_lines {
-                break;
-            }
-            if row > sr {
+        for line_idx in clamped_sr..=clamped_er {
+            if line_idx > clamped_sr {
                 out.push('\n');
             }
-            let c_start = if row == sr { sc as usize } else { 0 };
-            let c_end = if row == er {
-                (ec as usize).min(num_cols.saturating_sub(1))
+            let c_start = if line_idx == sr {
+                (sc as usize).min(max_col)
             } else {
-                num_cols.saturating_sub(1)
+                0
             };
-
-            let grid_line = Line(row as i32 - display_offset);
-            if grid_line < grid.topmost_line() || grid_line > grid.bottommost_line() {
+            let c_end = if line_idx == er {
+                (ec as usize).min(max_col)
+            } else {
+                max_col
+            };
+            if c_start > c_end {
                 continue;
             }
-            let line_cells = &grid[grid_line];
+
+            let line_cells = &grid[Line(line_idx)];
             let mut line_str = String::new();
             for col in c_start..=c_end {
                 let cell = &line_cells[Column(col)];
@@ -879,5 +1328,226 @@ mod tests {
         vt.scroll_display(5);
         assert!(vt.scroll_to_bottom());
         assert!(!vt.scroll_to_bottom());
+    }
+
+    #[test]
+    fn scrollback_mode_navigation_find_selection_and_yank() {
+        let mut vt = VtSplit::new(40, 5, 200);
+        for i in 0..30 {
+            vt.process_bytes(format!("  row_{i:02} alpha beta (gamma)\r\n").as_bytes());
+        }
+        assert!(vt.history_size() >= 25);
+
+        // Enter with scroll_page_up=true scrolls up 1 page (5 lines) and activates VI mode.
+        vt.apply_scrollback_action(ScrollbackAction::Enter {
+            scroll_page_up: true,
+        });
+        assert!(vt.in_scrollback_mode());
+        assert_eq!(vt.display_offset(), 5);
+
+        // PageUp / PageDown / HalfPageUp / HalfPageDown
+        vt.apply_scrollback_action(ScrollbackAction::ScrollPages(1));
+        assert_eq!(vt.display_offset(), 10);
+        vt.apply_scrollback_action(ScrollbackAction::ScrollHalfPages(-1));
+        assert_eq!(vt.display_offset(), 8);
+
+        // GotoHistoryTop & GotoHistoryLine
+        vt.apply_scrollback_action(ScrollbackAction::GotoHistoryTop);
+        assert_eq!(vt.display_offset(), vt.history_size());
+        vt.apply_scrollback_action(ScrollbackAction::GotoHistoryLine(1));
+        // Row 0 is "  row_00 ..."; first non-blank is col 2 ('r').
+        let dmg_top = vt.extract_damage(&SplitId::from("s1"), true).unwrap();
+        if let ServerMsg::GridDamage {
+            cursor,
+            history_size,
+            ..
+        } = dmg_top
+        {
+            assert_eq!(cursor.col, 2);
+            assert_eq!(history_size as usize, vt.history_size());
+        } else {
+            panic!("expected GridDamage");
+        }
+
+        // ScreenTop / ScreenMiddle / ScreenBottom including 1x1 safety
+        vt.apply_scrollback_action(ScrollbackAction::Motion {
+            motion: ScrollbackMotion::ScreenMiddle,
+            count: 1,
+        });
+        vt.apply_scrollback_action(ScrollbackAction::Motion {
+            motion: ScrollbackMotion::ScreenBottom,
+            count: 1,
+        });
+        vt.apply_scrollback_action(ScrollbackAction::Motion {
+            motion: ScrollbackMotion::ScreenTop,
+            count: 1,
+        });
+
+        // Word & char find (`f`, `t`, `F`, `T`, counts)
+        vt.apply_scrollback_action(ScrollbackAction::Motion {
+            motion: ScrollbackMotion::LineStart,
+            count: 1,
+        });
+        vt.apply_scrollback_action(ScrollbackAction::FindChar {
+            kind: CharFindKind::Forward,
+            ch: 'a',
+            count: 2,
+        });
+        let dmg_f = vt.extract_damage(&SplitId::from("s1"), true).unwrap();
+        if let ServerMsg::GridDamage { cursor, .. } = dmg_f {
+            // "  row_00 alpha beta (gamma)": 1st 'a' is col 9, 2nd 'a' is col 13.
+            assert_eq!(cursor.col, 13);
+        }
+        vt.apply_scrollback_action(ScrollbackAction::FindChar {
+            kind: CharFindKind::TillForward,
+            ch: '(',
+            count: 1,
+        });
+        let dmg_t = vt.extract_damage(&SplitId::from("s1"), true).unwrap();
+        if let ServerMsg::GridDamage { cursor, .. } = dmg_t {
+            // '(' is at col 20 -> TillForward lands at col 19 (' ').
+            assert_eq!(cursor.col, 19);
+        }
+        // Matching bracket '%' on '(' jumps to ')'
+        vt.apply_scrollback_action(ScrollbackAction::Motion {
+            motion: ScrollbackMotion::Right,
+            count: 1,
+        });
+        vt.apply_scrollback_action(ScrollbackAction::Motion {
+            motion: ScrollbackMotion::MatchingBracket,
+            count: 1,
+        });
+        let dmg_pct = vt.extract_damage(&SplitId::from("s1"), true).unwrap();
+        if let ServerMsg::GridDamage { cursor, .. } = dmg_pct {
+            assert_eq!(cursor.col, 26);
+        }
+
+        // ToggleSelection(Char) -> Move -> FLAG_SELECTED emitted -> SwapSelectionAnchor -> YankSelection
+        vt.apply_scrollback_action(ScrollbackAction::Motion {
+            motion: ScrollbackMotion::LineStart,
+            count: 1,
+        });
+        vt.apply_scrollback_action(ScrollbackAction::Motion {
+            motion: ScrollbackMotion::FirstNonBlank,
+            count: 1,
+        });
+        vt.apply_scrollback_action(ScrollbackAction::ToggleSelection(
+            ScrollbackSelectionKind::Char,
+        ));
+        vt.apply_scrollback_action(ScrollbackAction::Motion {
+            motion: ScrollbackMotion::Right,
+            count: 5,
+        });
+        let dmg_sel = vt.extract_damage(&SplitId::from("s1"), true).unwrap();
+        if let ServerMsg::GridDamage { dirty_cells, .. } = dmg_sel {
+            assert!(dirty_cells.iter().any(|c| (c.flags & FLAG_SELECTED) != 0));
+        }
+        vt.apply_scrollback_action(ScrollbackAction::SwapSelectionAnchor);
+        let yanked = vt.apply_scrollback_action(ScrollbackAction::YankSelection);
+        assert_eq!(yanked.as_deref(), Some("row_00"));
+        assert!(!vt.in_scrollback_mode());
+        assert_eq!(vt.display_offset(), 0);
+
+        // Re-enter at current viewport (scroll_page_up=false), go to line 2, YankLine
+        vt.apply_scrollback_action(ScrollbackAction::Enter {
+            scroll_page_up: false,
+        });
+        assert_eq!(vt.display_offset(), 0);
+        vt.apply_scrollback_action(ScrollbackAction::GotoHistoryLine(2));
+        let line_yanked = vt.apply_scrollback_action(ScrollbackAction::YankLine);
+        assert_eq!(line_yanked.as_deref(), Some("  row_01 alpha beta (gamma)"));
+        assert!(!vt.in_scrollback_mode());
+        assert_eq!(vt.display_offset(), 0);
+
+        // 1x1 terminal ScreenMiddle must never panic
+        let mut tiny = VtSplit::new(1, 1, 10);
+        tiny.process_bytes(b"a\r\nb\r\n");
+        tiny.apply_scrollback_action(ScrollbackAction::Enter {
+            scroll_page_up: false,
+        });
+        tiny.apply_scrollback_action(ScrollbackAction::Motion {
+            motion: ScrollbackMotion::ScreenMiddle,
+            count: 1,
+        });
+    }
+
+    #[test]
+    fn scrollback_page_scroll_preserves_cursor_viewport_row() {
+        let mut vt = VtSplit::new(40, 10, 100);
+        for i in 0..40 {
+            vt.process_bytes(format!("line_{i:02}\r\n").as_bytes());
+        }
+        assert!(vt.history_size() >= 30);
+
+        vt.apply_scrollback_action(ScrollbackAction::Enter {
+            scroll_page_up: false,
+        });
+        vt.apply_scrollback_action(ScrollbackAction::Motion {
+            motion: ScrollbackMotion::ScreenMiddle,
+            count: 1,
+        });
+        let cursor_row = |vt: &mut VtSplit| match vt.extract_damage(&SplitId::from("s1"), true) {
+            Some(ServerMsg::GridDamage { cursor, .. }) => cursor.row,
+            other => panic!("expected GridDamage, got {other:?}"),
+        };
+        assert_eq!(cursor_row(&mut vt), 4);
+
+        vt.apply_scrollback_action(ScrollbackAction::ScrollPages(1));
+        assert_eq!(vt.display_offset(), 10);
+        assert_eq!(cursor_row(&mut vt), 4);
+
+        vt.apply_scrollback_action(ScrollbackAction::ScrollHalfPages(1));
+        assert_eq!(vt.display_offset(), 15);
+        assert_eq!(cursor_row(&mut vt), 4);
+
+        vt.apply_scrollback_action(ScrollbackAction::ScrollHalfPages(-1));
+        assert_eq!(vt.display_offset(), 10);
+        assert_eq!(cursor_row(&mut vt), 4);
+
+        vt.apply_scrollback_action(ScrollbackAction::ScrollPages(-1));
+        assert_eq!(vt.display_offset(), 0);
+        assert_eq!(cursor_row(&mut vt), 4);
+
+        vt.apply_scrollback_action(ScrollbackAction::GotoHistoryTop);
+        vt.apply_scrollback_action(ScrollbackAction::Motion {
+            motion: ScrollbackMotion::ScreenMiddle,
+            count: 1,
+        });
+        assert_eq!(cursor_row(&mut vt), 4);
+        vt.apply_scrollback_action(ScrollbackAction::ScrollPages(1));
+        assert_eq!(vt.display_offset(), vt.history_size());
+        assert_eq!(cursor_row(&mut vt), 0);
+    }
+
+    #[test]
+    fn extract_selection_spans_scrollback_and_live_screen() {
+        let mut vt = VtSplit::new(40, 4, 100);
+        for i in 0..8 {
+            vt.process_bytes(format!("line_{i:02}_abcdef\r\n").as_bytes());
+        }
+        // History holds line_00..line_04 (grid lines -5..=-1); live screen holds line_05.. (0..=3).
+        vt.scroll_display(3);
+
+        // Span from scrollback line -2 col 5 ("03_abcdef") across line -1 onto live line 0 col 6 ("line_05").
+        let spanned = vt.extract_selection(5, -2, 6, 0);
+        assert_eq!(spanned, "03_abcdef\nline_04_abcdef\nline_05");
+
+        // Reversed start/end arguments produce the same text.
+        assert_eq!(vt.extract_selection(6, 0, 5, -2), spanned);
+
+        // Purely inside scrollback history.
+        assert_eq!(
+            vt.extract_selection(0, -4, 6, -3),
+            "line_01_abcdef\nline_02"
+        );
+
+        // Out-of-bounds start clamps cleanly to topmost line with full first available row.
+        let topmost = -(vt.history_size() as i32);
+        let clamped = vt.extract_selection(5, topmost - 10, 6, topmost);
+        assert_eq!(clamped, "line_00");
+
+        // Completely out-of-range returns empty string.
+        assert_eq!(vt.extract_selection(0, topmost - 5, 5, topmost - 1), "");
+        assert_eq!(vt.extract_selection(0, 10, 5, 12), "");
     }
 }

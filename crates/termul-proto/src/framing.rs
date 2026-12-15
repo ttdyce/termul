@@ -81,8 +81,8 @@ where
 mod tests {
     use super::*;
     use crate::{
-        CellColor, ClientMsg, CommandAction, CursorShape, CursorState, DirtyCell, ServerMsg,
-        FLAG_BOLD, PROTOCOL_VERSION,
+        CellColor, CharFindKind, ClientMsg, CommandAction, CursorShape, CursorState, DirtyCell,
+        ScrollbackAction, ScrollbackMotion, ServerMsg, FLAG_BOLD, PROTOCOL_VERSION,
     };
     use termul_core::{Axis, Config, NerdFontsMode, SplitId};
 
@@ -125,11 +125,56 @@ mod tests {
                 flags: FLAG_BOLD,
             }],
             display_offset: 100_000,
+            history_size: 250_000,
             clear_first: true,
         };
         write_frame(&mut server_stream, &smsg).await.unwrap();
         let decoded_s: ServerMsg = read_frame(&mut client_stream).await.unwrap().unwrap();
         assert_eq!(smsg, decoded_s);
+
+        let sb_enter = ClientMsg::Scrollback {
+            split_id: SplitId::from("s1"),
+            action: ScrollbackAction::Enter {
+                scroll_page_up: true,
+            },
+        };
+        write_frame(&mut client_stream, &sb_enter).await.unwrap();
+        let decoded_sb: ClientMsg = read_frame(&mut server_stream).await.unwrap().unwrap();
+        assert_eq!(sb_enter, decoded_sb);
+
+        let sb_find = ClientMsg::Scrollback {
+            split_id: SplitId::from("s1"),
+            action: ScrollbackAction::FindChar {
+                kind: CharFindKind::TillForward,
+                ch: 'x',
+                count: 2,
+            },
+        };
+        write_frame(&mut client_stream, &sb_find).await.unwrap();
+        let decoded_find: ClientMsg = read_frame(&mut server_stream).await.unwrap().unwrap();
+        assert_eq!(sb_find, decoded_find);
+
+        let sb_motion = ClientMsg::Scrollback {
+            split_id: SplitId::from("s1"),
+            action: ScrollbackAction::Motion {
+                motion: ScrollbackMotion::WordForward,
+                count: 3,
+            },
+        };
+        write_frame(&mut client_stream, &sb_motion).await.unwrap();
+        let decoded_motion: ClientMsg = read_frame(&mut server_stream).await.unwrap().unwrap();
+        assert_eq!(sb_motion, decoded_motion);
+
+        let copy_sel = ClientMsg::CopySelection {
+            split_id: SplitId::from("s1"),
+            start_col: 4,
+            start_row: -42,
+            end_col: 18,
+            end_row: 3,
+        };
+        write_frame(&mut client_stream, &copy_sel).await.unwrap();
+        let decoded_copy: ClientMsg = read_frame(&mut server_stream).await.unwrap().unwrap();
+        assert_eq!(copy_sel, decoded_copy);
 
         // Verify Config with custom NerdFontsMode serde round-trips via binary postcard.
         for mode in [NerdFontsMode::Auto, NerdFontsMode::True, NerdFontsMode::False] {

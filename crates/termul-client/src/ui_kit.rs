@@ -1,3 +1,4 @@
+use crate::overlays::TextInput;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -44,6 +45,8 @@ pub struct Glyphs {
     pub enter: &'static str,
     pub shift_enter: &'static str,
     pub up_down: &'static str,
+    pub pill_l: &'static str,
+    pub pill_r: &'static str,
     pub rounded: bool,
 }
 
@@ -79,6 +82,8 @@ impl Glyphs {
                 enter: "↵",
                 shift_enter: "⇧↵",
                 up_down: "↑↓",
+                pill_l: "\u{e0b6}",
+                pill_r: "\u{e0b4}",
                 rounded: true,
             },
             GlyphTier::Unicode => Self {
@@ -110,6 +115,8 @@ impl Glyphs {
                 enter: "↵",
                 shift_enter: "⇧↵",
                 up_down: "↑↓",
+                pill_l: "",
+                pill_r: "",
                 rounded: true,
             },
             GlyphTier::Ascii => Self {
@@ -141,6 +148,8 @@ impl Glyphs {
                 enter: "Enter",
                 shift_enter: "S-Enter",
                 up_down: "Up/Dn",
+                pill_l: "",
+                pill_r: "",
                 rounded: false,
             },
         }
@@ -469,8 +478,57 @@ pub(crate) fn highlight_spans(
     out
 }
 
-pub(crate) fn tag_width(spans: &[(String, Style)]) -> u16 {
-    (spans_width(spans) as usize + 2).min(u16::MAX as usize) as u16
+pub(crate) fn rounded_pill_width(
+    spans: &[(String, Style)],
+    pill_bg: ThemeColor,
+    glyphs: &Glyphs,
+) -> u16 {
+    let cap_w = if !glyphs.pill_l.is_empty() && pill_bg != ThemeColor::Reset {
+        glyphs.pill_l.width() + glyphs.pill_r.width()
+    } else {
+        2
+    };
+    (spans_width(spans) as usize + cap_w).min(u16::MAX as usize) as u16
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_rounded_pill(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    spans: &[(String, Style)],
+    pill_bg: ThemeColor,
+    outer_bg: ThemeColor,
+    glyphs: &Glyphs,
+    max_x: u16,
+) -> u16 {
+    let bg_color = theme_color(pill_bg);
+    let outer_color = theme_color(outer_bg);
+    let use_caps = !glyphs.pill_l.is_empty() && pill_bg != ThemeColor::Reset;
+    let mut all = Vec::with_capacity(spans.len() + 2);
+    if use_caps {
+        let cap_st = Style::default().fg(bg_color).bg(outer_color);
+        all.push((glyphs.pill_l.to_string(), cap_st));
+        for (text, style) in spans {
+            let mut st = *style;
+            if st.bg.is_none() {
+                st = st.bg(bg_color);
+            }
+            all.push((text.clone(), st));
+        }
+        all.push((glyphs.pill_r.to_string(), cap_st));
+    } else {
+        all.push((" ".to_string(), Style::default().bg(bg_color)));
+        for (text, style) in spans {
+            let mut st = *style;
+            if st.bg.is_none() {
+                st = st.bg(bg_color);
+            }
+            all.push((text.clone(), st));
+        }
+        all.push((" ".to_string(), Style::default().bg(bg_color)));
+    }
+    put_spans(buf, x, y, &all, max_x)
 }
 
 pub(crate) fn draw_tag(
@@ -515,7 +573,7 @@ pub(crate) struct ModalSpec<'a> {
     pub icon: &'a str,
     pub badge: Option<String>,
     pub danger: bool,
-    pub input: Option<(&'a str, &'a str)>,
+    pub input: Option<(&'a TextInput, &'a str)>,
     pub hints: &'a [(&'a str, &'a str)],
 }
 
@@ -655,7 +713,7 @@ fn draw_borderless_modal(
         modal.bottom()
     };
 
-    if let Some((query, placeholder)) = spec.input {
+    if let Some((input, placeholder)) = spec.input {
         let input_y = header_y.saturating_add(1).min(body_bottom);
         if input_y < body_bottom && inner_w > 0 {
             let input_bg = theme_color(theme.surface_alt);
@@ -666,7 +724,9 @@ fn draw_borderless_modal(
                 .bg(input_bg)
                 .add_modifier(Modifier::BOLD);
             let text_x = put_str_end(buf, inner_x, input_y, &prompt_text, prompt_style, inner_right);
-            if query.is_empty() {
+            let avail_cols = inner_right.saturating_sub(text_x).saturating_sub(1).max(1) as usize;
+            let (visible, cursor_col) = input.visible_window(avail_cols);
+            if input.is_empty() {
                 put_str(
                     buf,
                     text_x,
@@ -683,14 +743,14 @@ fn draw_borderless_modal(
                     buf,
                     text_x,
                     input_y,
-                    query,
+                    &visible,
                     Style::default().fg(theme_color(theme.fg)).bg(input_bg),
                     inner_right,
                 );
             }
 
             let cx = text_x
-                .saturating_add(query.width() as u16)
+                .saturating_add(cursor_col)
                 .min(inner_right.saturating_sub(1).max(inner_x))
                 .min(area.right().saturating_sub(1))
                 .max(inner_x);
@@ -793,7 +853,7 @@ fn draw_framed_modal(
     let inner = block.inner(modal);
     block.render(modal, buf);
 
-    if let Some((query, placeholder)) = spec.input {
+    if let Some((input, placeholder)) = spec.input {
         if inner.height >= 1 && inner.width > 0 {
             let prompt_x = inner.x.saturating_add(1).min(inner.right());
             let prompt_text = format!("{} ", glyphs.prompt);
@@ -803,7 +863,9 @@ fn draw_framed_modal(
                 .add_modifier(Modifier::BOLD);
             let text_x =
                 put_str_end(buf, prompt_x, inner.y, &prompt_text, prompt_style, inner.right());
-            if query.is_empty() {
+            let avail_cols = inner.right().saturating_sub(text_x).saturating_sub(1).max(1) as usize;
+            let (visible, cursor_col) = input.visible_window(avail_cols);
+            if input.is_empty() {
                 put_str(
                     buf,
                     text_x,
@@ -820,14 +882,14 @@ fn draw_framed_modal(
                     buf,
                     text_x,
                     inner.y,
-                    query,
+                    &visible,
                     Style::default().fg(theme_color(theme.fg)).bg(overlay_bg),
                     inner.right(),
                 );
             }
 
             let cx = text_x
-                .saturating_add(query.width() as u16)
+                .saturating_add(cursor_col)
                 .min(inner.right().saturating_sub(1).max(inner.x))
                 .min(area.width.saturating_sub(1))
                 .max(inner.x);

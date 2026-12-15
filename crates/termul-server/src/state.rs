@@ -1006,7 +1006,7 @@ impl ServerState {
                     }
                 }
                 if let Some(live) = self.live_splits.get_mut(&split_id) {
-                    if !bytes.is_empty() && live.vt.scroll_to_bottom() {
+                    if !bytes.is_empty() && live.vt.exit_scrollback_mode() {
                         live.dirty = true;
                         live.force_full = true;
                     }
@@ -1033,7 +1033,7 @@ impl ServerState {
                     }
                 }
                 if let Some(live) = self.live_splits.get_mut(&split_id) {
-                    if !text.is_empty() && live.vt.scroll_to_bottom() {
+                    if !text.is_empty() && live.vt.exit_scrollback_mode() {
                         live.dirty = true;
                         live.force_full = true;
                     }
@@ -1065,9 +1065,11 @@ impl ServerState {
                     .unwrap_or_default();
                 if let Some(first) = matches.last() {
                     if let Some(ls) = self.live_splits.get_mut(&split_id) {
-                        ls.vt.scroll_to_offset(first.line_offset);
-                        ls.dirty = true;
-                        ls.force_full = true;
+                        if !ls.vt.in_scrollback_mode() {
+                            ls.vt.scroll_to_offset(first.line_offset);
+                            ls.dirty = true;
+                            ls.force_full = true;
+                        }
                     }
                 }
                 self.try_send_to_client(
@@ -1080,6 +1082,19 @@ impl ServerState {
                     ls.vt.scroll_display(delta);
                     ls.dirty = true;
                     ls.force_full = true;
+                }
+            }
+            ClientMsg::Scrollback { split_id, action } => {
+                let clip = if let Some(ls) = self.live_splits.get_mut(&split_id) {
+                    let text = ls.vt.apply_scrollback_action(action);
+                    ls.dirty = true;
+                    ls.force_full = true;
+                    text
+                } else {
+                    None
+                };
+                if let Some(text) = clip {
+                    self.try_send_to_client(client_id, ServerMsg::ClipboardText { text });
                 }
             }
             ClientMsg::CopySelection {
@@ -1110,6 +1125,9 @@ impl ServerState {
                 self.previous_window.remove(&client_id);
                 if let Some(client) = self.clients.remove(&client_id) {
                     if client.interactive {
+                        if let Some(ref wid) = client.window_id {
+                            self.exit_window_scrollback_if_no_clients(wid);
+                        }
                         self.checkpoint_all_scrollbacks();
                     }
                     let _ = client.tx.try_send(ServerMsg::Detached);
@@ -1121,10 +1139,38 @@ impl ServerState {
         }
     }
 
+    fn exit_window_scrollback_if_no_clients(&mut self, win_id: &WindowId) {
+        let has_interactive = self
+            .clients
+            .values()
+            .any(|c| c.interactive && c.window_id.as_ref() == Some(win_id));
+        if has_interactive {
+            return;
+        }
+        let Some(active_tab) = self.windows.get(win_id).map(|w| w.active_tab.clone()) else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(&active_tab) else {
+            return;
+        };
+        for leaf in tab.root.leaves() {
+            if let Some(ls) = self.live_splits.get_mut(&leaf.id) {
+                if ls.vt.in_scrollback_mode() {
+                    ls.vt.exit_scrollback_mode();
+                    ls.dirty = true;
+                    ls.force_full = true;
+                }
+            }
+        }
+    }
+
     pub fn handle_client_disconnected(&mut self, client_id: u64) {
         self.previous_window.remove(&client_id);
         if let Some(client) = self.clients.remove(&client_id) {
             if client.interactive {
+                if let Some(ref wid) = client.window_id {
+                    self.exit_window_scrollback_if_no_clients(wid);
+                }
                 self.checkpoint_all_scrollbacks();
             }
         }

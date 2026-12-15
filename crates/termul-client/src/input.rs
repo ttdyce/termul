@@ -1,7 +1,8 @@
 use crate::overlays::{
-    filter_archived_tabs, filter_favorites, filter_palette_entries, filter_quick_items,
-    filter_ssh_hosts, OverlayState, OverlayTrigger, PaletteAction, PromptKind, QuickItem,
-    QuickItemKind, SETTINGS_ROW_COUNT,
+    filter_archived_tabs, filter_favorites, filter_key_bindings, filter_palette_entries,
+    filter_quick_items, filter_ssh_hosts, OverlayState, OverlayTrigger, PaletteAction, PromptKind,
+    QuickItem, QuickItemKind, ScrollbackSearchDir, ScrollbackState, TextInput, TextInputOutcome,
+    SETTINGS_ROW_COUNT,
 };
 use crate::renderer::{HitRegions, SelectionOverlay, SplitGrid, TabDragOverlay};
 use crossterm::event::{
@@ -14,9 +15,14 @@ use termul_core::{
     Axis, BorderSegment, Config, Direction, NerdFontsMode, Rect, SplitId, TabBarPosition, TabId,
     Theme, WindowId,
 };
-use termul_proto::{ClientMsg, CommandAction, MouseMode, UiSnapshot, FLAG_WIDE_CHAR_SPACER};
+use termul_proto::{
+    CharFindKind, ClientMsg, CommandAction, MouseMode, ScrollbackAction, ScrollbackMotion,
+    ScrollbackSelectionKind, SearchHit, UiSnapshot, FLAG_WIDE_CHAR_SPACER,
+};
 
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(450);
+const EDGE_SCROLL_EDGE_ROW_DELAY: Duration = Duration::from_millis(120);
+const EDGE_SCROLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionMode {
@@ -25,16 +31,29 @@ pub enum SelectionMode {
     Line,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeScrollState {
+    pub delta: i32,
+    pub next_tick: Instant,
+}
+
 #[derive(Debug, Clone)]
 pub struct TextSelection {
     pub split_id: SplitId,
     pub rect: Rect,
     pub mode: SelectionMode,
-    pub anchor_start: (u16, u16),
-    pub anchor_end: (u16, u16),
-    pub start: (u16, u16),
-    pub end: (u16, u16),
+    pub anchor_start: (u16, i32),
+    pub anchor_end: (u16, i32),
+    pub start: (u16, i32),
+    pub end: (u16, i32),
     pub active_drag: bool,
+    pub last_local_col: u16,
+    pub last_local_row: u16,
+    pub left_top_row: bool,
+    pub left_bottom_row: bool,
+    pub edge_scrolled: bool,
+    pub edge_scroll: Option<EdgeScrollState>,
+    pub last_history_size: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -120,7 +139,7 @@ impl KeyCombo {
     }
 
     pub fn matches(&self, ev: &KeyEvent) -> bool {
-        if self.modifiers != ev.modifiers {
+        if self.modifiers != effective_key_modifiers(ev) {
             return false;
         }
         match (self.code, ev.code) {
@@ -292,6 +311,93 @@ impl InputController {
         self.overlay = overlay;
     }
 
+    pub fn sync_with_snapshot(&mut self, snap: &UiSnapshot) -> Option<ClientMsg> {
+        if let Some(ref mut sel) = self.mouse.selecting {
+            if let Some(sp) = snap.splits.iter().find(|sp| sp.id == sel.split_id) {
+                sel.rect = sp.rect;
+            } else {
+                self.mouse.selecting = None;
+            }
+        }
+        if let OverlayState::Scrollback(ref sb) = self.overlay {
+            if snap.tabs.is_empty() || snap.focused_split != sb.split_id {
+                let sid = sb.split_id.clone();
+                self.overlay = OverlayState::None;
+                return Some(ClientMsg::Scrollback {
+                    split_id: sid,
+                    action: ScrollbackAction::Exit,
+                });
+            }
+        }
+        None
+    }
+
+    pub fn on_terminal_width_changed(&mut self) {
+        if let OverlayState::Scrollback(ref mut sb) = self.overlay {
+            sb.selection = None;
+        }
+    }
+
+    pub fn handle_search_results(
+        &mut self,
+        split_id: SplitId,
+        matches: Vec<SearchHit>,
+        grid: Option<&SplitGrid>,
+    ) -> InputOutcome {
+        match &mut self.overlay {
+            OverlayState::ScrollbackSearch {
+                split_id: ref cur_sid,
+                matches: ref mut cur_matches,
+                ref mut selected,
+                ..
+            } => {
+                if cur_sid == &split_id {
+                    *selected = matches.len().saturating_sub(1);
+                    *cur_matches = matches;
+                }
+                InputOutcome::Redraw
+            }
+            OverlayState::Scrollback(ref mut sb) if sb.split_id == split_id => {
+                if sb.search_origin.is_none() {
+                    sb.search_origin = grid.map(|g| {
+                        (
+                            g.cursor.row as i32 - g.display_offset as i32,
+                            g.cursor.col,
+                        )
+                    });
+                }
+                sb.search_matches = matches;
+                if sb.search_matches.is_empty() {
+                    sb.search_selected = None;
+                    return InputOutcome::Redraw;
+                }
+                let origin = sb.search_origin.unwrap_or((0, 0));
+                let idx = match sb.search_dir {
+                    Some(ScrollbackSearchDir::Forward) => sb
+                        .search_matches
+                        .iter()
+                        .position(|m| (m.line_offset, m.start_col) >= origin)
+                        .unwrap_or(0),
+                    Some(ScrollbackSearchDir::Backward) | None => sb
+                        .search_matches
+                        .iter()
+                        .rposition(|m| (m.line_offset, m.start_col) <= origin)
+                        .unwrap_or(sb.search_matches.len() - 1),
+                };
+                sb.search_selected = Some(idx);
+                let hit = &sb.search_matches[idx];
+                InputOutcome::Send(ClientMsg::Scrollback {
+                    split_id,
+                    action: ScrollbackAction::GotoPoint {
+                        line_offset: hit.line_offset,
+                        col: hit.start_col,
+                    },
+                })
+            }
+            _ => InputOutcome::None,
+        }
+    }
+
     pub fn handle_paste(&mut self, text: String, snap: Option<&UiSnapshot>) -> InputOutcome {
         if self.overlay.is_open() {
             let clean: String = text
@@ -304,7 +410,7 @@ impl InputController {
             }
             match &mut self.overlay {
                 OverlayState::TextPrompt { input, .. } => {
-                    input.push_str(&clean);
+                    input.insert_str(&clean);
                     return InputOutcome::Redraw;
                 }
                 OverlayState::QuickSwitcher { query, selected, .. }
@@ -312,8 +418,9 @@ impl InputController {
                 | OverlayState::FavoriteManager { query, selected }
                 | OverlayState::CommandPalette { query, selected }
                 | OverlayState::ArchiveDrawer { query, selected }
-                | OverlayState::WindowSwitcher { query, selected } => {
-                    query.push_str(&clean);
+                | OverlayState::WindowSwitcher { query, selected }
+                | OverlayState::KeyBindings { query, selected } => {
+                    query.insert_str(&clean);
                     *selected = 0;
                     return InputOutcome::Redraw;
                 }
@@ -323,12 +430,23 @@ impl InputController {
                     selected,
                     ..
                 } => {
-                    query.push_str(&clean);
+                    query.insert_str(&clean);
                     *selected = 0;
                     return InputOutcome::Send(ClientMsg::SearchScrollback {
                         split_id: split_id.clone(),
-                        query: query.clone(),
+                        query: query.text.clone(),
                     });
+                }
+                OverlayState::Scrollback(sb) => {
+                    if sb.search_input_active {
+                        sb.search_query.insert_str(&clean);
+                        sb.search_selected = None;
+                        return InputOutcome::Send(ClientMsg::SearchScrollback {
+                            split_id: sb.split_id.clone(),
+                            query: sb.search_query.text.clone(),
+                        });
+                    }
+                    return InputOutcome::None;
                 }
                 OverlayState::None
                 | OverlayState::Settings { .. }
@@ -352,14 +470,13 @@ impl InputController {
 
     pub fn handle_key(&mut self, key: KeyEvent, snap: Option<&UiSnapshot>) -> InputOutcome {
         if key.kind == KeyEventKind::Release {
-            if is_super_modifier(key.code)
-                && matches!(
-                    self.overlay,
-                    OverlayState::QuickSwitcher {
-                        cmd_hold_cycling: true,
-                        ..
-                    }
-                )
+            if matches!(
+                self.overlay,
+                OverlayState::QuickSwitcher {
+                    cmd_hold_cycling: true,
+                    ..
+                }
+            ) && self.is_quick_switcher_hold_release(&key)
             {
                 if let OverlayState::QuickSwitcher {
                     query,
@@ -368,7 +485,7 @@ impl InputController {
                 } = std::mem::replace(&mut self.overlay, OverlayState::None)
                 {
                     if let Some(s) = snap {
-                        let items = filter_quick_items(s, &query);
+                        let items = filter_quick_items(s, query.as_str());
                         if !items.is_empty() {
                             let idx = selected.min(items.len() - 1);
                             return activate_quick_item(&items[idx]);
@@ -398,7 +515,7 @@ impl InputController {
         if self.keys.command_palette.matches(&key) {
             self.prefix_active = false;
             self.set_overlay(OverlayState::CommandPalette {
-                query: String::new(),
+                query: TextInput::default(),
                 selected: 0,
             });
             return InputOutcome::Redraw;
@@ -406,7 +523,7 @@ impl InputController {
         if self.keys.quick_switcher.matches(&key) {
             self.prefix_active = false;
             self.set_overlay(OverlayState::QuickSwitcher {
-                query: String::new(),
+                query: TextInput::default(),
                 selected: 0,
                 cmd_hold_cycling: false,
             });
@@ -420,7 +537,7 @@ impl InputController {
             {
                 self.set_overlay(OverlayState::ScrollbackSearch {
                     split_id: sid,
-                    query: String::new(),
+                    query: TextInput::default(),
                     matches: Vec::new(),
                     selected: 0,
                 });
@@ -476,7 +593,9 @@ impl InputController {
         }
 
         // Default Cmd+T new tab shortcut (after configured keys & prefix).
-        if key.modifiers == KeyModifiers::SUPER && matches!(key.code, KeyCode::Char('t' | 'T')) {
+        if effective_key_modifiers(&key) == KeyModifiers::SUPER
+            && matches!(key.code, KeyCode::Char('t' | 'T'))
+        {
             return InputOutcome::Send(ClientMsg::Action(CommandAction::NewTab {
                 title: None,
                 cmd: None,
@@ -512,12 +631,27 @@ impl InputController {
         InputOutcome::None
     }
 
+    fn is_quick_switcher_hold_release(&self, key: &KeyEvent) -> bool {
+        let cycle_mods = self.keys.quick_switcher.modifiers & !KeyModifiers::SHIFT;
+        if cycle_mods.is_empty() {
+            return false;
+        }
+        if matches_cycle_modifier_key(key.code, cycle_mods) {
+            return true;
+        }
+        let code_matches = match (self.keys.quick_switcher.code, key.code) {
+            (KeyCode::Char(a), KeyCode::Char(b)) => a.eq_ignore_ascii_case(&b),
+            (a, b) => a == b,
+        };
+        code_matches && !effective_key_modifiers(key).intersects(cycle_mods)
+    }
+
     fn handle_prefix_chord(&mut self, key: KeyEvent, snap: Option<&UiSnapshot>) -> InputOutcome {
         match key.code {
             KeyCode::Tab => InputOutcome::Send(ClientMsg::Action(CommandAction::FocusLastTab)),
             KeyCode::Char('p') => {
                 self.set_overlay(OverlayState::QuickSwitcher {
-                    query: String::new(),
+                    query: TextInput::default(),
                     selected: 0,
                     cmd_hold_cycling: false,
                 });
@@ -525,11 +659,12 @@ impl InputController {
             }
             KeyCode::Char(':') | KeyCode::Char(' ') => {
                 self.set_overlay(OverlayState::CommandPalette {
-                    query: String::new(),
+                    query: TextInput::default(),
                     selected: 0,
                 });
                 InputOutcome::Redraw
             }
+            KeyCode::Char('?') => self.open_trigger(OverlayTrigger::KeyBindings, snap),
             KeyCode::Char('/') => {
                 if let Some(sid) = snap
                     .filter(|s| !s.tabs.is_empty() && !s.focused_split.as_str().is_empty())
@@ -537,7 +672,7 @@ impl InputController {
                 {
                     self.set_overlay(OverlayState::ScrollbackSearch {
                         split_id: sid,
-                        query: String::new(),
+                        query: TextInput::default(),
                         matches: Vec::new(),
                         selected: 0,
                     });
@@ -599,7 +734,7 @@ impl InputController {
                 if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.active_tab.as_str().is_empty()) {
                     self.set_overlay(OverlayState::TextPrompt {
                         kind: PromptKind::SaveFavorite(s.active_tab.clone()),
-                        input: String::new(),
+                        input: TextInput::default(),
                     });
                 }
                 InputOutcome::Redraw
@@ -609,14 +744,14 @@ impl InputController {
             }
             KeyCode::Char('A') => {
                 self.set_overlay(OverlayState::ArchiveDrawer {
-                    query: String::new(),
+                    query: TextInput::default(),
                     selected: 0,
                 });
                 InputOutcome::Redraw
             }
             KeyCode::Char('w') => {
                 self.set_overlay(OverlayState::WindowSwitcher {
-                    query: String::new(),
+                    query: TextInput::default(),
                     selected: 0,
                 });
                 InputOutcome::Redraw
@@ -624,7 +759,7 @@ impl InputController {
             KeyCode::Char('W') => {
                 self.set_overlay(OverlayState::TextPrompt {
                     kind: PromptKind::CreateWindow,
-                    input: String::new(),
+                    input: TextInput::default(),
                 });
                 InputOutcome::Redraw
             }
@@ -635,7 +770,7 @@ impl InputController {
                             id: win.id.clone(),
                             current_name: win.name.clone(),
                         },
-                        input: win.name.clone(),
+                        input: TextInput::new(win.name.clone()),
                     });
                 }
                 InputOutcome::Redraw
@@ -647,7 +782,7 @@ impl InputController {
                 if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.active_tab.as_str().is_empty()) {
                     self.set_overlay(OverlayState::TextPrompt {
                         kind: PromptKind::RenameTab(s.active_tab.clone()),
-                        input: String::new(),
+                        input: TextInput::default(),
                     });
                 }
                 InputOutcome::Redraw
@@ -669,8 +804,10 @@ impl InputController {
                 }
                 InputOutcome::Redraw
             }
-            KeyCode::Char(']') => focus_relative_tab(snap, 1),
-            KeyCode::Char('[') => focus_relative_tab(snap, -1),
+            KeyCode::Char(']') | KeyCode::Char('}') => focus_relative_tab(snap, 1),
+            KeyCode::Char('{') => focus_relative_tab(snap, -1),
+            KeyCode::Char('[') => self.enter_scrollback_mode(snap, false),
+            KeyCode::PageUp => self.enter_scrollback_mode(snap, true),
             KeyCode::Char('d') => InputOutcome::Detach,
             _ => InputOutcome::Redraw,
         }
@@ -775,7 +912,31 @@ impl InputController {
         }))
     }
 
+    fn enter_scrollback_mode(
+        &mut self,
+        snap: Option<&UiSnapshot>,
+        scroll_page_up: bool,
+    ) -> InputOutcome {
+        if let Some(sid) = snap
+            .filter(|s| !s.tabs.is_empty() && !s.focused_split.as_str().is_empty())
+            .map(|s| s.focused_split.clone())
+        {
+            self.set_overlay(OverlayState::Scrollback(Box::new(ScrollbackState::new(
+                sid.clone(),
+            ))));
+            return InputOutcome::Send(ClientMsg::Scrollback {
+                split_id: sid,
+                action: ScrollbackAction::Enter { scroll_page_up },
+            });
+        }
+        InputOutcome::Redraw
+    }
+
     fn handle_overlay_key(&mut self, key: KeyEvent, snap: Option<&UiSnapshot>) -> InputOutcome {
+        if matches!(self.overlay, OverlayState::Scrollback(_)) {
+            return self.handle_scrollback_key(key);
+        }
+
         let is_plain_text_mod =
             !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
 
@@ -821,12 +982,12 @@ impl InputController {
             },
             OverlayState::TextPrompt { kind, mut input } => match key.code {
                 KeyCode::Enter => {
-                    let trimmed = input.trim();
+                    let trimmed = input.as_str().trim();
                     match kind {
                         PromptKind::RenameTab(tid) => {
                             InputOutcome::Send(ClientMsg::Action(CommandAction::RenameTab {
                                 tab_id: tid,
-                                title: Some(input),
+                                title: Some(input.text),
                             }))
                         }
                         PromptKind::SaveFavorite(tid) => {
@@ -892,19 +1053,13 @@ impl InputController {
                         }
                     }
                 }
-                KeyCode::Backspace => {
-                    input.pop();
-                    self.overlay = OverlayState::TextPrompt { kind, input };
-                    InputOutcome::Redraw
-                }
-                KeyCode::Char(c) if is_plain_text_mod => {
-                    input.push(c);
-                    self.overlay = OverlayState::TextPrompt { kind, input };
-                    InputOutcome::Redraw
-                }
                 _ => {
+                    let outcome = match input.handle_key(key, true) {
+                        TextInputOutcome::Edited | TextInputOutcome::Moved => InputOutcome::Redraw,
+                        TextInputOutcome::Unhandled => InputOutcome::None,
+                    };
                     self.overlay = OverlayState::TextPrompt { kind, input };
-                    InputOutcome::None
+                    outcome
                 }
             },
             OverlayState::QuickSwitcher {
@@ -915,13 +1070,14 @@ impl InputController {
                 let Some(s) = snap else {
                     return InputOutcome::Redraw;
                 };
-                let items = filter_quick_items(s, &query);
+                let items = filter_quick_items(s, query.as_str());
                 selected = selected.min(items.len().saturating_sub(1));
+                let eff_mods = effective_key_modifiers(&key);
                 let step_forward = self.keys.quick_switcher.matches(&key);
-                let step_backward = (key.modifiers == (KeyModifiers::SUPER | KeyModifiers::SHIFT)
+                let step_backward = (eff_mods == (KeyModifiers::SUPER | KeyModifiers::SHIFT)
                     && matches!(key.code, KeyCode::Char('p' | 'P')))
                     || (cmd_hold_cycling
-                        && key.modifiers == KeyModifiers::SHIFT
+                        && eff_mods == KeyModifiers::SHIFT
                         && matches!(key.code, KeyCode::Char('p' | 'P')));
 
                 if step_forward {
@@ -981,32 +1137,32 @@ impl InputController {
                             InputOutcome::Redraw
                         }
                     }
-                    KeyCode::Backspace => {
-                        query.pop();
-                        self.overlay = OverlayState::QuickSwitcher {
-                            query,
-                            selected: 0,
-                            cmd_hold_cycling: false,
-                        };
-                        InputOutcome::Redraw
-                    }
-                    KeyCode::Char(c) if is_plain_text_mod => {
-                        query.push(typed_char(c, key.modifiers));
-                        self.overlay = OverlayState::QuickSwitcher {
-                            query,
-                            selected: 0,
-                            cmd_hold_cycling: false,
-                        };
-                        InputOutcome::Redraw
-                    }
-                    _ => {
-                        self.overlay = OverlayState::QuickSwitcher {
-                            query,
-                            selected,
-                            cmd_hold_cycling,
-                        };
-                        InputOutcome::None
-                    }
+                    _ => match query.handle_key(key, true) {
+                        TextInputOutcome::Edited => {
+                            self.overlay = OverlayState::QuickSwitcher {
+                                query,
+                                selected: 0,
+                                cmd_hold_cycling: false,
+                            };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Moved => {
+                            self.overlay = OverlayState::QuickSwitcher {
+                                query,
+                                selected,
+                                cmd_hold_cycling,
+                            };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Unhandled => {
+                            self.overlay = OverlayState::QuickSwitcher {
+                                query,
+                                selected,
+                                cmd_hold_cycling,
+                            };
+                            InputOutcome::None
+                        }
+                    },
                 }
             }
             OverlayState::SshPicker {
@@ -1016,7 +1172,7 @@ impl InputController {
                 let Some(s) = snap else {
                     return InputOutcome::Redraw;
                 };
-                let hosts = filter_ssh_hosts(s, &query);
+                let hosts = filter_ssh_hosts(s, query.as_str());
                 selected = selected.min(hosts.len().saturating_sub(1));
                 match key.code {
                     KeyCode::Down => {
@@ -1040,20 +1196,20 @@ impl InputController {
                             InputOutcome::Redraw
                         }
                     }
-                    KeyCode::Backspace => {
-                        query.pop();
-                        self.overlay = OverlayState::SshPicker { query, selected: 0 };
-                        InputOutcome::Redraw
-                    }
-                    KeyCode::Char(c) if is_plain_text_mod => {
-                        query.push(typed_char(c, key.modifiers));
-                        self.overlay = OverlayState::SshPicker { query, selected: 0 };
-                        InputOutcome::Redraw
-                    }
-                    _ => {
-                        self.overlay = OverlayState::SshPicker { query, selected };
-                        InputOutcome::None
-                    }
+                    _ => match query.handle_key(key, true) {
+                        TextInputOutcome::Edited => {
+                            self.overlay = OverlayState::SshPicker { query, selected: 0 };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Moved => {
+                            self.overlay = OverlayState::SshPicker { query, selected };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Unhandled => {
+                            self.overlay = OverlayState::SshPicker { query, selected };
+                            InputOutcome::None
+                        }
+                    },
                 }
             }
             OverlayState::FavoriteManager {
@@ -1063,7 +1219,7 @@ impl InputController {
                 let Some(s) = snap else {
                     return InputOutcome::Redraw;
                 };
-                let favs = filter_favorites(s, &query);
+                let favs = filter_favorites(s, query.as_str());
                 selected = selected.min(favs.len().saturating_sub(1));
                 match key.code {
                     KeyCode::Down => {
@@ -1091,7 +1247,7 @@ impl InputController {
                         if !s.active_tab.as_str().is_empty() {
                             self.set_overlay(OverlayState::TextPrompt {
                                 kind: PromptKind::SaveFavorite(s.active_tab.clone()),
-                                input: query,
+                                input: TextInput::new(query.text),
                             });
                         } else {
                             self.overlay = OverlayState::FavoriteManager { query, selected };
@@ -1107,7 +1263,7 @@ impl InputController {
                                     id,
                                     current_name: name.clone(),
                                 },
-                                input: name,
+                                input: TextInput::new(name),
                             });
                         } else {
                             self.overlay = OverlayState::FavoriteManager { query, selected };
@@ -1115,7 +1271,8 @@ impl InputController {
                         InputOutcome::Redraw
                     }
                     KeyCode::Delete | KeyCode::Char('d' | 'D')
-                        if key.code == KeyCode::Delete || key.modifiers == KeyModifiers::CONTROL =>
+                        if (key.code == KeyCode::Delete && key.modifiers.is_empty())
+                            || key.modifiers == KeyModifiers::CONTROL =>
                     {
                         if let Some(fav) = favs.get(selected) {
                             let fid = fav.id.clone();
@@ -1131,20 +1288,20 @@ impl InputController {
                             InputOutcome::Redraw
                         }
                     }
-                    KeyCode::Backspace => {
-                        query.pop();
-                        self.overlay = OverlayState::FavoriteManager { query, selected: 0 };
-                        InputOutcome::Redraw
-                    }
-                    KeyCode::Char(c) if is_plain_text_mod => {
-                        query.push(typed_char(c, key.modifiers));
-                        self.overlay = OverlayState::FavoriteManager { query, selected: 0 };
-                        InputOutcome::Redraw
-                    }
-                    _ => {
-                        self.overlay = OverlayState::FavoriteManager { query, selected };
-                        InputOutcome::None
-                    }
+                    _ => match query.handle_key(key, false) {
+                        TextInputOutcome::Edited => {
+                            self.overlay = OverlayState::FavoriteManager { query, selected: 0 };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Moved => {
+                            self.overlay = OverlayState::FavoriteManager { query, selected };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Unhandled => {
+                            self.overlay = OverlayState::FavoriteManager { query, selected };
+                            InputOutcome::None
+                        }
+                    },
                 }
             }
             OverlayState::Settings { mut selected } => {
@@ -1197,7 +1354,7 @@ impl InputController {
                 mut query,
                 mut selected,
             } => {
-                let entries = filter_palette_entries(&query);
+                let entries = filter_palette_entries(query.as_str());
                 selected = selected.min(entries.len().saturating_sub(1));
                 match key.code {
                     KeyCode::Down => {
@@ -1237,20 +1394,20 @@ impl InputController {
                             InputOutcome::Redraw
                         }
                     }
-                    KeyCode::Backspace => {
-                        query.pop();
-                        self.overlay = OverlayState::CommandPalette { query, selected: 0 };
-                        InputOutcome::Redraw
-                    }
-                    KeyCode::Char(c) if is_plain_text_mod => {
-                        query.push(c);
-                        self.overlay = OverlayState::CommandPalette { query, selected: 0 };
-                        InputOutcome::Redraw
-                    }
-                    _ => {
-                        self.overlay = OverlayState::CommandPalette { query, selected };
-                        InputOutcome::None
-                    }
+                    _ => match query.handle_key(key, true) {
+                        TextInputOutcome::Edited => {
+                            self.overlay = OverlayState::CommandPalette { query, selected: 0 };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Moved => {
+                            self.overlay = OverlayState::CommandPalette { query, selected };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Unhandled => {
+                            self.overlay = OverlayState::CommandPalette { query, selected };
+                            InputOutcome::None
+                        }
+                    },
                 }
             }
             OverlayState::ArchiveDrawer {
@@ -1260,7 +1417,7 @@ impl InputController {
                 let Some(s) = snap else {
                     return InputOutcome::Redraw;
                 };
-                let items = filter_archived_tabs(s, &query);
+                let items = filter_archived_tabs(s, query.as_str());
                 selected = selected.min(items.len().saturating_sub(1));
                 match key.code {
                     KeyCode::Down => {
@@ -1284,7 +1441,7 @@ impl InputController {
                             InputOutcome::Redraw
                         }
                     }
-                    KeyCode::Delete => {
+                    KeyCode::Delete if key.modifiers.is_empty() => {
                         if let Some((arch, _)) = items.get(selected) {
                             self.overlay = OverlayState::ArchiveDrawer {
                                 query,
@@ -1312,20 +1469,20 @@ impl InputController {
                             InputOutcome::Redraw
                         }
                     }
-                    KeyCode::Backspace => {
-                        query.pop();
-                        self.overlay = OverlayState::ArchiveDrawer { query, selected: 0 };
-                        InputOutcome::Redraw
-                    }
-                    KeyCode::Char(c) if is_plain_text_mod => {
-                        query.push(c);
-                        self.overlay = OverlayState::ArchiveDrawer { query, selected: 0 };
-                        InputOutcome::Redraw
-                    }
-                    _ => {
-                        self.overlay = OverlayState::ArchiveDrawer { query, selected };
-                        InputOutcome::None
-                    }
+                    _ => match query.handle_key(key, false) {
+                        TextInputOutcome::Edited => {
+                            self.overlay = OverlayState::ArchiveDrawer { query, selected: 0 };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Moved => {
+                            self.overlay = OverlayState::ArchiveDrawer { query, selected };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Unhandled => {
+                            self.overlay = OverlayState::ArchiveDrawer { query, selected };
+                            InputOutcome::None
+                        }
+                    },
                 }
             }
             OverlayState::WindowSwitcher {
@@ -1335,13 +1492,11 @@ impl InputController {
                 let Some(s) = snap else {
                     return InputOutcome::Redraw;
                 };
+                let q_lower = query.as_str().to_lowercase();
                 let filtered: Vec<_> = s
                     .windows
                     .iter()
-                    .filter(|w| {
-                        query.is_empty()
-                            || w.name.to_lowercase().contains(&query.to_lowercase())
-                    })
+                    .filter(|w| q_lower.is_empty() || w.name.to_lowercase().contains(&q_lower))
                     .collect();
                 selected = selected.min(filtered.len().saturating_sub(1));
                 match key.code {
@@ -1358,15 +1513,15 @@ impl InputController {
                         InputOutcome::Redraw
                     }
                     KeyCode::Enter => {
-                        let name = if !query.trim().is_empty()
-                            && filtered.iter().all(|w| w.name != query.trim())
-                        {
-                            query.trim().to_string()
-                        } else if let Some(w) = filtered.get(selected) {
-                            w.name.clone()
-                        } else {
-                            return InputOutcome::Redraw;
-                        };
+                        let trimmed = query.as_str().trim();
+                        let name =
+                            if !trimmed.is_empty() && filtered.iter().all(|w| w.name != trimmed) {
+                                trimmed.to_string()
+                            } else if let Some(w) = filtered.get(selected) {
+                                w.name.clone()
+                            } else {
+                                return InputOutcome::Redraw;
+                            };
                         InputOutcome::Send(ClientMsg::Action(CommandAction::SwitchOrCreateWindow(
                             name,
                         )))
@@ -1374,7 +1529,7 @@ impl InputController {
                     KeyCode::Char('n' | 'N') if key.modifiers == KeyModifiers::CONTROL => {
                         self.set_overlay(OverlayState::TextPrompt {
                             kind: PromptKind::CreateWindow,
-                            input: query,
+                            input: TextInput::new(query.text),
                         });
                         InputOutcome::Redraw
                     }
@@ -1387,7 +1542,7 @@ impl InputController {
                                     id: wid,
                                     current_name: wname.clone(),
                                 },
-                                input: wname,
+                                input: TextInput::new(wname),
                             });
                         } else {
                             self.overlay = OverlayState::WindowSwitcher { query, selected };
@@ -1395,7 +1550,8 @@ impl InputController {
                         InputOutcome::Redraw
                     }
                     KeyCode::Delete | KeyCode::Char('d' | 'D')
-                        if key.code == KeyCode::Delete || key.modifiers == KeyModifiers::CONTROL =>
+                        if (key.code == KeyCode::Delete && key.modifiers.is_empty())
+                            || key.modifiers == KeyModifiers::CONTROL =>
                     {
                         if let Some(w) = filtered.get(selected) {
                             let wid = w.id.clone();
@@ -1406,20 +1562,67 @@ impl InputController {
                             InputOutcome::Redraw
                         }
                     }
-                    KeyCode::Backspace => {
-                        query.pop();
-                        self.overlay = OverlayState::WindowSwitcher { query, selected: 0 };
+                    _ => match query.handle_key(key, false) {
+                        TextInputOutcome::Edited => {
+                            self.overlay = OverlayState::WindowSwitcher { query, selected: 0 };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Moved => {
+                            self.overlay = OverlayState::WindowSwitcher { query, selected };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Unhandled => {
+                            self.overlay = OverlayState::WindowSwitcher { query, selected };
+                            InputOutcome::None
+                        }
+                    },
+                }
+            }
+            OverlayState::KeyBindings {
+                mut query,
+                mut selected,
+            } => {
+                let items = filter_key_bindings(&self.config, query.as_str());
+                selected = selected.min(items.len().saturating_sub(1));
+                match key.code {
+                    KeyCode::Down => {
+                        if !items.is_empty() {
+                            selected = (selected + 1).min(items.len() - 1);
+                        }
+                        self.overlay = OverlayState::KeyBindings { query, selected };
                         InputOutcome::Redraw
                     }
-                    KeyCode::Char(c) if is_plain_text_mod => {
-                        query.push(c);
-                        self.overlay = OverlayState::WindowSwitcher { query, selected: 0 };
+                    KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                        self.overlay = OverlayState::KeyBindings { query, selected };
                         InputOutcome::Redraw
                     }
-                    _ => {
-                        self.overlay = OverlayState::WindowSwitcher { query, selected };
-                        InputOutcome::None
+                    KeyCode::PageDown => {
+                        if !items.is_empty() {
+                            selected = (selected + 8).min(items.len() - 1);
+                        }
+                        self.overlay = OverlayState::KeyBindings { query, selected };
+                        InputOutcome::Redraw
                     }
+                    KeyCode::PageUp => {
+                        selected = selected.saturating_sub(8);
+                        self.overlay = OverlayState::KeyBindings { query, selected };
+                        InputOutcome::Redraw
+                    }
+                    _ => match query.handle_key(key, true) {
+                        TextInputOutcome::Edited => {
+                            self.overlay = OverlayState::KeyBindings { query, selected: 0 };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Moved => {
+                            self.overlay = OverlayState::KeyBindings { query, selected };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Unhandled => {
+                            self.overlay = OverlayState::KeyBindings { query, selected };
+                            InputOutcome::None
+                        }
+                    },
                 }
             }
             OverlayState::ScrollbackSearch {
@@ -1431,14 +1634,16 @@ impl InputController {
                 KeyCode::Enter => {
                     if !matches.is_empty() {
                         selected = selected.min(matches.len() - 1);
+                        // Default search is bottom-up: Enter steps older (upward = index - 1);
+                        // Shift+Enter finds previous/newer (downward = index + 1).
                         if key.modifiers.contains(KeyModifiers::SHIFT) {
+                            selected = (selected + 1) % matches.len();
+                        } else {
                             selected = if selected == 0 {
                                 matches.len() - 1
                             } else {
                                 selected - 1
                             };
-                        } else {
-                            selected = (selected + 1) % matches.len();
                         }
                         let line_offset = matches[selected].line_offset;
                         let sid = split_id.clone();
@@ -1515,54 +1720,694 @@ impl InputController {
                     };
                     InputOutcome::Redraw
                 }
-                KeyCode::Backspace => {
-                    query.pop();
-                    let sid = split_id.clone();
-                    let q = query.clone();
-                    self.overlay = OverlayState::ScrollbackSearch {
-                        split_id,
-                        query,
-                        matches,
-                        selected: 0,
-                    };
-                    InputOutcome::Send(ClientMsg::SearchScrollback {
-                        split_id: sid,
-                        query: q,
-                    })
-                }
-                KeyCode::Char(c) if is_plain_text_mod => {
-                    query.push(c);
-                    let sid = split_id.clone();
-                    let q = query.clone();
-                    self.overlay = OverlayState::ScrollbackSearch {
-                        split_id,
-                        query,
-                        matches,
-                        selected: 0,
-                    };
-                    InputOutcome::Send(ClientMsg::SearchScrollback {
-                        split_id: sid,
-                        query: q,
-                    })
-                }
-                _ => {
-                    self.overlay = OverlayState::ScrollbackSearch {
-                        split_id,
-                        query,
-                        matches,
-                        selected,
-                    };
-                    InputOutcome::None
-                }
+                _ => match query.handle_key(key, true) {
+                    TextInputOutcome::Edited => {
+                        let sid = split_id.clone();
+                        let q = query.text.clone();
+                        self.overlay = OverlayState::ScrollbackSearch {
+                            split_id,
+                            query,
+                            matches,
+                            selected: 0,
+                        };
+                        InputOutcome::Send(ClientMsg::SearchScrollback {
+                            split_id: sid,
+                            query: q,
+                        })
+                    }
+                    TextInputOutcome::Moved => {
+                        self.overlay = OverlayState::ScrollbackSearch {
+                            split_id,
+                            query,
+                            matches,
+                            selected,
+                        };
+                        InputOutcome::Redraw
+                    }
+                    TextInputOutcome::Unhandled => {
+                        self.overlay = OverlayState::ScrollbackSearch {
+                            split_id,
+                            query,
+                            matches,
+                            selected,
+                        };
+                        InputOutcome::None
+                    }
+                },
             },
+            OverlayState::Scrollback(sb) => {
+                self.overlay = OverlayState::Scrollback(sb);
+                InputOutcome::None
+            }
         }
+    }
+
+    fn handle_scrollback_key(&mut self, key: KeyEvent) -> InputOutcome {
+        let OverlayState::Scrollback(mut sb) =
+            std::mem::replace(&mut self.overlay, OverlayState::None)
+        else {
+            return InputOutcome::None;
+        };
+        let is_plain_text_mod = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+
+        if sb.search_input_active {
+            if key.code == KeyCode::Esc
+                || (key.modifiers == KeyModifiers::CONTROL
+                    && matches!(key.code, KeyCode::Char('c' | 'C')))
+            {
+                sb.search_input_active = false;
+                sb.search_origin = None;
+                self.overlay = OverlayState::Scrollback(sb);
+                return InputOutcome::Redraw;
+            }
+            match key.code {
+                KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    if !sb.search_matches.is_empty() {
+                        let len = sb.search_matches.len();
+                        let cur = sb.search_selected.unwrap_or(0).min(len - 1);
+                        let sel = if sb.search_dir == Some(ScrollbackSearchDir::Forward) {
+                            if cur == 0 {
+                                len - 1
+                            } else {
+                                cur - 1
+                            }
+                        } else {
+                            (cur + 1) % len
+                        };
+                        sb.search_selected = Some(sel);
+                        let hit = sb.search_matches[sel].clone();
+                        let sid = sb.split_id.clone();
+                        self.overlay = OverlayState::Scrollback(sb);
+                        return InputOutcome::Send(ClientMsg::Scrollback {
+                            split_id: sid,
+                            action: ScrollbackAction::GotoPoint {
+                                line_offset: hit.line_offset,
+                                col: hit.start_col,
+                            },
+                        });
+                    }
+                    self.overlay = OverlayState::Scrollback(sb);
+                    return InputOutcome::Redraw;
+                }
+                KeyCode::Enter => {
+                    sb.search_input_active = false;
+                    sb.search_origin = None;
+                    if !sb.search_matches.is_empty() {
+                        let sel = sb
+                            .search_selected
+                            .unwrap_or(0)
+                            .min(sb.search_matches.len() - 1);
+                        sb.search_selected = Some(sel);
+                        let hit = sb.search_matches[sel].clone();
+                        let sid = sb.split_id.clone();
+                        self.overlay = OverlayState::Scrollback(sb);
+                        return InputOutcome::Send(ClientMsg::Scrollback {
+                            split_id: sid,
+                            action: ScrollbackAction::GotoPoint {
+                                line_offset: hit.line_offset,
+                                col: hit.start_col,
+                            },
+                        });
+                    }
+                    self.overlay = OverlayState::Scrollback(sb);
+                    return InputOutcome::Redraw;
+                }
+                KeyCode::Up => {
+                    if !sb.search_matches.is_empty() {
+                        let cur = sb
+                            .search_selected
+                            .unwrap_or(0)
+                            .min(sb.search_matches.len() - 1);
+                        let sel = if cur == 0 {
+                            sb.search_matches.len() - 1
+                        } else {
+                            cur - 1
+                        };
+                        sb.search_selected = Some(sel);
+                        let hit = sb.search_matches[sel].clone();
+                        let sid = sb.split_id.clone();
+                        self.overlay = OverlayState::Scrollback(sb);
+                        return InputOutcome::Send(ClientMsg::Scrollback {
+                            split_id: sid,
+                            action: ScrollbackAction::GotoPoint {
+                                line_offset: hit.line_offset,
+                                col: hit.start_col,
+                            },
+                        });
+                    }
+                    self.overlay = OverlayState::Scrollback(sb);
+                    return InputOutcome::Redraw;
+                }
+                KeyCode::Down => {
+                    if !sb.search_matches.is_empty() {
+                        let cur = sb
+                            .search_selected
+                            .unwrap_or(0)
+                            .min(sb.search_matches.len() - 1);
+                        let sel = (cur + 1) % sb.search_matches.len();
+                        sb.search_selected = Some(sel);
+                        let hit = sb.search_matches[sel].clone();
+                        let sid = sb.split_id.clone();
+                        self.overlay = OverlayState::Scrollback(sb);
+                        return InputOutcome::Send(ClientMsg::Scrollback {
+                            split_id: sid,
+                            action: ScrollbackAction::GotoPoint {
+                                line_offset: hit.line_offset,
+                                col: hit.start_col,
+                            },
+                        });
+                    }
+                    self.overlay = OverlayState::Scrollback(sb);
+                    return InputOutcome::Redraw;
+                }
+                _ => match sb.search_query.handle_key(key, true) {
+                    TextInputOutcome::Edited => {
+                        sb.search_selected = None;
+                        let sid = sb.split_id.clone();
+                        let q = sb.search_query.text.clone();
+                        self.overlay = OverlayState::Scrollback(sb);
+                        return InputOutcome::Send(ClientMsg::SearchScrollback {
+                            split_id: sid,
+                            query: q,
+                        });
+                    }
+                    TextInputOutcome::Moved => {
+                        self.overlay = OverlayState::Scrollback(sb);
+                        return InputOutcome::Redraw;
+                    }
+                    TextInputOutcome::Unhandled => {
+                        self.overlay = OverlayState::Scrollback(sb);
+                        return InputOutcome::None;
+                    }
+                },
+            }
+        }
+
+        if let Some(kind) = sb.pending_find.take() {
+            sb.pending_yank = false;
+            if key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('c' | 'C'))
+            {
+                return InputOutcome::Send(ClientMsg::Scrollback {
+                    split_id: sb.split_id,
+                    action: ScrollbackAction::Exit,
+                });
+            }
+            if key.code == KeyCode::Esc {
+                sb.count_buf.clear();
+                self.overlay = OverlayState::Scrollback(sb);
+                return InputOutcome::Redraw;
+            }
+            if let KeyCode::Char(c) = key.code {
+                if is_plain_text_mod {
+                    let ch = typed_char(c, key.modifiers);
+                    let count = take_count(&mut sb.count_buf);
+                    sb.last_find = Some((kind, ch));
+                    let sid = sb.split_id.clone();
+                    self.overlay = OverlayState::Scrollback(sb);
+                    return InputOutcome::Send(ClientMsg::Scrollback {
+                        split_id: sid,
+                        action: ScrollbackAction::FindChar { kind, ch, count },
+                    });
+                }
+            }
+            sb.count_buf.clear();
+            self.overlay = OverlayState::Scrollback(sb);
+            return InputOutcome::Redraw;
+        }
+
+        if self.keys.search.matches(&key) {
+            sb.count_buf.clear();
+            sb.pending_yank = false;
+            sb.search_input_active = true;
+            sb.search_dir = Some(ScrollbackSearchDir::Backward);
+            sb.search_query.clear();
+            sb.search_matches.clear();
+            sb.search_selected = None;
+            sb.search_origin = None;
+            self.overlay = OverlayState::Scrollback(sb);
+            return InputOutcome::Redraw;
+        }
+
+        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('c' | 'C')) {
+            return InputOutcome::Send(ClientMsg::Scrollback {
+                split_id: sb.split_id,
+                action: ScrollbackAction::Exit,
+            });
+        }
+
+        if key.code == KeyCode::Esc {
+            if !sb.count_buf.is_empty() || sb.pending_yank {
+                sb.count_buf.clear();
+                sb.pending_yank = false;
+                self.overlay = OverlayState::Scrollback(sb);
+                return InputOutcome::Redraw;
+            }
+            if sb.selection.take().is_some() {
+                let sid = sb.split_id.clone();
+                self.overlay = OverlayState::Scrollback(sb);
+                return InputOutcome::Send(ClientMsg::Scrollback {
+                    split_id: sid,
+                    action: ScrollbackAction::ClearSelection,
+                });
+            }
+            return InputOutcome::Send(ClientMsg::Scrollback {
+                split_id: sb.split_id,
+                action: ScrollbackAction::Exit,
+            });
+        }
+
+        let was_pending_yank = std::mem::replace(&mut sb.pending_yank, false);
+
+        if key.modifiers == KeyModifiers::CONTROL {
+            let sid = sb.split_id.clone();
+            let action = match key.code {
+                KeyCode::Char('b' | 'B') => {
+                    let count = take_count(&mut sb.count_buf) as i32;
+                    Some(ScrollbackAction::ScrollPages(count))
+                }
+                KeyCode::Char('f' | 'F') => {
+                    let count = take_count(&mut sb.count_buf) as i32;
+                    Some(ScrollbackAction::ScrollPages(-count))
+                }
+                KeyCode::Char('u' | 'U') => {
+                    let count = take_count(&mut sb.count_buf) as i32;
+                    Some(ScrollbackAction::ScrollHalfPages(count))
+                }
+                KeyCode::Char('d' | 'D') => {
+                    let count = take_count(&mut sb.count_buf) as i32;
+                    Some(ScrollbackAction::ScrollHalfPages(-count))
+                }
+                KeyCode::Char('y' | 'Y') => {
+                    let count = take_count(&mut sb.count_buf) as i32;
+                    Some(ScrollbackAction::ScrollViewportLines(count))
+                }
+                KeyCode::Char('e' | 'E') => {
+                    let count = take_count(&mut sb.count_buf) as i32;
+                    Some(ScrollbackAction::ScrollViewportLines(-count))
+                }
+                KeyCode::Char('v' | 'V') => {
+                    sb.count_buf.clear();
+                    sb.selection = match sb.selection {
+                        Some(ScrollbackSelectionKind::Block) => None,
+                        _ => Some(ScrollbackSelectionKind::Block),
+                    };
+                    Some(ScrollbackAction::ToggleSelection(
+                        ScrollbackSelectionKind::Block,
+                    ))
+                }
+                KeyCode::Home => {
+                    sb.count_buf.clear();
+                    Some(ScrollbackAction::GotoHistoryTop)
+                }
+                KeyCode::End => {
+                    sb.count_buf.clear();
+                    Some(ScrollbackAction::GotoHistoryBottom)
+                }
+                _ => None,
+            };
+            self.overlay = OverlayState::Scrollback(sb);
+            return match action {
+                Some(act) => InputOutcome::Send(ClientMsg::Scrollback {
+                    split_id: sid,
+                    action: act,
+                }),
+                None => InputOutcome::None,
+            };
+        }
+
+        if is_plain_text_mod {
+            match key.code {
+                KeyCode::PageUp => {
+                    let count = take_count(&mut sb.count_buf) as i32;
+                    let sid = sb.split_id.clone();
+                    self.overlay = OverlayState::Scrollback(sb);
+                    return InputOutcome::Send(ClientMsg::Scrollback {
+                        split_id: sid,
+                        action: ScrollbackAction::ScrollPages(count),
+                    });
+                }
+                KeyCode::PageDown => {
+                    let count = take_count(&mut sb.count_buf) as i32;
+                    let sid = sb.split_id.clone();
+                    self.overlay = OverlayState::Scrollback(sb);
+                    return InputOutcome::Send(ClientMsg::Scrollback {
+                        split_id: sid,
+                        action: ScrollbackAction::ScrollPages(-count),
+                    });
+                }
+                KeyCode::Up => {
+                    let count = take_count(&mut sb.count_buf);
+                    let sid = sb.split_id.clone();
+                    self.overlay = OverlayState::Scrollback(sb);
+                    return InputOutcome::Send(ClientMsg::Scrollback {
+                        split_id: sid,
+                        action: ScrollbackAction::Motion {
+                            motion: ScrollbackMotion::Up,
+                            count,
+                        },
+                    });
+                }
+                KeyCode::Down => {
+                    let count = take_count(&mut sb.count_buf);
+                    let sid = sb.split_id.clone();
+                    self.overlay = OverlayState::Scrollback(sb);
+                    return InputOutcome::Send(ClientMsg::Scrollback {
+                        split_id: sid,
+                        action: ScrollbackAction::Motion {
+                            motion: ScrollbackMotion::Down,
+                            count,
+                        },
+                    });
+                }
+                KeyCode::Left | KeyCode::Backspace => {
+                    let count = take_count(&mut sb.count_buf);
+                    let sid = sb.split_id.clone();
+                    self.overlay = OverlayState::Scrollback(sb);
+                    return InputOutcome::Send(ClientMsg::Scrollback {
+                        split_id: sid,
+                        action: ScrollbackAction::Motion {
+                            motion: ScrollbackMotion::Left,
+                            count,
+                        },
+                    });
+                }
+                KeyCode::Right => {
+                    let count = take_count(&mut sb.count_buf);
+                    let sid = sb.split_id.clone();
+                    self.overlay = OverlayState::Scrollback(sb);
+                    return InputOutcome::Send(ClientMsg::Scrollback {
+                        split_id: sid,
+                        action: ScrollbackAction::Motion {
+                            motion: ScrollbackMotion::Right,
+                            count,
+                        },
+                    });
+                }
+                KeyCode::Home => {
+                    sb.count_buf.clear();
+                    let sid = sb.split_id.clone();
+                    self.overlay = OverlayState::Scrollback(sb);
+                    return InputOutcome::Send(ClientMsg::Scrollback {
+                        split_id: sid,
+                        action: ScrollbackAction::Motion {
+                            motion: ScrollbackMotion::LineStart,
+                            count: 1,
+                        },
+                    });
+                }
+                KeyCode::End => {
+                    sb.count_buf.clear();
+                    let sid = sb.split_id.clone();
+                    self.overlay = OverlayState::Scrollback(sb);
+                    return InputOutcome::Send(ClientMsg::Scrollback {
+                        split_id: sid,
+                        action: ScrollbackAction::Motion {
+                            motion: ScrollbackMotion::LineEnd,
+                            count: 1,
+                        },
+                    });
+                }
+                KeyCode::Enter => {
+                    let action = if sb.selection.is_some() {
+                        ScrollbackAction::YankSelection
+                    } else {
+                        ScrollbackAction::Exit
+                    };
+                    return InputOutcome::Send(ClientMsg::Scrollback {
+                        split_id: sb.split_id,
+                        action,
+                    });
+                }
+                KeyCode::Char(raw_c) => {
+                    let c = typed_char(raw_c, key.modifiers);
+                    if matches!(c, '1'..='9') || (c == '0' && !sb.count_buf.is_empty()) {
+                        if sb.count_buf.len() < 5 {
+                            sb.count_buf.push(c);
+                        }
+                        self.overlay = OverlayState::Scrollback(sb);
+                        return InputOutcome::Redraw;
+                    }
+                    let sid = sb.split_id.clone();
+                    match c {
+                        'q' => {
+                            return InputOutcome::Send(ClientMsg::Scrollback {
+                                split_id: sid,
+                                action: ScrollbackAction::Exit,
+                            });
+                        }
+                        '0' => {
+                            self.overlay = OverlayState::Scrollback(sb);
+                            return InputOutcome::Send(ClientMsg::Scrollback {
+                                split_id: sid,
+                                action: ScrollbackAction::Motion {
+                                    motion: ScrollbackMotion::LineStart,
+                                    count: 1,
+                                },
+                            });
+                        }
+                        '^' | '_' => {
+                            sb.count_buf.clear();
+                            self.overlay = OverlayState::Scrollback(sb);
+                            return InputOutcome::Send(ClientMsg::Scrollback {
+                                split_id: sid,
+                                action: ScrollbackAction::Motion {
+                                    motion: ScrollbackMotion::FirstNonBlank,
+                                    count: 1,
+                                },
+                            });
+                        }
+                        '$' => {
+                            sb.count_buf.clear();
+                            self.overlay = OverlayState::Scrollback(sb);
+                            return InputOutcome::Send(ClientMsg::Scrollback {
+                                split_id: sid,
+                                action: ScrollbackAction::Motion {
+                                    motion: ScrollbackMotion::LineEnd,
+                                    count: 1,
+                                },
+                            });
+                        }
+                        'h' | 'j' | 'k' | 'l' | 'w' | 'b' | 'e' | 'W' | 'B' | 'E' | '{' | '}' => {
+                            let count = take_count(&mut sb.count_buf);
+                            let motion = match c {
+                                'h' => ScrollbackMotion::Left,
+                                'j' => ScrollbackMotion::Down,
+                                'k' => ScrollbackMotion::Up,
+                                'l' => ScrollbackMotion::Right,
+                                'w' => ScrollbackMotion::WordForward,
+                                'b' => ScrollbackMotion::WordBackward,
+                                'e' => ScrollbackMotion::WordEnd,
+                                'W' => ScrollbackMotion::BigWordForward,
+                                'B' => ScrollbackMotion::BigWordBackward,
+                                'E' => ScrollbackMotion::BigWordEnd,
+                                '{' => ScrollbackMotion::ParagraphUp,
+                                '}' => ScrollbackMotion::ParagraphDown,
+                                _ => unreachable!(),
+                            };
+                            self.overlay = OverlayState::Scrollback(sb);
+                            return InputOutcome::Send(ClientMsg::Scrollback {
+                                split_id: sid,
+                                action: ScrollbackAction::Motion { motion, count },
+                            });
+                        }
+                        '%' | 'H' | 'M' | 'L' => {
+                            sb.count_buf.clear();
+                            let motion = match c {
+                                '%' => ScrollbackMotion::MatchingBracket,
+                                'H' => ScrollbackMotion::ScreenTop,
+                                'M' => ScrollbackMotion::ScreenMiddle,
+                                'L' => ScrollbackMotion::ScreenBottom,
+                                _ => unreachable!(),
+                            };
+                            self.overlay = OverlayState::Scrollback(sb);
+                            return InputOutcome::Send(ClientMsg::Scrollback {
+                                split_id: sid,
+                                action: ScrollbackAction::Motion { motion, count: 1 },
+                            });
+                        }
+                        'g' => {
+                            let action = match take_explicit_count(&mut sb.count_buf) {
+                                Some(n) => ScrollbackAction::GotoHistoryLine(n),
+                                None => ScrollbackAction::GotoHistoryTop,
+                            };
+                            self.overlay = OverlayState::Scrollback(sb);
+                            return InputOutcome::Send(ClientMsg::Scrollback {
+                                split_id: sid,
+                                action,
+                            });
+                        }
+                        'G' => {
+                            let action = match take_explicit_count(&mut sb.count_buf) {
+                                Some(n) => ScrollbackAction::GotoHistoryLine(n),
+                                None => ScrollbackAction::GotoHistoryBottom,
+                            };
+                            self.overlay = OverlayState::Scrollback(sb);
+                            return InputOutcome::Send(ClientMsg::Scrollback {
+                                split_id: sid,
+                                action,
+                            });
+                        }
+                        'f' | 'F' | 't' | 'T' => {
+                            sb.pending_find = Some(match c {
+                                'f' => CharFindKind::Forward,
+                                'F' => CharFindKind::Backward,
+                                't' => CharFindKind::TillForward,
+                                'T' => CharFindKind::TillBackward,
+                                _ => unreachable!(),
+                            });
+                            self.overlay = OverlayState::Scrollback(sb);
+                            return InputOutcome::Redraw;
+                        }
+                        ';' | ',' => {
+                            if let Some((orig_kind, ch)) = sb.last_find {
+                                let kind = if c == ';' {
+                                    orig_kind
+                                } else {
+                                    reverse_find_kind(orig_kind)
+                                };
+                                let count = take_count(&mut sb.count_buf);
+                                self.overlay = OverlayState::Scrollback(sb);
+                                return InputOutcome::Send(ClientMsg::Scrollback {
+                                    split_id: sid,
+                                    action: ScrollbackAction::FindChar { kind, ch, count },
+                                });
+                            }
+                            sb.count_buf.clear();
+                            self.overlay = OverlayState::Scrollback(sb);
+                            return InputOutcome::Redraw;
+                        }
+                        '/' | '?' => {
+                            sb.count_buf.clear();
+                            sb.search_input_active = true;
+                            sb.search_dir = Some(if c == '/' {
+                                ScrollbackSearchDir::Forward
+                            } else {
+                                ScrollbackSearchDir::Backward
+                            });
+                            sb.search_query.clear();
+                            sb.search_matches.clear();
+                            sb.search_selected = None;
+                            sb.search_origin = None;
+                            self.overlay = OverlayState::Scrollback(sb);
+                            return InputOutcome::Redraw;
+                        }
+                        'n' | 'N' => {
+                            let count = take_count(&mut sb.count_buf) as usize;
+                            if !sb.search_matches.is_empty() {
+                                let len = sb.search_matches.len();
+                                let cur = sb.search_selected.unwrap_or(0).min(len - 1);
+                                let forward_step =
+                                    (sb.search_dir != Some(ScrollbackSearchDir::Backward))
+                                        ^ (c == 'N');
+                                let step = count % len;
+                                let next = if forward_step {
+                                    (cur + step) % len
+                                } else {
+                                    (cur + len - step) % len
+                                };
+                                sb.search_selected = Some(next);
+                                let hit = sb.search_matches[next].clone();
+                                self.overlay = OverlayState::Scrollback(sb);
+                                return InputOutcome::Send(ClientMsg::Scrollback {
+                                    split_id: sid,
+                                    action: ScrollbackAction::GotoPoint {
+                                        line_offset: hit.line_offset,
+                                        col: hit.start_col,
+                                    },
+                                });
+                            }
+                            self.overlay = OverlayState::Scrollback(sb);
+                            return InputOutcome::Redraw;
+                        }
+                        'v' | ' ' => {
+                            sb.count_buf.clear();
+                            sb.selection = match sb.selection {
+                                Some(ScrollbackSelectionKind::Char) => None,
+                                _ => Some(ScrollbackSelectionKind::Char),
+                            };
+                            self.overlay = OverlayState::Scrollback(sb);
+                            return InputOutcome::Send(ClientMsg::Scrollback {
+                                split_id: sid,
+                                action: ScrollbackAction::ToggleSelection(
+                                    ScrollbackSelectionKind::Char,
+                                ),
+                            });
+                        }
+                        'V' => {
+                            sb.count_buf.clear();
+                            sb.selection = match sb.selection {
+                                Some(ScrollbackSelectionKind::Line) => None,
+                                _ => Some(ScrollbackSelectionKind::Line),
+                            };
+                            self.overlay = OverlayState::Scrollback(sb);
+                            return InputOutcome::Send(ClientMsg::Scrollback {
+                                split_id: sid,
+                                action: ScrollbackAction::ToggleSelection(
+                                    ScrollbackSelectionKind::Line,
+                                ),
+                            });
+                        }
+                        'o' => {
+                            sb.count_buf.clear();
+                            let has_sel = sb.selection.is_some();
+                            self.overlay = OverlayState::Scrollback(sb);
+                            if has_sel {
+                                return InputOutcome::Send(ClientMsg::Scrollback {
+                                    split_id: sid,
+                                    action: ScrollbackAction::SwapSelectionAnchor,
+                                });
+                            }
+                            return InputOutcome::Redraw;
+                        }
+                        'y' => {
+                            sb.count_buf.clear();
+                            if sb.selection.is_some() {
+                                return InputOutcome::Send(ClientMsg::Scrollback {
+                                    split_id: sid,
+                                    action: ScrollbackAction::YankSelection,
+                                });
+                            }
+                            if was_pending_yank {
+                                return InputOutcome::Send(ClientMsg::Scrollback {
+                                    split_id: sid,
+                                    action: ScrollbackAction::YankLine,
+                                });
+                            }
+                            sb.pending_yank = true;
+                            self.overlay = OverlayState::Scrollback(sb);
+                            return InputOutcome::Redraw;
+                        }
+                        'Y' => {
+                            sb.count_buf.clear();
+                            let action = if sb.selection.is_some() {
+                                ScrollbackAction::YankSelection
+                            } else {
+                                ScrollbackAction::YankLine
+                            };
+                            return InputOutcome::Send(ClientMsg::Scrollback {
+                                split_id: sid,
+                                action,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.overlay = OverlayState::Scrollback(sb);
+        InputOutcome::None
     }
 
     fn open_trigger(&mut self, trigger: OverlayTrigger, snap: Option<&UiSnapshot>) -> InputOutcome {
         match trigger {
             OverlayTrigger::QuickSwitcher => {
                 self.set_overlay(OverlayState::QuickSwitcher {
-                    query: String::new(),
+                    query: TextInput::default(),
                     selected: 0,
                     cmd_hold_cycling: false,
                 });
@@ -1570,14 +2415,14 @@ impl InputController {
             }
             OverlayTrigger::SshPicker => {
                 self.set_overlay(OverlayState::SshPicker {
-                    query: String::new(),
+                    query: TextInput::default(),
                     selected: 0,
                 });
                 InputOutcome::Redraw
             }
             OverlayTrigger::FavoriteManager => {
                 self.set_overlay(OverlayState::FavoriteManager {
-                    query: String::new(),
+                    query: TextInput::default(),
                     selected: 0,
                 });
                 InputOutcome::Redraw
@@ -1588,7 +2433,7 @@ impl InputController {
             }
             OverlayTrigger::ArchiveDrawer => {
                 self.set_overlay(OverlayState::ArchiveDrawer {
-                    query: String::new(),
+                    query: TextInput::default(),
                     selected: 0,
                 });
                 InputOutcome::Redraw
@@ -1597,16 +2442,17 @@ impl InputController {
                 if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.focused_split.as_str().is_empty()) {
                     self.set_overlay(OverlayState::ScrollbackSearch {
                         split_id: s.focused_split.clone(),
-                        query: String::new(),
+                        query: TextInput::default(),
                         matches: Vec::new(),
                         selected: 0,
                     });
                 }
                 InputOutcome::Redraw
             }
+            OverlayTrigger::ScrollbackMode => self.enter_scrollback_mode(snap, false),
             OverlayTrigger::WindowSwitcher => {
                 self.set_overlay(OverlayState::WindowSwitcher {
-                    query: String::new(),
+                    query: TextInput::default(),
                     selected: 0,
                 });
                 InputOutcome::Redraw
@@ -1614,7 +2460,7 @@ impl InputController {
             OverlayTrigger::CreateWindow => {
                 self.set_overlay(OverlayState::TextPrompt {
                     kind: PromptKind::CreateWindow,
-                    input: String::new(),
+                    input: TextInput::default(),
                 });
                 InputOutcome::Redraw
             }
@@ -1625,7 +2471,7 @@ impl InputController {
                             id: win.id.clone(),
                             current_name: win.name.clone(),
                         },
-                        input: win.name.clone(),
+                        input: TextInput::new(win.name.clone()),
                     });
                 }
                 InputOutcome::Redraw
@@ -1635,7 +2481,7 @@ impl InputController {
                 if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.active_tab.as_str().is_empty()) {
                     self.set_overlay(OverlayState::TextPrompt {
                         kind: PromptKind::RenameTab(s.active_tab.clone()),
-                        input: String::new(),
+                        input: TextInput::default(),
                     });
                 }
                 InputOutcome::Redraw
@@ -1644,9 +2490,16 @@ impl InputController {
                 if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.active_tab.as_str().is_empty()) {
                     self.set_overlay(OverlayState::TextPrompt {
                         kind: PromptKind::SaveFavorite(s.active_tab.clone()),
-                        input: String::new(),
+                        input: TextInput::default(),
                     });
                 }
+                InputOutcome::Redraw
+            }
+            OverlayTrigger::KeyBindings => {
+                self.set_overlay(OverlayState::KeyBindings {
+                    query: TextInput::default(),
+                    selected: 0,
+                });
                 InputOutcome::Redraw
             }
         }
@@ -1671,6 +2524,12 @@ impl InputController {
         now: Instant,
     ) -> InputOutcome {
         if self.overlay.is_open() {
+            if matches!(self.overlay, OverlayState::Scrollback(_)) {
+                return self.handle_scrollback_mouse(ev, snap, hits, grids, now);
+            }
+            if matches!(self.overlay, OverlayState::ScrollbackSearch { .. }) {
+                return self.handle_scrollback_search_mouse(ev, snap, hits, grids, now);
+            }
             if matches!(self.overlay, OverlayState::Settings { .. }) {
                 if let MouseEventKind::Down(MouseButton::Left) = ev.kind {
                     if hits
@@ -1718,7 +2577,7 @@ impl InputController {
                         .is_some_and(|r| r.contains(ev.column, ev.row))
                     {
                         self.set_overlay(OverlayState::ArchiveDrawer {
-                            query: String::new(),
+                            query: TextInput::default(),
                             selected: 0,
                         });
                         return InputOutcome::Redraw;
@@ -1728,7 +2587,7 @@ impl InputController {
                         .is_some_and(|r| r.contains(ev.column, ev.row))
                     {
                         self.set_overlay(OverlayState::QuickSwitcher {
-                            query: String::new(),
+                            query: TextInput::default(),
                             selected: 0,
                             cmd_hold_cycling: false,
                         });
@@ -1788,64 +2647,7 @@ impl InputController {
                 }
 
                 // Otherwise focus split & start text selection (1x char, 2x word, 3x line).
-                if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row))
-                {
-                    let lx = ev.column - split.rect.x;
-                    let ly = ev.row - split.rect.y;
-                    let count = match self.mouse.last_click.as_ref() {
-                        Some(prev)
-                            if prev.split_id == split.id
-                                && prev.row == ly
-                                && prev.col.abs_diff(lx) <= 1
-                                && now.saturating_duration_since(prev.at)
-                                    <= MULTI_CLICK_WINDOW =>
-                        {
-                            (prev.count % 3) + 1
-                        }
-                        _ => 1,
-                    };
-                    self.mouse.last_click = Some(LastClick {
-                        at: now,
-                        split_id: split.id.clone(),
-                        col: lx,
-                        row: ly,
-                        count,
-                    });
-
-                    let grid = grids.get(&split.id);
-                    let (mode, anchor_start, anchor_end) = match count {
-                        2 => {
-                            let (ws, we) = word_bounds_at(grid, split.rect, lx, ly);
-                            (SelectionMode::Word, (ws, ly), (we, ly))
-                        }
-                        3 => {
-                            let (ls, le) = line_bounds_at(grid, split.rect);
-                            (SelectionMode::Line, (ls, ly), (le, ly))
-                        }
-                        _ => (SelectionMode::Char, (lx, ly), (lx, ly)),
-                    };
-
-                    self.mouse.selecting = Some(TextSelection {
-                        split_id: split.id.clone(),
-                        rect: split.rect,
-                        mode,
-                        anchor_start,
-                        anchor_end,
-                        start: anchor_start,
-                        end: anchor_end,
-                        active_drag: true,
-                    });
-
-                    if !split.focused {
-                        return InputOutcome::Send(ClientMsg::Action(CommandAction::FocusSplit(
-                            split.id.clone(),
-                        )));
-                    }
-                    if mode != SelectionMode::Char {
-                        return InputOutcome::Redraw;
-                    }
-                }
-                InputOutcome::None
+                self.start_split_selection(ev, s, grids, now, true)
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some(ref border) = self.mouse.dragging_border {
@@ -1899,49 +2701,7 @@ impl InputController {
                     return InputOutcome::None;
                 }
 
-                if let Some(ref mut sel) = self.mouse.selecting {
-                    if !sel.active_drag {
-                        return InputOutcome::None;
-                    }
-                    let lc = ev
-                        .column
-                        .clamp(sel.rect.x, sel.rect.right().saturating_sub(1))
-                        - sel.rect.x;
-                    let lr = ev
-                        .row
-                        .clamp(sel.rect.y, sel.rect.bottom().saturating_sub(1))
-                        - sel.rect.y;
-                    let grid = grids.get(&sel.split_id);
-                    match sel.mode {
-                        SelectionMode::Char => {
-                            sel.start = sel.anchor_start;
-                            sel.end = (lc, lr);
-                        }
-                        SelectionMode::Word => {
-                            let (ws, we) = word_bounds_at(grid, sel.rect, lc, lr);
-                            if (lr, lc) < (sel.anchor_start.1, sel.anchor_start.0) {
-                                sel.start = (ws, lr);
-                                sel.end = sel.anchor_end;
-                            } else if (lr, lc) > (sel.anchor_end.1, sel.anchor_end.0) {
-                                sel.start = sel.anchor_start;
-                                sel.end = (we, lr);
-                            } else {
-                                sel.start = sel.anchor_start;
-                                sel.end = sel.anchor_end;
-                            }
-                        }
-                        SelectionMode::Line => {
-                            let (ls, le) = line_bounds_at(grid, sel.rect);
-                            let min_r = sel.anchor_start.1.min(lr);
-                            let max_r = sel.anchor_start.1.max(lr);
-                            sel.start = (ls, min_r);
-                            sel.end = (le, max_r);
-                        }
-                    }
-                    return InputOutcome::Redraw;
-                }
-
-                InputOutcome::None
+                self.drag_split_selection(ev, grids, now)
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 if self.mouse.dragging_border.take().is_some() {
@@ -1968,22 +2728,8 @@ impl InputController {
                     };
                 }
 
-                if let Some(ref mut sel) = self.mouse.selecting {
-                    if sel.active_drag {
-                        sel.active_drag = false;
-                        if sel.mode != SelectionMode::Char || sel.start != sel.end {
-                            let ((sc, sr), (ec, er)) = normalized_bounds(sel.start, sel.end);
-                            return InputOutcome::SendMany(vec![ClientMsg::CopySelection {
-                                split_id: sel.split_id.clone(),
-                                start_col: sc,
-                                start_row: sr,
-                                end_col: ec,
-                                end_row: er,
-                            }]);
-                        }
-                    }
-                    self.mouse.selecting = None;
-                    return InputOutcome::Redraw;
+                if let Some(outcome) = self.finish_split_selection() {
+                    return outcome;
                 }
 
                 if let Some((sid, rect, mode)) = self.mouse.mouse_capture.take() {
@@ -2157,6 +2903,461 @@ impl InputController {
             _ => InputOutcome::None,
         }
     }
+
+    fn start_split_selection(
+        &mut self,
+        ev: MouseEvent,
+        s: &UiSnapshot,
+        grids: &HashMap<SplitId, SplitGrid>,
+        now: Instant,
+        focus_unfocused: bool,
+    ) -> InputOutcome {
+        if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row)) {
+            let lx = ev.column - split.rect.x;
+            let ly = ev.row - split.rect.y;
+            let count = match self.mouse.last_click.as_ref() {
+                Some(prev)
+                    if prev.split_id == split.id
+                        && prev.row == ly
+                        && prev.col.abs_diff(lx) <= 1
+                        && now.saturating_duration_since(prev.at) <= MULTI_CLICK_WINDOW =>
+                {
+                    (prev.count % 3) + 1
+                }
+                _ => 1,
+            };
+            self.mouse.last_click = Some(LastClick {
+                at: now,
+                split_id: split.id.clone(),
+                col: lx,
+                row: ly,
+                count,
+            });
+
+            let grid = grids.get(&split.id);
+            let anchor_line = grid_line_for_viewport_row(grid, ly);
+            let (mode, anchor_start, anchor_end) = match count {
+                2 => {
+                    let (ws, we) = word_bounds_at(grid, split.rect, lx, ly);
+                    (SelectionMode::Word, (ws, anchor_line), (we, anchor_line))
+                }
+                3 => {
+                    let (ls, le) = line_bounds_at(grid, split.rect);
+                    (SelectionMode::Line, (ls, anchor_line), (le, anchor_line))
+                }
+                _ => (SelectionMode::Char, (lx, anchor_line), (lx, anchor_line)),
+            };
+
+            self.mouse.selecting = Some(TextSelection {
+                split_id: split.id.clone(),
+                rect: split.rect,
+                mode,
+                anchor_start,
+                anchor_end,
+                start: anchor_start,
+                end: anchor_end,
+                active_drag: true,
+                last_local_col: lx,
+                last_local_row: ly,
+                left_top_row: ly > 0,
+                left_bottom_row: ly < split.rect.height.saturating_sub(1),
+                edge_scrolled: false,
+                edge_scroll: None,
+                last_history_size: grid.map(|g| g.history_size),
+            });
+
+            if focus_unfocused && !split.focused {
+                return InputOutcome::Send(ClientMsg::Action(CommandAction::FocusSplit(
+                    split.id.clone(),
+                )));
+            }
+            if mode != SelectionMode::Char {
+                return InputOutcome::Redraw;
+            }
+        }
+        InputOutcome::None
+    }
+
+    fn drag_split_selection(
+        &mut self,
+        ev: MouseEvent,
+        grids: &HashMap<SplitId, SplitGrid>,
+        now: Instant,
+    ) -> InputOutcome {
+        let mut scroll_cmd: Option<(SplitId, i32)> = None;
+        let updated = if let Some(ref mut sel) = self.mouse.selecting {
+            if !sel.active_drag {
+                false
+            } else {
+                let lc = ev
+                    .column
+                    .clamp(sel.rect.x, sel.rect.right().saturating_sub(1))
+                    - sel.rect.x;
+                let lr = ev
+                    .row
+                    .clamp(sel.rect.y, sel.rect.bottom().saturating_sub(1))
+                    - sel.rect.y;
+                sel.last_local_col = lc;
+                sel.last_local_row = lr;
+                if ev.row > sel.rect.y {
+                    sel.left_top_row = true;
+                }
+                if ev.row < sel.rect.bottom().saturating_sub(1) {
+                    sel.left_bottom_row = true;
+                }
+
+                let grid = grids.get(&sel.split_id);
+                update_selection_endpoints(sel, lc, lr, grid);
+
+                if let Some((delta, immediate)) = desired_edge_scroll(sel, ev.row) {
+                    if can_scroll_grid(grid, delta) {
+                        match sel.edge_scroll {
+                            Some(ref mut existing) if existing.delta.signum() == delta.signum() => {
+                                existing.delta = delta;
+                                if immediate && !sel.edge_scrolled {
+                                    existing.next_tick = existing.next_tick.min(now);
+                                }
+                            }
+                            _ => {
+                                sel.edge_scroll = Some(EdgeScrollState {
+                                    delta,
+                                    next_tick: if immediate {
+                                        now
+                                    } else {
+                                        now + EDGE_SCROLL_EDGE_ROW_DELAY
+                                    },
+                                });
+                            }
+                        }
+                    } else {
+                        sel.edge_scroll = None;
+                    }
+                } else {
+                    sel.edge_scroll = None;
+                }
+
+                if let Some(ref mut es) = sel.edge_scroll {
+                    if es.next_tick <= now {
+                        es.next_tick = now + EDGE_SCROLL_INTERVAL;
+                        sel.edge_scrolled = true;
+                        scroll_cmd = Some((sel.split_id.clone(), es.delta));
+                    }
+                }
+                true
+            }
+        } else {
+            false
+        };
+
+        if let Some((split_id, delta)) = scroll_cmd {
+            return InputOutcome::Send(self.build_drag_scroll_msg(&split_id, delta));
+        }
+        if updated {
+            InputOutcome::Redraw
+        } else {
+            InputOutcome::None
+        }
+    }
+
+    fn finish_split_selection(&mut self) -> Option<InputOutcome> {
+        let sel = self.mouse.selecting.as_mut()?;
+        if sel.active_drag {
+            sel.active_drag = false;
+            sel.edge_scroll = None;
+            if sel.mode != SelectionMode::Char || sel.start != sel.end {
+                let ((sc, sr), (ec, er)) = normalized_bounds(sel.start, sel.end);
+                return Some(InputOutcome::SendMany(vec![ClientMsg::CopySelection {
+                    split_id: sel.split_id.clone(),
+                    start_col: sc,
+                    start_row: sr,
+                    end_col: ec,
+                    end_row: er,
+                }]));
+            }
+        }
+        self.mouse.selecting = None;
+        Some(InputOutcome::Redraw)
+    }
+
+    fn build_drag_scroll_msg(&self, split_id: &SplitId, delta: i32) -> ClientMsg {
+        if matches!(self.overlay, OverlayState::Scrollback(_)) {
+            ClientMsg::Scrollback {
+                split_id: split_id.clone(),
+                action: ScrollbackAction::ScrollViewportLines(delta),
+            }
+        } else {
+            ClientMsg::ScrollViewport {
+                split_id: split_id.clone(),
+                delta,
+            }
+        }
+    }
+
+    pub fn next_drag_scroll_at(&self) -> Option<Instant> {
+        self.mouse
+            .selecting
+            .as_ref()
+            .filter(|s| s.active_drag)
+            .and_then(|s| s.edge_scroll.map(|e| e.next_tick))
+    }
+
+    pub fn poll_drag_scroll(&mut self, grids: &HashMap<SplitId, SplitGrid>) -> InputOutcome {
+        self.poll_drag_scroll_at(grids, Instant::now())
+    }
+
+    pub fn poll_drag_scroll_at(
+        &mut self,
+        grids: &HashMap<SplitId, SplitGrid>,
+        now: Instant,
+    ) -> InputOutcome {
+        let mut scroll_cmd: Option<(SplitId, i32)> = None;
+        if let Some(ref mut sel) = self.mouse.selecting {
+            if !sel.active_drag {
+                sel.edge_scroll = None;
+                return InputOutcome::None;
+            }
+            if let Some(es) = sel.edge_scroll {
+                if es.next_tick <= now {
+                    let grid = grids.get(&sel.split_id);
+                    if can_scroll_grid(grid, es.delta) {
+                        sel.edge_scroll = Some(EdgeScrollState {
+                            delta: es.delta,
+                            next_tick: now + EDGE_SCROLL_INTERVAL,
+                        });
+                        sel.edge_scrolled = true;
+                        scroll_cmd = Some((sel.split_id.clone(), es.delta));
+                    } else {
+                        sel.edge_scroll = None;
+                    }
+                }
+            }
+        }
+        if let Some((split_id, delta)) = scroll_cmd {
+            return InputOutcome::Send(self.build_drag_scroll_msg(&split_id, delta));
+        }
+        InputOutcome::None
+    }
+
+    pub fn on_grid_damage(&mut self, split_id: &SplitId, grid: Option<&SplitGrid>) {
+        let Some(ref mut sel) = self.mouse.selecting else {
+            return;
+        };
+        if &sel.split_id != split_id {
+            return;
+        }
+        if let Some(g) = grid {
+            if let Some(prev_hist) = sel.last_history_size {
+                if g.history_size > prev_hist {
+                    let delta = (g.history_size - prev_hist).min(i32::MAX as u32) as i32;
+                    sel.anchor_start.1 -= delta;
+                    sel.anchor_end.1 -= delta;
+                    sel.start.1 -= delta;
+                    sel.end.1 -= delta;
+                }
+            }
+            sel.last_history_size = Some(g.history_size);
+        }
+        if sel.active_drag {
+            update_selection_endpoints(sel, sel.last_local_col, sel.last_local_row, grid);
+            if sel
+                .edge_scroll
+                .is_some_and(|es| !can_scroll_grid(grid, es.delta))
+            {
+                sel.edge_scroll = None;
+            }
+        }
+    }
+
+    pub fn stop_drag_scroll(&mut self) {
+        if let Some(ref mut sel) = self.mouse.selecting {
+            sel.edge_scroll = None;
+        }
+    }
+
+    fn handle_scrollback_search_mouse(
+        &mut self,
+        ev: MouseEvent,
+        snap: Option<&UiSnapshot>,
+        hits: &HitRegions,
+        grids: &HashMap<SplitId, SplitGrid>,
+        now: Instant,
+    ) -> InputOutcome {
+        let Some(s) = snap else {
+            return InputOutcome::None;
+        };
+        if hits
+            .search_pill_rect
+            .is_some_and(|r| r.contains(ev.column, ev.row))
+            && matches!(ev.kind, MouseEventKind::Down(_))
+        {
+            return InputOutcome::None;
+        }
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if hits.tab_bar_rect.contains(ev.column, ev.row) {
+                    self.mouse.clear();
+                    for (tid, rect) in &hits.tab_rects {
+                        if rect.contains(ev.column, ev.row) {
+                            self.overlay = OverlayState::None;
+                            return InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(
+                                tid.clone(),
+                            )));
+                        }
+                    }
+                    return InputOutcome::None;
+                }
+                self.start_split_selection(ev, s, grids, now, true)
+            }
+            MouseEventKind::Drag(MouseButton::Left) => self.drag_split_selection(ev, grids, now),
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.finish_split_selection().unwrap_or(InputOutcome::None)
+            }
+            MouseEventKind::ScrollUp => {
+                if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row)) {
+                    return InputOutcome::Send(ClientMsg::ScrollViewport {
+                        split_id: split.id.clone(),
+                        delta: 3,
+                    });
+                }
+                InputOutcome::None
+            }
+            MouseEventKind::ScrollDown => {
+                if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row)) {
+                    return InputOutcome::Send(ClientMsg::ScrollViewport {
+                        split_id: split.id.clone(),
+                        delta: -3,
+                    });
+                }
+                InputOutcome::None
+            }
+            _ => InputOutcome::None,
+        }
+    }
+
+    fn handle_scrollback_mouse(
+        &mut self,
+        ev: MouseEvent,
+        snap: Option<&UiSnapshot>,
+        hits: &HitRegions,
+        grids: &HashMap<SplitId, SplitGrid>,
+        now: Instant,
+    ) -> InputOutcome {
+        let Some(s) = snap else {
+            return InputOutcome::None;
+        };
+        let sb_split_id = match &self.overlay {
+            OverlayState::Scrollback(sb) => sb.split_id.clone(),
+            _ => return InputOutcome::None,
+        };
+        if hits
+            .search_pill_rect
+            .is_some_and(|r| r.contains(ev.column, ev.row))
+            && matches!(ev.kind, MouseEventKind::Down(_))
+        {
+            return InputOutcome::None;
+        }
+        match ev.kind {
+            MouseEventKind::ScrollUp => {
+                if s.splits
+                    .iter()
+                    .find(|sp| sp.id == sb_split_id)
+                    .is_some_and(|sp| sp.rect.contains(ev.column, ev.row))
+                {
+                    return InputOutcome::Send(ClientMsg::Scrollback {
+                        split_id: sb_split_id,
+                        action: ScrollbackAction::ScrollViewportLines(3),
+                    });
+                }
+                InputOutcome::None
+            }
+            MouseEventKind::ScrollDown => {
+                if s.splits
+                    .iter()
+                    .find(|sp| sp.id == sb_split_id)
+                    .is_some_and(|sp| sp.rect.contains(ev.column, ev.row))
+                {
+                    return InputOutcome::Send(ClientMsg::Scrollback {
+                        split_id: sb_split_id,
+                        action: ScrollbackAction::ScrollViewportLines(-3),
+                    });
+                }
+                InputOutcome::None
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if hits.tab_bar_rect.contains(ev.column, ev.row) {
+                    self.mouse.clear();
+                    for (tid, rect) in &hits.tab_rects {
+                        if rect.contains(ev.column, ev.row) {
+                            self.overlay = OverlayState::None;
+                            return InputOutcome::SendMany(vec![
+                                ClientMsg::Scrollback {
+                                    split_id: sb_split_id,
+                                    action: ScrollbackAction::Exit,
+                                },
+                                ClientMsg::Action(CommandAction::FocusTab(tid.clone())),
+                            ]);
+                        }
+                    }
+                    return InputOutcome::None;
+                }
+                if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row)) {
+                    if split.id == sb_split_id {
+                        let _ = self.start_split_selection(ev, s, grids, now, false);
+                        let col = ev.column - split.rect.x;
+                        let row = ev.row - split.rect.y;
+                        return InputOutcome::Send(ClientMsg::Scrollback {
+                            split_id: sb_split_id,
+                            action: ScrollbackAction::GotoViewportPos { col, row },
+                        });
+                    }
+                    self.mouse.clear();
+                    self.overlay = OverlayState::None;
+                    return InputOutcome::SendMany(vec![
+                        ClientMsg::Scrollback {
+                            split_id: sb_split_id,
+                            action: ScrollbackAction::Exit,
+                        },
+                        ClientMsg::Action(CommandAction::FocusSplit(split.id.clone())),
+                    ]);
+                }
+                InputOutcome::None
+            }
+            MouseEventKind::Drag(MouseButton::Left) => self.drag_split_selection(ev, grids, now),
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.finish_split_selection().unwrap_or(InputOutcome::None)
+            }
+            _ => InputOutcome::None,
+        }
+    }
+}
+
+fn take_count(buf: &mut String) -> u32 {
+    if buf.is_empty() {
+        1
+    } else {
+        let val = buf.parse::<u32>().unwrap_or(1).clamp(1, 10_000);
+        buf.clear();
+        val
+    }
+}
+
+fn take_explicit_count(buf: &mut String) -> Option<u32> {
+    if buf.is_empty() {
+        None
+    } else {
+        let val = buf.parse::<u32>().unwrap_or(1).clamp(1, 100_000);
+        buf.clear();
+        Some(val)
+    }
+}
+
+fn reverse_find_kind(kind: CharFindKind) -> CharFindKind {
+    match kind {
+        CharFindKind::Forward => CharFindKind::Backward,
+        CharFindKind::Backward => CharFindKind::Forward,
+        CharFindKind::TillForward => CharFindKind::TillBackward,
+        CharFindKind::TillBackward => CharFindKind::TillForward,
+    }
 }
 
 fn focus_relative_tab(snap: Option<&UiSnapshot>, delta: isize) -> InputOutcome {
@@ -2189,16 +3390,41 @@ fn focus_relative_window(snap: Option<&UiSnapshot>, delta: isize) -> InputOutcom
     )))
 }
 
-fn is_super_modifier(code: KeyCode) -> bool {
-    matches!(
-        code,
-        KeyCode::Modifier(
+fn effective_key_modifiers(ev: &KeyEvent) -> KeyModifiers {
+    let mut mods = ev.modifiers;
+    if let KeyCode::Char(c) = ev.code {
+        if c.is_ascii_uppercase()
+            && mods.intersects(
+                KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META,
+            )
+        {
+            mods |= KeyModifiers::SHIFT;
+        }
+    }
+    mods
+}
+
+fn matches_cycle_modifier_key(code: KeyCode, cycle_mods: KeyModifiers) -> bool {
+    let KeyCode::Modifier(m) = code else {
+        return false;
+    };
+    (cycle_mods.contains(KeyModifiers::SUPER)
+        && matches!(
+            m,
             ModifierKeyCode::LeftSuper
                 | ModifierKeyCode::RightSuper
                 | ModifierKeyCode::LeftMeta
                 | ModifierKeyCode::RightMeta
-        )
-    )
+                | ModifierKeyCode::LeftHyper
+                | ModifierKeyCode::RightHyper
+        ))
+        || (cycle_mods.contains(KeyModifiers::ALT)
+            && matches!(m, ModifierKeyCode::LeftAlt | ModifierKeyCode::RightAlt))
+        || (cycle_mods.contains(KeyModifiers::CONTROL)
+            && matches!(
+                m,
+                ModifierKeyCode::LeftControl | ModifierKeyCode::RightControl
+            ))
 }
 
 fn typed_char(c: char, modifiers: KeyModifiers) -> char {
@@ -2294,7 +3520,80 @@ fn line_bounds_at(grid: Option<&SplitGrid>, rect: Rect) -> (u16, u16) {
     (0, max_col)
 }
 
-fn normalized_bounds(a: (u16, u16), b: (u16, u16)) -> ((u16, u16), (u16, u16)) {
+fn grid_line_for_viewport_row(grid: Option<&SplitGrid>, local_row: u16) -> i32 {
+    let disp = grid
+        .map(|g| g.display_offset.min(i32::MAX as u32) as i32)
+        .unwrap_or(0);
+    local_row as i32 - disp
+}
+
+fn can_scroll_grid(grid: Option<&SplitGrid>, delta: i32) -> bool {
+    if delta > 0 {
+        grid.is_some_and(|g| g.display_offset < g.history_size)
+    } else if delta < 0 {
+        grid.is_some_and(|g| g.display_offset > 0)
+    } else {
+        false
+    }
+}
+
+fn desired_edge_scroll(sel: &TextSelection, ev_row: u16) -> Option<(i32, bool)> {
+    if ev_row < sel.rect.y {
+        let overshoot = (sel.rect.y - ev_row) as i32;
+        return Some((overshoot.clamp(1, 3), true));
+    }
+    if sel.rect.height > 1 && ev_row == sel.rect.y && (sel.left_top_row || sel.edge_scrolled) {
+        return Some((1, false));
+    }
+    if ev_row >= sel.rect.bottom() {
+        let overshoot = (ev_row - sel.rect.bottom() + 1) as i32;
+        return Some((-overshoot.clamp(1, 3), true));
+    }
+    if sel.rect.height > 1
+        && ev_row == sel.rect.bottom().saturating_sub(1)
+        && (sel.left_bottom_row || sel.edge_scrolled)
+    {
+        return Some((-1, false));
+    }
+    None
+}
+
+fn update_selection_endpoints(
+    sel: &mut TextSelection,
+    lc: u16,
+    lr: u16,
+    grid: Option<&SplitGrid>,
+) {
+    let line = grid_line_for_viewport_row(grid, lr);
+    match sel.mode {
+        SelectionMode::Char => {
+            sel.start = sel.anchor_start;
+            sel.end = (lc, line);
+        }
+        SelectionMode::Word => {
+            let (ws, we) = word_bounds_at(grid, sel.rect, lc, lr);
+            if (line, lc) < (sel.anchor_start.1, sel.anchor_start.0) {
+                sel.start = (ws, line);
+                sel.end = sel.anchor_end;
+            } else if (line, lc) > (sel.anchor_end.1, sel.anchor_end.0) {
+                sel.start = sel.anchor_start;
+                sel.end = (we, line);
+            } else {
+                sel.start = sel.anchor_start;
+                sel.end = sel.anchor_end;
+            }
+        }
+        SelectionMode::Line => {
+            let (ls, le) = line_bounds_at(grid, sel.rect);
+            let min_r = sel.anchor_start.1.min(line);
+            let max_r = sel.anchor_start.1.max(line);
+            sel.start = (ls, min_r);
+            sel.end = (le, max_r);
+        }
+    }
+}
+
+fn normalized_bounds(a: (u16, i32), b: (u16, i32)) -> ((u16, i32), (u16, i32)) {
     if (a.1, a.0) <= (b.1, b.0) {
         (a, b)
     } else {
@@ -2365,6 +3664,7 @@ pub fn encode_key_event(key: KeyEvent) -> Option<Vec<u8>> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let super_key = key.modifiers.contains(KeyModifiers::SUPER);
     let mod_mask = (if shift { 1u8 } else { 0 })
         + (if alt { 2u8 } else { 0 })
         + (if ctrl { 4u8 } else { 0 });
@@ -2403,11 +3703,16 @@ pub fn encode_key_event(key: KeyEvent) -> Option<Vec<u8>> {
                     }
                 }
             } else {
+                let emitted = if shift && c.is_ascii_lowercase() {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                };
                 if alt {
                     out.push(0x1b);
                 }
                 let mut buf = [0u8; 4];
-                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                out.extend_from_slice(emitted.encode_utf8(&mut buf).as_bytes());
             }
         }
         KeyCode::Null => {
@@ -2435,24 +3740,64 @@ pub fn encode_key_event(key: KeyEvent) -> Option<Vec<u8>> {
         }
         KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
         KeyCode::Backspace => {
-            if alt {
-                out.push(0x1b);
-            }
-            if ctrl {
-                out.push(0x08);
+            if super_key && !ctrl && !alt {
+                out.push(0x15);
             } else {
-                out.push(0x7f);
+                if alt {
+                    out.push(0x1b);
+                }
+                if ctrl {
+                    out.push(0x08);
+                } else {
+                    out.push(0x7f);
+                }
             }
         }
         KeyCode::Esc => out.push(0x1b),
-        KeyCode::Up => out.extend_from_slice(csi_letter(b'A', mod_mask).as_bytes()),
-        KeyCode::Down => out.extend_from_slice(csi_letter(b'B', mod_mask).as_bytes()),
-        KeyCode::Right => out.extend_from_slice(csi_letter(b'C', mod_mask).as_bytes()),
-        KeyCode::Left => out.extend_from_slice(csi_letter(b'D', mod_mask).as_bytes()),
+        KeyCode::Up => {
+            if super_key && !ctrl && !alt && !shift {
+                out.extend_from_slice(b"\x1b[1;9A");
+            } else {
+                out.extend_from_slice(csi_letter(b'A', mod_mask).as_bytes());
+            }
+        }
+        KeyCode::Down => {
+            if super_key && !ctrl && !alt && !shift {
+                out.extend_from_slice(b"\x1b[1;9B");
+            } else {
+                out.extend_from_slice(csi_letter(b'B', mod_mask).as_bytes());
+            }
+        }
+        KeyCode::Right => {
+            if super_key && !ctrl && !alt && !shift {
+                out.push(0x05);
+            } else if alt && !ctrl && !super_key && !shift {
+                out.extend_from_slice(b"\x1bf");
+            } else {
+                out.extend_from_slice(csi_letter(b'C', mod_mask).as_bytes());
+            }
+        }
+        KeyCode::Left => {
+            if super_key && !ctrl && !alt && !shift {
+                out.push(0x01);
+            } else if alt && !ctrl && !super_key && !shift {
+                out.extend_from_slice(b"\x1bb");
+            } else {
+                out.extend_from_slice(csi_letter(b'D', mod_mask).as_bytes());
+            }
+        }
         KeyCode::Home => out.extend_from_slice(csi_letter(b'H', mod_mask).as_bytes()),
         KeyCode::End => out.extend_from_slice(csi_letter(b'F', mod_mask).as_bytes()),
         KeyCode::Insert => out.extend_from_slice(csi_tilde(2, mod_mask).as_bytes()),
-        KeyCode::Delete => out.extend_from_slice(csi_tilde(3, mod_mask).as_bytes()),
+        KeyCode::Delete => {
+            if super_key && !ctrl && !alt && !shift {
+                out.push(0x0b);
+            } else if alt && !ctrl && !super_key && !shift {
+                out.extend_from_slice(b"\x1bd");
+            } else {
+                out.extend_from_slice(csi_tilde(3, mod_mask).as_bytes());
+            }
+        }
         KeyCode::PageUp => out.extend_from_slice(csi_tilde(5, mod_mask).as_bytes()),
         KeyCode::PageDown => out.extend_from_slice(csi_tilde(6, mod_mask).as_bytes()),
         KeyCode::F(n) => {
@@ -2644,13 +3989,42 @@ mod tests {
             InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t3")
         ));
 
-        // Ctrl+Space [ wraps from t1 to t3
+        // Ctrl+Space [ enters scrollback mode at current viewport
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        let enter_sb = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE),
+            Some(&snap),
+        );
+        assert!(matches!(
+            enter_sb,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::Enter {
+                    scroll_page_up: false
+                },
+                ..
+            })
+        ));
+        assert!(matches!(ctrl.overlay, OverlayState::Scrollback(_)));
+        let exit_sb = ctrl.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            exit_sb,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::Exit,
+                ..
+            })
+        ));
+        assert!(!ctrl.overlay.is_open());
+
+        // Ctrl+Space { wraps from t1 to t3
         ctrl.handle_key(
             KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
             Some(&snap),
         );
         let prev = ctrl.handle_key(
-            KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('{'), KeyModifiers::NONE),
             Some(&snap),
         );
         assert!(matches!(
@@ -2658,7 +4032,20 @@ mod tests {
             InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t3")
         ));
 
-        // Ctrl+Space ] advances from t1 to t2
+        // Ctrl+Space } and Ctrl+Space ] advance from t1 to t2
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        let next_brace = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('}'), KeyModifiers::NONE),
+            Some(&snap),
+        );
+        assert!(matches!(
+            next_brace,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
+        ));
+
         ctrl.handle_key(
             KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
             Some(&snap),
@@ -2785,7 +4172,7 @@ mod tests {
 
         let mut ctrl = InputController {
             overlay: OverlayState::ArchiveDrawer {
-                query: String::new(),
+                query: TextInput::default(),
                 selected: 5, // OOB should be clamped cleanly
             },
             ..Default::default()
@@ -2796,7 +4183,7 @@ mod tests {
         assert!(matches!(out_d, InputOutcome::Redraw));
         assert!(matches!(
             ctrl.overlay,
-            OverlayState::ArchiveDrawer { ref query, .. } if query == "d"
+            OverlayState::ArchiveDrawer { ref query, .. } if query.as_str() == "d"
         ));
 
         // Ctrl+D deletes the selected archived tab
@@ -2831,7 +4218,7 @@ mod tests {
 
         let mut ctrl = InputController {
             overlay: OverlayState::QuickSwitcher {
-                query: String::new(),
+                query: TextInput::default(),
                 selected: 10, // OOB after snapshot shrink
                 cmd_hold_cycling: false,
             },
@@ -2858,7 +4245,7 @@ mod tests {
         assert!(matches!(out_paste, InputOutcome::Redraw));
         assert!(matches!(
             ctrl.overlay,
-            OverlayState::TextPrompt { ref input, .. } if input.contains("my-fav")
+            OverlayState::TextPrompt { ref input, .. } if input.as_str().contains("my-fav")
         ));
     }
 
@@ -3085,7 +4472,7 @@ mod tests {
             OverlayState::TextPrompt {
                 kind: PromptKind::RenameWindow { ref current_name, .. },
                 ref input,
-            } if current_name == "main" && input == "main"
+            } if current_name == "main" && input.as_str() == "main"
         ));
         ctrl.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), Some(&snap));
         let rename_out = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
@@ -3637,7 +5024,7 @@ mod tests {
 
         // 5. SshPicker launches SSH host
         ctrl.overlay = OverlayState::SshPicker {
-            query: String::new(),
+            query: TextInput::default(),
             selected: 0,
         };
         let ssh_out = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
@@ -3649,7 +5036,7 @@ mod tests {
 
         // 6. FavoriteManager Ctrl+R -> RenameFavorite, Del -> DeleteFavorite
         ctrl.overlay = OverlayState::FavoriteManager {
-            query: String::new(),
+            query: TextInput::default(),
             selected: 0,
         };
         ctrl.handle_key(
@@ -3673,7 +5060,7 @@ mod tests {
             })) if favorite_id == &FavoriteId::from("f1") && new_name == "api2"
         ));
         ctrl.overlay = OverlayState::FavoriteManager {
-            query: String::new(),
+            query: TextInput::default(),
             selected: 0,
         };
         let fav_del = ctrl.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE), Some(&snap));
@@ -3780,5 +5167,1046 @@ mod tests {
             })) if tab_id == &TabId::from("t1")
         ));
         assert!(ctrl.mouse.tab_drag_overlay().is_none());
+    }
+
+    fn snap_with_tab() -> UiSnapshot {
+        use termul_proto::TabSummary;
+        let mut snap = sample_snapshot();
+        snap.tabs.push(TabSummary {
+            id: TabId::from("t1"),
+            title: "shell".into(),
+            pinned: false,
+            is_favorite: false,
+            split_count: 1,
+            is_active: true,
+            preview: None,
+        });
+        snap
+    }
+
+    #[test]
+    fn scrollback_mode_entry_navigation_find_search_selection_and_mouse() {
+        let mut snap = snap_with_tab();
+        let mut ctrl = InputController::default();
+
+        // 1. Prefix + PageUp enters scrollback mode and scrolls up 1 page
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        let out_pgup = ctrl.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            out_pgup,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::Enter { scroll_page_up: true },
+                ..
+            })
+        ));
+        assert!(matches!(ctrl.overlay, OverlayState::Scrollback(_)));
+
+        // 2. Count prefix + motions (`5j`, `12G`, `g`, `G`, `H/M/L`, `0/^/$`, `w/b/e/W/B/E`, `{/}/%`)
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE), Some(&snap));
+        let out_5j = ctrl.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            out_5j,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::Motion { motion: ScrollbackMotion::Down, count: 5 },
+                ..
+            })
+        ));
+
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), Some(&snap));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), Some(&snap));
+        let out_12g = ctrl.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT), Some(&snap));
+        assert!(matches!(
+            out_12g,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::GotoHistoryLine(12),
+                ..
+            })
+        ));
+
+        let out_top = ctrl.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            out_top,
+            InputOutcome::Send(ClientMsg::Scrollback { action: ScrollbackAction::GotoHistoryTop, .. })
+        ));
+        let out_bot = ctrl.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            out_bot,
+            InputOutcome::Send(ClientMsg::Scrollback { action: ScrollbackAction::GotoHistoryBottom, .. })
+        ));
+
+        for (code, mods, expected) in [
+            (KeyCode::Char('H'), KeyModifiers::SHIFT, ScrollbackMotion::ScreenTop),
+            (KeyCode::Char('M'), KeyModifiers::SHIFT, ScrollbackMotion::ScreenMiddle),
+            (KeyCode::Char('L'), KeyModifiers::SHIFT, ScrollbackMotion::ScreenBottom),
+            (KeyCode::Char('0'), KeyModifiers::NONE, ScrollbackMotion::LineStart),
+            (KeyCode::Char('^'), KeyModifiers::NONE, ScrollbackMotion::FirstNonBlank),
+            (KeyCode::Char('$'), KeyModifiers::NONE, ScrollbackMotion::LineEnd),
+            (KeyCode::Char('w'), KeyModifiers::NONE, ScrollbackMotion::WordForward),
+            (KeyCode::Char('b'), KeyModifiers::NONE, ScrollbackMotion::WordBackward),
+            (KeyCode::Char('e'), KeyModifiers::NONE, ScrollbackMotion::WordEnd),
+            (KeyCode::Char('W'), KeyModifiers::SHIFT, ScrollbackMotion::BigWordForward),
+            (KeyCode::Char('B'), KeyModifiers::SHIFT, ScrollbackMotion::BigWordBackward),
+            (KeyCode::Char('E'), KeyModifiers::SHIFT, ScrollbackMotion::BigWordEnd),
+            (KeyCode::Char('{'), KeyModifiers::NONE, ScrollbackMotion::ParagraphUp),
+            (KeyCode::Char('}'), KeyModifiers::NONE, ScrollbackMotion::ParagraphDown),
+            (KeyCode::Char('%'), KeyModifiers::NONE, ScrollbackMotion::MatchingBracket),
+        ] {
+            let out = ctrl.handle_key(KeyEvent::new(code, mods), Some(&snap));
+            assert!(
+                matches!(
+                    out,
+                    InputOutcome::Send(ClientMsg::Scrollback {
+                        action: ScrollbackAction::Motion { motion, count: 1 },
+                        ..
+                    }) if motion == expected
+                ),
+                "unexpected motion for {code:?}: {out:?}"
+            );
+        }
+
+        // Ctrl scrolling bindings
+        for (code, expected) in [
+            (KeyCode::Char('b'), ScrollbackAction::ScrollPages(1)),
+            (KeyCode::Char('f'), ScrollbackAction::ScrollPages(-1)),
+            (KeyCode::Char('u'), ScrollbackAction::ScrollHalfPages(1)),
+            (KeyCode::Char('d'), ScrollbackAction::ScrollHalfPages(-1)),
+            (KeyCode::Char('y'), ScrollbackAction::ScrollViewportLines(1)),
+            (KeyCode::Char('e'), ScrollbackAction::ScrollViewportLines(-1)),
+        ] {
+            let out = ctrl.handle_key(KeyEvent::new(code, KeyModifiers::CONTROL), Some(&snap));
+            assert!(
+                matches!(out, InputOutcome::Send(ClientMsg::Scrollback { action, .. }) if action == expected)
+            );
+        }
+
+        // 3. Char find (`2tx`, `;`, `,`)
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), Some(&snap));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE), Some(&snap));
+        let out_tx = ctrl.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            out_tx,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::FindChar { kind: CharFindKind::TillForward, ch: 'x', count: 2 },
+                ..
+            })
+        ));
+        let out_semi = ctrl.handle_key(KeyEvent::new(KeyCode::Char(';'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            out_semi,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::FindChar { kind: CharFindKind::TillForward, ch: 'x', count: 1 },
+                ..
+            })
+        ));
+        let out_comma = ctrl.handle_key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            out_comma,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::FindChar { kind: CharFindKind::TillBackward, ch: 'x', count: 1 },
+                ..
+            })
+        ));
+
+        // 4. Inline `?` backward search + `n`/`N` navigation
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE), Some(&snap));
+        let out_q = ctrl.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            out_q,
+            InputOutcome::Send(ClientMsg::SearchScrollback { ref query, .. }) if query == "e"
+        ));
+        let grid = SplitGrid::new(80, 23);
+        let hits = vec![
+            SearchHit { line_offset: -10, start_col: 2, end_col: 3, preview: "e".into() },
+            SearchHit { line_offset: -2, start_col: 4, end_col: 5, preview: "e".into() },
+        ];
+        let res_out = ctrl.handle_search_results(SplitId::from("s1"), hits, Some(&grid));
+        assert!(matches!(
+            res_out,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::GotoPoint { line_offset: -2, col: 4 },
+                ..
+            })
+        ));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        // In backward search, 'n' goes to previous match (-10), 'N' reverses back (-2)
+        let n_out = ctrl.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            n_out,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::GotoPoint { line_offset: -10, col: 2 },
+                ..
+            })
+        ));
+        let big_n_out = ctrl.handle_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT), Some(&snap));
+        assert!(matches!(
+            big_n_out,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::GotoPoint { line_offset: -2, col: 4 },
+                ..
+            })
+        ));
+
+        // 5. Tiered Esc (clears count -> clears selection -> exits) & visual selection + yank
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE), Some(&snap));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(ctrl.overlay, OverlayState::Scrollback(_)));
+
+        let out_v = ctrl.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            out_v,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::ToggleSelection(ScrollbackSelectionKind::Char),
+                ..
+            })
+        ));
+        let out_o = ctrl.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            out_o,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::SwapSelectionAnchor,
+                ..
+            })
+        ));
+        let out_esc_sel = ctrl.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            out_esc_sel,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::ClearSelection,
+                ..
+            })
+        ));
+        assert!(matches!(ctrl.overlay, OverlayState::Scrollback(_)));
+
+        // `yy` yanks line and exits
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), Some(&snap));
+        let out_yy = ctrl.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            out_yy,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::YankLine,
+                ..
+            })
+        ));
+        assert!(!ctrl.overlay.is_open());
+
+        // 6. Mouse wheel/click & sync_with_snapshot
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL), Some(&snap));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE), Some(&snap));
+        let hits_r = HitRegions::default();
+        let empty_grids = HashMap::new();
+        let wheel = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits_r,
+            &empty_grids,
+        );
+        assert!(matches!(
+            wheel,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::ScrollViewportLines(3),
+                ..
+            })
+        ));
+        let click = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits_r,
+            &empty_grids,
+        );
+        assert!(matches!(
+            click,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::GotoViewportPos { col: 5, row: 3 },
+                ..
+            })
+        ));
+
+        snap.focused_split = SplitId::from("s2");
+        let sync_msg = ctrl.sync_with_snapshot(&snap);
+        assert!(matches!(
+            sync_msg,
+            Some(ClientMsg::Scrollback {
+                action: ScrollbackAction::Exit,
+                ..
+            })
+        ));
+        assert!(!ctrl.overlay.is_open());
+    }
+
+    #[test]
+    fn scrollback_search_bottom_up_shift_enter_and_drag_select() {
+        let snap = snap_with_tab(); // single split s1 at (0, 1, 80, 23)
+        let mut ctrl = InputController::default();
+        let grid = make_text_grid(&["first foo line", "middle line", "last foo line"], 80, 23);
+        let mut grids = HashMap::new();
+        grids.insert(SplitId::from("s1"), grid);
+        let hits = HitRegions {
+            search_pill_rect: Some(Rect::new(40, 1, 38, 1)),
+            ..Default::default()
+        };
+
+        // 1. Cmd+F opens ScrollbackSearch
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        assert!(matches!(ctrl.overlay, OverlayState::ScrollbackSearch { .. }));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), Some(&snap));
+        let search_hits = vec![
+            SearchHit {
+                line_offset: -10,
+                start_col: 0,
+                end_col: 3,
+                preview: "foo".into(),
+            },
+            SearchHit {
+                line_offset: -5,
+                start_col: 0,
+                end_col: 3,
+                preview: "foo".into(),
+            },
+            SearchHit {
+                line_offset: 0,
+                start_col: 5,
+                end_col: 8,
+                preview: "foo".into(),
+            },
+        ];
+        ctrl.handle_search_results(SplitId::from("s1"), search_hits, grids.get(&SplitId::from("s1")));
+        // Default search starts at the bottom-most match (index 2, line_offset 0)
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::ScrollbackSearch { selected: 2, .. }
+        ));
+
+        // Enter searches upward (older match -> index 1, line_offset -5)
+        let up_enter =
+            ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            up_enter,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::ScrollToLine {
+                line_offset: -5,
+                ..
+            }))
+        ));
+
+        // Shift+Enter searches downward (prev/newer -> index 2, line_offset 0)
+        let shift_enter =
+            ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), Some(&snap));
+        assert!(matches!(
+            shift_enter,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::ScrollToLine {
+                line_offset: 0,
+                ..
+            }))
+        ));
+
+        // Up/Down match Enter / Shift+Enter direction
+        let up_key = ctrl.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            up_key,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::ScrollToLine {
+                line_offset: -5,
+                ..
+            }))
+        ));
+        let down_key =
+            ctrl.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            down_key,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::ScrollToLine {
+                line_offset: 0,
+                ..
+            }))
+        ));
+
+        // Clicking inside search_pill_rect does NOT start text selection
+        let pill_click = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 45,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+            &grids,
+        );
+        assert!(matches!(pill_click, InputOutcome::None));
+        assert!(ctrl.mouse.selecting.is_none());
+
+        // Dragging on split during ScrollbackSearch selects & copies while keeping search open!
+        ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 2,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+            &grids,
+        );
+        let drag_out = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 10,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+            &grids,
+        );
+        assert!(matches!(drag_out, InputOutcome::Redraw));
+        let sel_ov = ctrl.mouse.selection_overlay().expect("drag highlight active");
+        assert_eq!((sel_ov.start_col, sel_ov.start_row, sel_ov.end_col, sel_ov.end_row), (2, 1, 10, 1));
+        let copy_out = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 10,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+            &grids,
+        );
+        assert!(matches!(
+            copy_out,
+            InputOutcome::SendMany(ref msgs) if matches!(
+                msgs.as_slice(),
+                [ClientMsg::CopySelection { start_col: 2, start_row: 1, end_col: 10, end_row: 1, .. }]
+            )
+        ));
+        assert!(matches!(ctrl.overlay, OverlayState::ScrollbackSearch { .. }));
+
+        // 2. Scrollback mode: Cmd+F defaults to Backward (bottom-up), Shift+Enter steps prev while keeping input open, and drag selects
+        ctrl.overlay = OverlayState::Scrollback(Box::new(ScrollbackState::new(SplitId::from("s1"))));
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        if let OverlayState::Scrollback(ref sb) = ctrl.overlay {
+            assert!(sb.search_input_active);
+            assert_eq!(sb.search_dir, Some(ScrollbackSearchDir::Backward));
+        } else {
+            panic!("expected Scrollback");
+        }
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), Some(&snap));
+        let sb_hits = vec![
+            SearchHit {
+                line_offset: -10,
+                start_col: 1,
+                end_col: 4,
+                preview: "foo".into(),
+            },
+            SearchHit {
+                line_offset: -2,
+                start_col: 2,
+                end_col: 5,
+                preview: "foo".into(),
+            },
+        ];
+        let initial_goto = ctrl.handle_search_results(
+            SplitId::from("s1"),
+            sb_hits,
+            grids.get(&SplitId::from("s1")),
+        );
+        assert!(matches!(
+            initial_goto,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::GotoPoint { line_offset: -2, col: 2 },
+                ..
+            })
+        ));
+        // Up goes older (-10), Shift+Enter reverses back (-2) without closing search bar
+        let sb_up = ctrl.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            sb_up,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::GotoPoint { line_offset: -10, col: 1 },
+                ..
+            })
+        ));
+        let sb_shift_enter =
+            ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), Some(&snap));
+        assert!(matches!(
+            sb_shift_enter,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::GotoPoint { line_offset: -2, col: 2 },
+                ..
+            })
+        ));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::Scrollback(ref sb) if sb.search_input_active
+        ));
+
+        // Dragging on split in scrollback mode copies selection (advance timestamp beyond MULTI_CLICK_WINDOW)
+        let t_sb = Instant::now() + Duration::from_secs(2);
+        ctrl.handle_mouse_at(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 1,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+            &grids,
+            t_sb,
+        );
+        ctrl.handle_mouse_at(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 6,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+            &grids,
+            t_sb + Duration::from_millis(20),
+        );
+        let sb_copy = ctrl.handle_mouse_at(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 6,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+            &grids,
+            t_sb + Duration::from_millis(40),
+        );
+        assert!(matches!(
+            sb_copy,
+            InputOutcome::SendMany(ref msgs) if matches!(
+                msgs.as_slice(),
+                [ClientMsg::CopySelection { start_col: 1, start_row: 1, end_col: 6, end_row: 1, .. }]
+            )
+        ));
+    }
+
+    #[test]
+    fn cmd_p_cycling_handles_alternate_keys_and_key_release_fallbacks() {
+        use termul_proto::TabSummary;
+        let mut snap = sample_snapshot();
+        snap.tabs = vec![
+            TabSummary {
+                id: TabId::from("t1"),
+                title: "one".into(),
+                pinned: false,
+                is_favorite: false,
+                split_count: 1,
+                is_active: true,
+                preview: None,
+            },
+            TabSummary {
+                id: TabId::from("t2"),
+                title: "two".into(),
+                pinned: false,
+                is_favorite: false,
+                split_count: 1,
+                is_active: false,
+                preview: None,
+            },
+        ];
+        let mut ctrl = InputController::default();
+
+        // 1. Shift+Cmd+P arriving with stripped SHIFT (REPORT_ALTERNATE_KEYS uppercase 'P' + SUPER) opens CommandPalette
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        assert!(matches!(ctrl.overlay, OverlayState::CommandPalette { .. }));
+        ctrl.overlay = OverlayState::None;
+
+        // 2. Cmd+P -> Cmd+P -> Release('p') without SUPER (when terminal drops bare modifier release) commits FocusTab
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::QuickSwitcher {
+                selected: 1,
+                cmd_hold_cycling: true,
+                ..
+            }
+        ));
+        // Stepping back with stripped SHIFT ('P' + empty modifiers while cmd_hold_cycling or 'P' + SUPER)
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::QuickSwitcher {
+                selected: 0,
+                cmd_hold_cycling: true,
+                ..
+            }
+        ));
+        // Step forward again to selected=1 (t2)
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        // Release('p') while SUPER still held does NOT commit early
+        let still_held = ctrl.handle_key(
+            KeyEvent::new_with_kind(
+                KeyCode::Char('p'),
+                KeyModifiers::SUPER,
+                KeyEventKind::Release,
+            ),
+            Some(&snap),
+        );
+        assert!(matches!(still_held, InputOutcome::None));
+        assert!(matches!(ctrl.overlay, OverlayState::QuickSwitcher { .. }));
+
+        // Release('p') after SUPER was released commits t2!
+        let fallback_commit = ctrl.handle_key(
+            KeyEvent::new_with_kind(KeyCode::Char('p'), KeyModifiers::NONE, KeyEventKind::Release),
+            Some(&snap),
+        );
+        assert!(matches!(
+            fallback_commit,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
+        ));
+        assert!(!ctrl.overlay.is_open());
+    }
+
+    #[test]
+    fn opt_and_cmd_arrows_and_backspace_in_pty_and_overlays() {
+        // 1. Forwarded PTY input sequences
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)),
+            Some(b"\x1bb".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT)),
+            Some(b"\x1bf".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::SUPER)),
+            Some(vec![0x01])
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Right, KeyModifiers::SUPER)),
+            Some(vec![0x05])
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT)),
+            Some(vec![0x1b, 0x7f])
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Backspace, KeyModifiers::SUPER)),
+            Some(vec![0x15])
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Delete, KeyModifiers::ALT)),
+            Some(b"\x1bd".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Delete, KeyModifiers::SUPER)),
+            Some(vec![0x0b])
+        );
+
+        // 2. TextPrompt & other overlays edit with cursor movement
+        let snap = sample_snapshot();
+        let mut ctrl = InputController {
+            overlay: OverlayState::TextPrompt {
+                kind: PromptKind::CreateWindow,
+                input: TextInput::new("alpha beta"),
+            },
+            ..Default::default()
+        };
+        ctrl.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT), Some(&snap));
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            Some(&snap),
+        ); // deletes space -> "alphabeta"
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::TextPrompt { ref input, .. } if input.as_str() == "alpha-beta"
+        ));
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Left, KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT), Some(&snap));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::TextPrompt { ref input, .. } if input.as_str() == "Xalpha-beta"
+        ));
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT),
+            Some(&snap),
+        ); // deletes "X" left of cursor -> "alpha-beta"
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::TextPrompt { ref input, .. } if input.as_str() == "alpha-beta"
+        ));
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::ALT),
+            Some(&snap),
+        ); // deletes "alpha" right of cursor -> "-beta"
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::TextPrompt { ref input, .. } if input.as_str() == "-beta"
+        ));
+
+        // 3. ScrollbackSearch sends SearchScrollback on Opt+Backspace
+        ctrl.overlay = OverlayState::ScrollbackSearch {
+            split_id: SplitId::from("s1"),
+            query: TextInput::new("one two"),
+            matches: vec![],
+            selected: 0,
+        };
+        let search_del = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT),
+            Some(&snap),
+        );
+        assert!(matches!(
+            search_del,
+            InputOutcome::Send(ClientMsg::SearchScrollback { ref query, .. }) if query == "one "
+        ));
+    }
+
+    #[test]
+    fn prefix_question_mark_opens_keyboard_shortcuts_overlay() {
+        let snap = sample_snapshot();
+        let mut ctrl = InputController::default();
+
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        let out = ctrl.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(out, InputOutcome::Redraw));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::KeyBindings { selected: 0, .. }
+        ));
+
+        ctrl.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::KeyBindings { selected: 1, .. }
+        ));
+
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::KeyBindings { ref query, selected: 0 } if query.as_str() == "z"
+        ));
+
+        ctrl.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), Some(&snap));
+        assert!(!ctrl.overlay.is_open());
+    }
+
+    #[test]
+    fn drag_selection_triggers_scrollback_at_top_and_bottom_edges() {
+        let mut snap = sample_snapshot();
+        // Put s1 at (0, 2, 80, 10) so rows above (0, 1) and below (12, 13) exist for overshoot.
+        snap.splits[0].rect = Rect::new(0, 2, 80, 10);
+        let hits = HitRegions::default();
+        let mut grids = HashMap::new();
+        let mut grid = SplitGrid::new(80, 10);
+        grid.history_size = 20;
+        grid.display_offset = 0;
+        grids.insert(SplitId::from("s1"), grid);
+
+        let down = |c, r| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: c,
+            row: r,
+            modifiers: KeyModifiers::NONE,
+        };
+        let drag = |c, r| MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: c,
+            row: r,
+            modifiers: KeyModifiers::NONE,
+        };
+        let up = |c, r| MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: c,
+            row: r,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        let mut ctrl = InputController::default();
+        let t0 = Instant::now();
+
+        // 1. Horizontal drag along top row (row 2) or bottom row (row 11) must NOT trigger edge scroll.
+        ctrl.handle_mouse_at(down(2, 2), Some(&snap), &hits, &grids, t0);
+        let horiz_top = ctrl.handle_mouse_at(
+            drag(25, 2),
+            Some(&snap),
+            &hits,
+            &grids,
+            t0 + Duration::from_millis(20),
+        );
+        assert!(matches!(horiz_top, InputOutcome::Redraw));
+        assert!(ctrl.next_drag_scroll_at().is_none());
+        let no_scroll_yet =
+            ctrl.poll_drag_scroll_at(&grids, t0 + Duration::from_millis(500));
+        assert!(matches!(no_scroll_yet, InputOutcome::None));
+        ctrl.handle_mouse_at(
+            up(25, 2),
+            Some(&snap),
+            &hits,
+            &grids,
+            t0 + Duration::from_millis(520),
+        );
+
+        let t1 = t0 + Duration::from_secs(2);
+        grids.get_mut(&SplitId::from("s1")).unwrap().display_offset = 5;
+        ctrl.handle_mouse_at(down(2, 11), Some(&snap), &hits, &grids, t1);
+        let horiz_bot = ctrl.handle_mouse_at(
+            drag(25, 11),
+            Some(&snap),
+            &hits,
+            &grids,
+            t1 + Duration::from_millis(20),
+        );
+        assert!(matches!(horiz_bot, InputOutcome::Redraw));
+        assert!(ctrl.next_drag_scroll_at().is_none());
+        ctrl.handle_mouse_at(
+            up(25, 11),
+            Some(&snap),
+            &hits,
+            &grids,
+            t1 + Duration::from_millis(40),
+        );
+
+        // 2. Dragging past top edge immediately emits ScrollViewport { delta > 0 }, scales up to 3,
+        //    rate-limits rapid drag moves within 50ms, and ticks on poll_drag_scroll_at.
+        let t2 = t1 + Duration::from_secs(2);
+        grids.get_mut(&SplitId::from("s1")).unwrap().display_offset = 0;
+        // Start anchor at col 10, screen row 7 -> local row 5, grid line 5.
+        ctrl.handle_mouse_at(down(10, 7), Some(&snap), &hits, &grids, t2);
+        // Overshoot 1 row above top (row 1) -> immediate delta 1.
+        let past_top = ctrl.handle_mouse_at(
+            drag(4, 1),
+            Some(&snap),
+            &hits,
+            &grids,
+            t2 + Duration::from_millis(20),
+        );
+        assert!(matches!(
+            past_top,
+            InputOutcome::Send(ClientMsg::ScrollViewport { ref split_id, delta: 1 })
+                if split_id == &SplitId::from("s1")
+        ));
+        assert_eq!(
+            ctrl.next_drag_scroll_at(),
+            Some(t2 + Duration::from_millis(70))
+        );
+        // Simulate server advancing display_offset by 1.
+        grids.get_mut(&SplitId::from("s1")).unwrap().display_offset = 1;
+        ctrl.on_grid_damage(&SplitId::from("s1"), grids.get(&SplitId::from("s1")));
+
+        // Another drag event 10ms later at row 0 (overshoot 2) is rate-limited (no extra ScrollViewport yet).
+        let rapid_drag = ctrl.handle_mouse_at(
+            drag(3, 0),
+            Some(&snap),
+            &hits,
+            &grids,
+            t2 + Duration::from_millis(30),
+        );
+        assert!(matches!(rapid_drag, InputOutcome::Redraw));
+        // Poll at +70ms fires with delta 2 (clamped up to 3).
+        let tick1 = ctrl.poll_drag_scroll_at(&grids, t2 + Duration::from_millis(70));
+        assert!(matches!(
+            tick1,
+            InputOutcome::Send(ClientMsg::ScrollViewport { delta: 2, .. })
+        ));
+        grids.get_mut(&SplitId::from("s1")).unwrap().display_offset = 3;
+        ctrl.on_grid_damage(&SplitId::from("s1"), grids.get(&SplitId::from("s1")));
+
+        // Verify negative grid-line selection end & original positive anchor line on MouseUp.
+        // display_offset is 3, pointer is clamped to local row 0 -> grid line -3.
+        let ov = ctrl.mouse.selection_overlay().unwrap();
+        assert_eq!(
+            (ov.start_col, ov.start_row, ov.end_col, ov.end_row),
+            (10, 5, 3, -3)
+        );
+
+        // Returning mouse inside split (row 5) stops timer while preserving selection.
+        let inside_drag = ctrl.handle_mouse_at(
+            drag(6, 5),
+            Some(&snap),
+            &hits,
+            &grids,
+            t2 + Duration::from_millis(80),
+        );
+        assert!(matches!(inside_drag, InputOutcome::Redraw));
+        assert!(ctrl.next_drag_scroll_at().is_none());
+
+        // Drag onto top edge row itself (row 2) waits 120ms dwell before scrolling, then 50ms interval.
+        let edge_row = ctrl.handle_mouse_at(
+            drag(4, 2),
+            Some(&snap),
+            &hits,
+            &grids,
+            t2 + Duration::from_millis(90),
+        );
+        assert!(matches!(edge_row, InputOutcome::Redraw));
+        assert_eq!(
+            ctrl.next_drag_scroll_at(),
+            Some(t2 + Duration::from_millis(210))
+        );
+        assert!(matches!(
+            ctrl.poll_drag_scroll_at(&grids, t2 + Duration::from_millis(150)),
+            InputOutcome::None
+        ));
+        assert!(matches!(
+            ctrl.poll_drag_scroll_at(&grids, t2 + Duration::from_millis(210)),
+            InputOutcome::Send(ClientMsg::ScrollViewport { delta: 1, .. })
+        ));
+        grids.get_mut(&SplitId::from("s1")).unwrap().display_offset = 4;
+        ctrl.on_grid_damage(&SplitId::from("s1"), grids.get(&SplitId::from("s1")));
+
+        // Release copies full multi-page grid-line range (-4..=5) and clears drag scroll timer.
+        let copy_out = ctrl.handle_mouse_at(
+            up(4, 2),
+            Some(&snap),
+            &hits,
+            &grids,
+            t2 + Duration::from_millis(230),
+        );
+        assert!(matches!(
+            copy_out,
+            InputOutcome::SendMany(ref msgs) if matches!(
+                msgs.as_slice(),
+                [ClientMsg::CopySelection { start_col: 4, start_row: -4, end_col: 10, end_row: 5, .. }]
+            )
+        ));
+        assert!(ctrl.next_drag_scroll_at().is_none());
+
+        // 3. Top of history stops scrolling cleanly.
+        let t3 = t2 + Duration::from_secs(2);
+        grids.get_mut(&SplitId::from("s1")).unwrap().display_offset = 20;
+        ctrl.handle_mouse_at(down(5, 6), Some(&snap), &hits, &grids, t3);
+        let at_top = ctrl.handle_mouse_at(
+            drag(5, 1),
+            Some(&snap),
+            &hits,
+            &grids,
+            t3 + Duration::from_millis(10),
+        );
+        assert!(matches!(at_top, InputOutcome::Redraw));
+        assert!(ctrl.next_drag_scroll_at().is_none());
+        ctrl.handle_mouse_at(
+            up(5, 1),
+            Some(&snap),
+            &hits,
+            &grids,
+            t3 + Duration::from_millis(20),
+        );
+
+        // 4. Dragging past bottom edge while scrolled scrolls down (delta < 0) and stops at offset 0.
+        let t4 = t3 + Duration::from_secs(2);
+        grids.get_mut(&SplitId::from("s1")).unwrap().display_offset = 2;
+        ctrl.handle_mouse_at(down(5, 5), Some(&snap), &hits, &grids, t4);
+        let past_bot = ctrl.handle_mouse_at(
+            drag(8, 12),
+            Some(&snap),
+            &hits,
+            &grids,
+            t4 + Duration::from_millis(20),
+        );
+        assert!(matches!(
+            past_bot,
+            InputOutcome::Send(ClientMsg::ScrollViewport { delta: -1, .. })
+        ));
+        grids.get_mut(&SplitId::from("s1")).unwrap().display_offset = 0;
+        ctrl.on_grid_damage(&SplitId::from("s1"), grids.get(&SplitId::from("s1")));
+        assert!(ctrl.next_drag_scroll_at().is_none());
+        ctrl.stop_drag_scroll();
+        ctrl.handle_mouse_at(
+            up(8, 12),
+            Some(&snap),
+            &hits,
+            &grids,
+            t4 + Duration::from_millis(40),
+        );
+
+        // 5. ScrollbackSearch sends ScrollViewport; Scrollback mode sends ScrollViewportLines.
+        let t5 = t4 + Duration::from_secs(2);
+        grids.get_mut(&SplitId::from("s1")).unwrap().display_offset = 3;
+        ctrl.overlay = OverlayState::ScrollbackSearch {
+            split_id: SplitId::from("s1"),
+            query: TextInput::default(),
+            matches: vec![],
+            selected: 0,
+        };
+        ctrl.handle_mouse_at(down(4, 6), Some(&snap), &hits, &grids, t5);
+        let search_edge = ctrl.handle_mouse_at(
+            drag(4, 1),
+            Some(&snap),
+            &hits,
+            &grids,
+            t5 + Duration::from_millis(20),
+        );
+        assert!(matches!(
+            search_edge,
+            InputOutcome::Send(ClientMsg::ScrollViewport { delta: 1, .. })
+        ));
+        ctrl.handle_mouse_at(
+            up(4, 1),
+            Some(&snap),
+            &hits,
+            &grids,
+            t5 + Duration::from_millis(40),
+        );
+
+        let t6 = t5 + Duration::from_secs(2);
+        ctrl.overlay = OverlayState::Scrollback(Box::new(ScrollbackState::new(SplitId::from("s1"))));
+        ctrl.handle_mouse_at(down(4, 6), Some(&snap), &hits, &grids, t6);
+        let sb_edge = ctrl.handle_mouse_at(
+            drag(4, 0),
+            Some(&snap),
+            &hits,
+            &grids,
+            t6 + Duration::from_millis(20),
+        );
+        assert!(matches!(
+            sb_edge,
+            InputOutcome::Send(ClientMsg::Scrollback {
+                action: ScrollbackAction::ScrollViewportLines(2),
+                ..
+            })
+        ));
+        ctrl.handle_mouse_at(
+            up(4, 0),
+            Some(&snap),
+            &hits,
+            &grids,
+            t6 + Duration::from_millis(40),
+        );
     }
 }

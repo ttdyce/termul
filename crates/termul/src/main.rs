@@ -1,12 +1,14 @@
+mod manpage;
 mod setup_keys;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use setup_keys::{run_setup_keys, TerminalKind};
+use termul_client::overlays::format_key_bindings_plain;
 use termul_client::{
     kill_server, query_status, run_client, send_action, send_action_if_running, KillServerOutcome,
 };
-use termul_core::{Axis, TabBarPosition};
+use termul_core::{config_path, Axis, Config, TabBarPosition};
 use termul_proto::CommandAction;
 
 #[derive(Debug, Parser)]
@@ -73,6 +75,11 @@ enum Commands {
         #[arg(value_enum)]
         position: StatusBarPosArg,
     },
+    /// Show key bindings (keyboard shortcuts)
+    #[command(aliases = ["shortcuts", "keybindings"])]
+    Keys,
+    /// Print the Unix man page (roff) to stdout
+    Man,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -389,6 +396,15 @@ async fn main() -> Result<()> {
         Some(Commands::StatusBar { position }) => {
             send_action(CommandAction::SetTabBarPosition(position.into())).await
         }
+        Some(Commands::Keys) => {
+            let cfg = Config::load_from_path(&config_path());
+            print!("{}", format_key_bindings_plain(&cfg));
+            Ok(())
+        }
+        Some(Commands::Man) => {
+            print!("{}", manpage::render_man_page());
+            Ok(())
+        }
     }
 }
 
@@ -566,5 +582,17 @@ mod tests {
                 cmd: FavoriteCmd::Delete { ref name }
             })) if name == "api2"
         ));
+    }
+
+    #[test]
+    fn cli_keys_shortcuts_and_man_parse() {
+        let keys = Cli::try_parse_from(["termul", "keys"]).unwrap();
+        assert!(matches!(keys.command, Some(Commands::Keys)));
+
+        let shortcuts = Cli::try_parse_from(["termul", "shortcuts"]).unwrap();
+        assert!(matches!(shortcuts.command, Some(Commands::Keys)));
+
+        let man = Cli::try_parse_from(["termul", "man"]).unwrap();
+        assert!(matches!(man.command, Some(Commands::Man)));
     }
 }

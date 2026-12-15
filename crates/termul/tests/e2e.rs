@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use termul_core::{now_unix_secs, Axis, Direction, SplitId, SplitLeaf, SplitNode, Tab, TabId, TabLifecycle};
 use termul_proto::framing::{read_frame, write_frame};
 use termul_proto::{
-    ClientMsg, CommandAction, DirtyCell, MouseMode, ServerMsg, UiSnapshot, PROTOCOL_VERSION,
+    ClientMsg, CommandAction, DirtyCell, MouseMode, ScrollbackAction, ScrollbackSelectionKind,
+    ServerMsg, UiSnapshot, FLAG_SELECTED, PROTOCOL_VERSION,
 };
 use termul_store::Store;
 use tokio::net::unix::OwnedWriteHalf;
@@ -139,6 +140,9 @@ impl DaemonHarness {
             snapshot: None,
             grids: HashMap::new(),
             display_offsets: HashMap::new(),
+            history_sizes: HashMap::new(),
+            selected_cells: HashMap::new(),
+            clipboard_texts: Vec::new(),
             notifications: Vec::new(),
             search_results: None,
             config_updates: Vec::new(),
@@ -192,6 +196,9 @@ struct TestClient {
     snapshot: Option<UiSnapshot>,
     grids: HashMap<SplitId, Vec<Vec<char>>>,
     display_offsets: HashMap<SplitId, u32>,
+    history_sizes: HashMap<SplitId, u32>,
+    selected_cells: HashMap<SplitId, Vec<(u16, u16)>>,
+    clipboard_texts: Vec<String>,
     notifications: Vec<String>,
     search_results: Option<Vec<termul_proto::SearchHit>>,
     config_updates: Vec<termul_core::Config>,
@@ -220,11 +227,24 @@ impl TestClient {
                 split_id,
                 dirty_cells,
                 display_offset,
+                history_size,
                 clear_first,
                 ..
             } => {
                 self.display_offsets.insert(split_id.clone(), *display_offset);
+                self.history_sizes.insert(split_id.clone(), *history_size);
+                if *clear_first {
+                    let sel = dirty_cells
+                        .iter()
+                        .filter(|c| (c.flags & FLAG_SELECTED) != 0)
+                        .map(|c| (c.col, c.row))
+                        .collect();
+                    self.selected_cells.insert(split_id.clone(), sel);
+                }
                 self.apply_damage(split_id, dirty_cells, *clear_first);
+            }
+            ServerMsg::ClipboardText { text } => {
+                self.clipboard_texts.push(text.clone());
             }
             ServerMsg::Notification { text, .. } => {
                 self.notifications.push(text.clone());
@@ -1671,6 +1691,98 @@ async fn favorite_crud_pin_all_window_last_and_settings_config_file_e2e() {
         cl.snapshot
             .as_ref()
             .is_some_and(|s| s.tabs.iter().any(|t| t.title == "config.toml"))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn scrollback_mode_e2e() {
+    let h = DaemonHarness::new(None);
+    let mut c = h.connect(80, 12).await;
+    let sid = c.snapshot.as_ref().unwrap().focused_split.clone();
+
+    // Generate enough lines to create scrollback history
+    c.send(ClientMsg::InputBytes {
+        split_id: sid.clone(),
+        bytes: b"i=1; while [ $i -le 40 ]; do echo \"SB_LINE_${i}\"; i=$((i+1)); done\n".to_vec(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(4), |cl| {
+        cl.split_text(&sid).contains("SB_LINE_40")
+    })
+    .await;
+
+    // 1. Enter scrollback mode with scroll_page_up = true -> display_offset & history_size > 0
+    c.send(ClientMsg::Scrollback {
+        split_id: sid.clone(),
+        action: ScrollbackAction::Enter {
+            scroll_page_up: true,
+        },
+    })
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.display_offsets.get(&sid).copied().unwrap_or(0) > 0
+            && cl.history_sizes.get(&sid).copied().unwrap_or(0) > 0
+    })
+    .await;
+
+    // 2. GotoHistoryTop -> display_offset reaches history_size
+    c.send(ClientMsg::Scrollback {
+        split_id: sid.clone(),
+        action: ScrollbackAction::GotoHistoryTop,
+    })
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        let off = cl.display_offsets.get(&sid).copied().unwrap_or(0);
+        let hist = cl.history_sizes.get(&sid).copied().unwrap_or(0);
+        hist > 0 && off == hist
+    })
+    .await;
+
+    // 3. Toggle visual line selection -> FLAG_SELECTED emitted, then YankSelection -> ClipboardText & offset=0
+    c.send(ClientMsg::Scrollback {
+        split_id: sid.clone(),
+        action: ScrollbackAction::ToggleSelection(ScrollbackSelectionKind::Line),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.selected_cells
+            .get(&sid)
+            .is_some_and(|cells| !cells.is_empty())
+    })
+    .await;
+
+    c.send(ClientMsg::Scrollback {
+        split_id: sid.clone(),
+        action: ScrollbackAction::YankSelection,
+    })
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        !cl.clipboard_texts.is_empty() && cl.display_offsets.get(&sid).copied().unwrap_or(1) == 0
+    })
+    .await;
+
+    // 4. Re-enter scrollback mode + page up, then InputBytes exits scrollback mode cleanly
+    c.send(ClientMsg::Scrollback {
+        split_id: sid.clone(),
+        action: ScrollbackAction::Enter {
+            scroll_page_up: true,
+        },
+    })
+    .await;
+    c.wait_until(Duration::from_secs(2), |cl| {
+        cl.display_offsets.get(&sid).copied().unwrap_or(0) > 0
+    })
+    .await;
+
+    c.send(ClientMsg::InputBytes {
+        split_id: sid.clone(),
+        bytes: b"echo EXIT_SB_OK\n".to_vec(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.display_offsets.get(&sid).copied().unwrap_or(1) == 0
+            && cl.split_text(&sid).contains("EXIT_SB_OK")
     })
     .await;
 }

@@ -19,7 +19,6 @@ pub const MAX_OSC52_RAW_BYTES: usize = 100 * 1024;
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static KITTY_ACTIVE: AtomicBool = AtomicBool::new(false);
-static KITTY_CYCLING_PUSHED: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_ONCE: Once = Once::new();
 
 fn install_panic_hook() {
@@ -39,9 +38,6 @@ pub fn restore_terminal() {
         return;
     }
     let mut out = stdout();
-    if KITTY_CYCLING_PUSHED.swap(false, Ordering::SeqCst) {
-        let _ = execute!(out, PopKeyboardEnhancementFlags);
-    }
     if KITTY_ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
@@ -63,6 +59,10 @@ fn should_probe_kitty_keyboard() -> bool {
     if std::env::var_os("KITTY_WINDOW_ID").is_some()
         || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
         || std::env::var_os("WEZTERM_EXECUTABLE").is_some()
+        || std::env::var_os("ITERM_SESSION_ID").is_some()
+        || std::env::var_os("ZED_TERM").is_some()
+        || std::env::var_os("VSCODE_INJECTION").is_some()
+        || std::env::var_os("WT_SESSION").is_some()
     {
         return true;
     }
@@ -74,6 +74,12 @@ fn should_probe_kitty_keyboard() -> bool {
             || lp.contains("iterm")
             || lp.contains("alacritty")
             || lp.contains("rio")
+            || lp.contains("warp")
+            || lp.contains("zed")
+            || lp.contains("vscode")
+            || lp.contains("contour")
+            || lp.contains("tabby")
+            || lp.contains("foot")
         {
             return true;
         }
@@ -114,35 +120,12 @@ impl TerminalGuard {
             return Err(err.into());
         }
 
-        // Only push DISAMBIGUATE_ESCAPE_CODES (never REPORT_ALL_KEYS_AS_ESCAPE_CODES without
-        // REPORT_ALTERNATE_KEYS, which breaks shifted ASCII typing and emits bare modifier keys),
-        // and only when the terminal advertises Kitty keyboard protocol support.
+        // Push progressive enhancement flags once on startup so modifier releases (Cmd+P cycling),
+        // Shift+Enter, and Opt/Cmd + Arrow/Backspace are reported reliably without dynamic push races.
         let supports_kitty =
             should_probe_kitty_keyboard() && supports_keyboard_enhancement().unwrap_or(false);
         if supports_kitty
             && execute!(
-                out,
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-            )
-            .is_ok()
-        {
-            KITTY_ACTIVE.store(true, Ordering::SeqCst);
-        }
-
-        Ok(Self)
-    }
-}
-
-/// Temporarily enables Kitty modifier-release tracking while cycling inside Quick Switcher
-/// so releasing `Cmd` commits the highlighted item cleanly without affecting normal typing.
-pub fn set_kitty_modifier_release_tracking(enabled: bool) {
-    if !KITTY_ACTIVE.load(Ordering::SeqCst) {
-        return;
-    }
-    let mut out = stdout();
-    if enabled {
-        if !KITTY_CYCLING_PUSHED.swap(true, Ordering::SeqCst) {
-            let _ = execute!(
                 out,
                 PushKeyboardEnhancementFlags(
                     KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
@@ -150,12 +133,13 @@ pub fn set_kitty_modifier_release_tracking(enabled: bool) {
                         | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
                         | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
                 )
-            );
-            let _ = out.flush();
+            )
+            .is_ok()
+        {
+            KITTY_ACTIVE.store(true, Ordering::SeqCst);
         }
-    } else if KITTY_CYCLING_PUSHED.swap(false, Ordering::SeqCst) {
-        let _ = execute!(out, PopKeyboardEnhancementFlags);
-        let _ = out.flush();
+
+        Ok(Self)
     }
 }
 
