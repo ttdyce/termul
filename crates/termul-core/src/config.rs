@@ -24,6 +24,10 @@ fn default_repeat_timeout_ms() -> u64 {
     600
 }
 
+fn default_confirm_paste_newlines() -> bool {
+    true
+}
+
 #[derive(Debug)]
 pub enum ConfigError {
     Io(std::io::Error),
@@ -65,6 +69,8 @@ pub struct Config {
     pub vim_navigator: bool,
     #[serde(default = "default_repeat_timeout_ms")]
     pub repeat_timeout_ms: u64,
+    #[serde(default = "default_confirm_paste_newlines")]
+    pub confirm_paste_newlines: bool,
     pub padding: PaddingConfig,
     pub keys: KeysConfig,
     pub archive: ArchiveConfig,
@@ -85,6 +91,7 @@ impl Default for Config {
             use_pane_title: false,
             vim_navigator: false,
             repeat_timeout_ms: default_repeat_timeout_ms(),
+            confirm_paste_newlines: true,
             padding: PaddingConfig::default(),
             keys: KeysConfig::default(),
             archive: ArchiveConfig::default(),
@@ -570,8 +577,8 @@ impl Default for PrefixChordsConfig {
             search: KeyBindingList::from_slice(&["/"]),
             new_tab: KeyBindingList::from_slice(&["c"]),
             close_split_or_tab: KeyBindingList::from_slice(&["x"]),
-            split_horizontal: KeyBindingList::from_slice(&["\\", "v"]),
-            split_vertical: KeyBindingList::from_slice(&["-", "s"]),
+            split_horizontal: KeyBindingList::from_slice(&["\\"]),
+            split_vertical: KeyBindingList::from_slice(&["-"]),
             focus_left: KeyBindingList::from_slice(&["h", "left"]),
             focus_down: KeyBindingList::from_slice(&["j", "down"]),
             focus_up: KeyBindingList::from_slice(&["k", "up"]),
@@ -960,8 +967,12 @@ send_prefix = "ctrl+a"
         assert_eq!(cfg.keys.prefix_chords.send_prefix, "ctrl+a");
         // Unspecified chords retain defaults
         assert_eq!(cfg.keys.prefix_chords.new_tab, "c");
-        assert_eq!(cfg.keys.prefix_chords.split_horizontal.as_slice(), &["\\", "v"]);
+        assert_eq!(cfg.keys.prefix_chords.split_horizontal.as_slice(), &["\\"]);
+        assert_eq!(cfg.keys.prefix_chords.split_vertical.as_slice(), &["-"]);
         assert_eq!(cfg.keys.prefix_chords.move_tab_to_window, "m");
+        assert!(Config::default().confirm_paste_newlines);
+        let no_confirm: Config = toml::from_str("confirm_paste_newlines = false\n").unwrap();
+        assert!(!no_confirm.confirm_paste_newlines);
 
         let custom_move: Config = toml::from_str(
             r#"

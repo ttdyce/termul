@@ -1,8 +1,9 @@
 use crate::overlays::{
     filter_archived_tabs, filter_extracted_items, filter_favorites, filter_key_bindings,
     filter_move_tab_windows, filter_palette_entries, filter_pane_picker_tabs,
-    filter_ssh_hosts, format_key_display, fuzzy_match_indices, recent_tab_list, KeyBindingItem,
-    OverlayState, PaneTransferMode, PromptKind, ScrollbackSearchDir, ScrollbackState, TextInput,
+    filter_ssh_hosts, filter_window_switcher, format_key_display, fuzzy_match_indices,
+    recent_tab_list, summarize_paste_for_confirm, KeyBindingItem, OverlayState, PaneTransferMode,
+    PromptKind, ScrollbackSearchDir, ScrollbackState, TextInput, WindowSwitcherEntry,
     SETTINGS_ROW_COUNT,
 };
 use crate::ui_kit::{
@@ -2417,7 +2418,7 @@ impl Renderer {
                 let modal = modal_rect(
                     area,
                     (area.width * 3 / 5).clamp(58, 86),
-                    22,
+                    23,
                     false,
                 );
                 let hints = [
@@ -2559,9 +2560,14 @@ impl Renderer {
                         label: "Use Pane Title (OSC 0/2)",
                         control: SettingControl::Toggle(config.use_pane_title, None),
                     }),
-                    SettingsLine::Header("CONFIGURATION"),
                     SettingsLine::Row(SettingRow {
                         idx: 13,
+                        label: "Confirm Multiline Paste",
+                        control: SettingControl::Toggle(config.confirm_paste_newlines, None),
+                    }),
+                    SettingsLine::Header("CONFIGURATION"),
+                    SettingsLine::Row(SettingRow {
+                        idx: 14,
                         label: "Open config.toml",
                         control: SettingControl::Action(cfg_path_str),
                     }),
@@ -3017,20 +3023,16 @@ impl Renderer {
                 }
             }
             OverlayState::WindowSwitcher { query, selected } => {
-                let q_lower = query.as_str().to_lowercase();
-                let filtered: Vec<_> = snap
-                    .windows
-                    .iter()
-                    .filter(|w| q_lower.is_empty() || w.name.to_lowercase().contains(&q_lower))
-                    .collect();
-                let sel = (*selected).min(filtered.len().saturating_sub(1));
+                let entries = filter_window_switcher(snap, query.as_str());
+                let sel = (*selected).min(entries.len().saturating_sub(1));
                 let modal = modal_rect(
                     area,
-                    (area.width * 3 / 5).clamp(56, 96),
-                    (area.height * 3 / 5).clamp(10, 26),
+                    (area.width * 7 / 10).clamp(58, 108),
+                    (area.height * 3 / 5).clamp(11, 26),
                     true,
                 );
-                let badge = Some(snap.windows.len().to_string());
+                let total_tabs: usize = snap.windows.iter().map(|w| w.tab_count).sum();
+                let badge = Some(format!("{}w · {}t", snap.windows.len(), total_tabs));
                 let hints = [
                     (glyphs.enter, "switch/new"),
                     ("^N", "new"),
@@ -3045,16 +3047,16 @@ impl Renderer {
                     theme,
                     glyphs,
                     &ModalSpec {
-                        title: "Windows",
+                        title: "Windows & Tabs",
                         icon: glyphs.workspace,
                         badge,
                         danger: false,
-                        input: Some((query, "Find or create a window…")),
+                        input: Some((query, "Filter windows or tabs, or type to create…")),
                         hints: &hints,
                     },
                 );
                 let body = layout.body;
-                if filtered.is_empty() {
+                if entries.is_empty() {
                     if !query.is_empty() && body.height > 0 && body.width > 0 {
                         let left = vec![(
                             format!("+ Create window “{}”", query.as_str()),
@@ -3066,9 +3068,26 @@ impl Renderer {
                         draw_empty_modal_msg(&mut self.back, body, "No matches", theme);
                     }
                 } else if body.height > 0 && body.width > 0 {
-                    let vis = body.height as usize;
-                    let (start, end) = window_slice(filtered.len(), sel, vis);
-                    for (row_idx, (i, w)) in filtered
+                    let show_preview = body.width >= 68 && body.height >= 7;
+                    let (list_rect, preview_rect) = if show_preview {
+                        let lw = (body.width * 56 / 100).max(28);
+                        (
+                            RatatuiRect::new(body.x, body.y, lw, body.height),
+                            Some(RatatuiRect::new(
+                                body.x.saturating_add(lw + 1),
+                                body.y,
+                                body.width.saturating_sub(lw + 1),
+                                body.height,
+                            )),
+                        )
+                    } else {
+                        (body, None)
+                    };
+
+                    let vis = list_rect.height as usize;
+                    let (start, end) = window_slice(entries.len(), sel, vis);
+                    let empty_query = query.as_str().trim().is_empty();
+                    for (row_idx, (i, entry)) in entries
                         .iter()
                         .enumerate()
                         .skip(start)
@@ -3076,11 +3095,6 @@ impl Renderer {
                         .enumerate()
                     {
                         let is_sel = i == sel;
-                        let (dot_sym, dot_col) = if w.is_current {
-                            (glyphs.dot_on, theme.accent)
-                        } else {
-                            (glyphs.dot_off, theme.fg_subtle)
-                        };
                         let base_fg = if is_sel {
                             theme.selection_fg
                         } else {
@@ -3090,20 +3104,110 @@ impl Renderer {
                         let match_st = Style::default()
                             .fg(theme_color(theme.accent))
                             .add_modifier(Modifier::BOLD);
-                        let indices = fuzzy_match_indices(&w.name, query.as_str());
-                        let mut left = vec![
-                            (dot_sym.to_string(), Style::default().fg(theme_color(dot_col))),
-                            ("  ".to_string(), Style::default()),
-                        ];
-                        left.extend(highlight_spans(&w.name, &indices, base_st, match_st));
-                        let right = vec![(
-                            format!("{} tabs", w.tab_count),
-                            Style::default().fg(theme_color(theme.fg_muted)),
-                        )];
+
+                        let (left, right) = match entry {
+                            WindowSwitcherEntry::Window(w) => {
+                                let (dot_sym, dot_col) = if w.is_current {
+                                    (glyphs.dot_on, theme.accent)
+                                } else {
+                                    (glyphs.dot_off, theme.fg_subtle)
+                                };
+                                let win_st = base_st.add_modifier(Modifier::BOLD);
+                                let indices = fuzzy_match_indices(&w.name, query.as_str());
+                                let mut left = vec![
+                                    (
+                                        dot_sym.to_string(),
+                                        Style::default().fg(theme_color(dot_col)),
+                                    ),
+                                    ("  ".to_string(), Style::default()),
+                                ];
+                                left.extend(highlight_spans(&w.name, &indices, win_st, match_st));
+                                let tab_word = if w.tab_count == 1 { "tab" } else { "tabs" };
+                                let right = vec![(
+                                    format!("{} {tab_word}", w.tab_count),
+                                    Style::default().fg(theme_color(theme.fg_muted)),
+                                )];
+                                (left, right)
+                            }
+                            WindowSwitcherEntry::Tab {
+                                window,
+                                tab,
+                                tab_index,
+                                is_last_in_window,
+                            } => {
+                                let is_cur = window.is_current && tab.is_active;
+                                let (dot_sym, dot_col) = if is_cur {
+                                    (glyphs.dot_on, theme.info)
+                                } else {
+                                    (glyphs.dot_off, theme.fg_subtle)
+                                };
+                                let indices = fuzzy_match_indices(&tab.title, query.as_str());
+                                let mut left = Vec::new();
+                                if empty_query {
+                                    let branch = if *is_last_in_window {
+                                        "  └─ "
+                                    } else {
+                                        "  ├─ "
+                                    };
+                                    left.push((
+                                        branch.to_string(),
+                                        Style::default().fg(theme_color(theme.fg_subtle)),
+                                    ));
+                                    left.push((
+                                        dot_sym.to_string(),
+                                        Style::default().fg(theme_color(dot_col)),
+                                    ));
+                                    left.push((
+                                        format!(" {tab_index} "),
+                                        Style::default().fg(theme_color(theme.fg_muted)),
+                                    ));
+                                } else {
+                                    left.push((
+                                        dot_sym.to_string(),
+                                        Style::default().fg(theme_color(dot_col)),
+                                    ));
+                                    left.push(("  ".to_string(), Style::default()));
+                                }
+                                if tab.pinned {
+                                    left.push((
+                                        format!("{} ", glyphs.pin),
+                                        Style::default().fg(theme_color(theme.accent)),
+                                    ));
+                                }
+                                left.extend(highlight_spans(
+                                    &tab.title,
+                                    &indices,
+                                    base_st,
+                                    match_st,
+                                ));
+                                let right = if empty_query {
+                                    if show_preview {
+                                        Vec::new()
+                                    } else {
+                                        vec![(
+                                            format!("{} split(s)", tab.split_count),
+                                            Style::default().fg(theme_color(theme.fg_muted)),
+                                        )]
+                                    }
+                                } else if show_preview {
+                                    vec![(
+                                        window.name.clone(),
+                                        Style::default().fg(theme_color(theme.fg_muted)),
+                                    )]
+                                } else {
+                                    vec![(
+                                        format!("{} · {}s", window.name, tab.split_count),
+                                        Style::default().fg(theme_color(theme.fg_muted)),
+                                    )]
+                                };
+                                (left, right)
+                            }
+                        };
+
                         let row_rect = RatatuiRect::new(
-                            body.x,
-                            body.y.saturating_add(row_idx as u16),
-                            body.width,
+                            list_rect.x,
+                            list_rect.y.saturating_add(row_idx as u16),
+                            list_rect.width,
                             1,
                         );
                         draw_list_row(
@@ -3116,16 +3220,97 @@ impl Renderer {
                             &right,
                         );
                     }
+                    let sb_x = if show_preview {
+                        list_rect.right()
+                    } else {
+                        modal.right().saturating_sub(1)
+                    };
                     draw_scrollbar(
                         &mut self.back,
-                        modal.right().saturating_sub(1),
-                        body,
-                        filtered.len(),
+                        sb_x,
+                        list_rect,
+                        entries.len(),
                         start,
                         vis,
                         theme,
                         glyphs,
                     );
+
+                    if let (Some(prect), Some(sel_entry)) = (preview_rect, entries.get(sel)) {
+                        match sel_entry {
+                            WindowSwitcherEntry::Tab { window, tab, .. } => {
+                                let sub = if tab.pinned {
+                                    format!("{} · pinned · {} split(s)", window.name, tab.split_count)
+                                } else {
+                                    format!("{} · {} split(s)", window.name, tab.split_count)
+                                };
+                                let (badge_txt, bfg, bbg) = if window.is_current && tab.is_active {
+                                    (
+                                        format!("{} Current", glyphs.dot_on),
+                                        theme.info,
+                                        theme.info_bg,
+                                    )
+                                } else if tab.is_active {
+                                    (
+                                        format!("{} Active", glyphs.dot_on),
+                                        theme.accent,
+                                        theme.surface_alt,
+                                    )
+                                } else {
+                                    (
+                                        format!("{} Open", glyphs.dot_off),
+                                        theme.fg_muted,
+                                        theme.surface_alt,
+                                    )
+                                };
+                                draw_preview_card(
+                                    &mut self.back,
+                                    prect,
+                                    &tab.title,
+                                    &sub,
+                                    Some((&badge_txt, bfg, bbg)),
+                                    tab.preview.as_ref(),
+                                    config,
+                                    theme,
+                                    glyphs,
+                                );
+                            }
+                            WindowSwitcherEntry::Window(w) => {
+                                let tab_word = if w.tab_count == 1 { "tab" } else { "tabs" };
+                                let sub = format!("{} {tab_word}", w.tab_count);
+                                let (badge_txt, bfg, bbg) = if w.is_current {
+                                    (
+                                        format!("{} Current", glyphs.dot_on),
+                                        theme.info,
+                                        theme.info_bg,
+                                    )
+                                } else {
+                                    (
+                                        format!("{} Window", glyphs.dot_off),
+                                        theme.fg_muted,
+                                        theme.surface_alt,
+                                    )
+                                };
+                                let active_preview = w
+                                    .tabs
+                                    .iter()
+                                    .find(|t| t.is_active)
+                                    .or_else(|| w.tabs.first())
+                                    .and_then(|t| t.preview.as_ref());
+                                draw_preview_card(
+                                    &mut self.back,
+                                    prect,
+                                    &w.name,
+                                    &sub,
+                                    Some((&badge_txt, bfg, bbg)),
+                                    active_preview,
+                                    config,
+                                    theme,
+                                    glyphs,
+                                );
+                            }
+                        }
+                    }
                 }
                 layout.cursor.map(|(cx, cy)| (cx, cy, CursorShape::Beam))
             }
@@ -3708,6 +3893,127 @@ impl Renderer {
                 } else {
                     None
                 }
+            }
+            OverlayState::PasteConfirm { text, .. } => {
+                let preview = summarize_paste_for_confirm(text, 5);
+                let nl_suffix = if preview.newline_count == 1 { "" } else { "s" };
+                let desired_body_rows = 2
+                    + preview.preview_lines.len()
+                    + usize::from(preview.extra_lines > 0)
+                    + 2;
+                let desired_h = (desired_body_rows as u16).saturating_add(5).clamp(10, 16);
+                let modal = modal_rect(
+                    area,
+                    (area.width * 3 / 5).clamp(56, 84),
+                    desired_h.min(area.height.max(1)),
+                    false,
+                );
+                let badge = Some(format!("{} newline{nl_suffix}", preview.newline_count));
+                let y_hint = format!("y/{}", glyphs.enter);
+                let hints = [(y_hint.as_str(), "paste"), ("n/esc", "cancel")];
+                let layout = draw_modal(
+                    &mut self.back,
+                    area,
+                    modal,
+                    theme,
+                    glyphs,
+                    &ModalSpec {
+                        title: "Paste contains Enter?",
+                        icon: glyphs.warn,
+                        badge,
+                        danger: true,
+                        input: None,
+                        hints: &hints,
+                    },
+                );
+                let inner = layout.body;
+                if inner.height > 0 && inner.width > 0 {
+                    let bg = theme_color(theme.overlay_bg);
+                    let warn_msg = format!(
+                        "Pasting {} newline{nl_suffix} ({} chars) may run commands immediately.",
+                        preview.newline_count, preview.char_count
+                    );
+                    let warn_trunc = truncate_width(&warn_msg, inner.width as usize);
+                    put_str(
+                        &mut self.back,
+                        inner.x,
+                        inner.y,
+                        &warn_trunc,
+                        Style::default().fg(theme_color(theme.fg)).bg(bg),
+                        inner.right(),
+                    );
+
+                    let mut cur_y = inner.y.saturating_add(2);
+                    let btn_reserved: u16 = if inner.height >= 4 { 2 } else { 0 };
+                    let preview_limit = inner.bottom().saturating_sub(btn_reserved);
+                    for (line_no, line_text, has_nl) in &preview.preview_lines {
+                        if cur_y >= preview_limit {
+                            break;
+                        }
+                        let num_prefix = format!("{line_no:>2} │ ");
+                        let prefix_w = num_prefix.width();
+                        let nl_w = if *has_nl { 2 } else { 0 };
+                        let avail_w = (inner.width as usize).saturating_sub(prefix_w + nl_w);
+                        let line_trunc = truncate_width(line_text, avail_w);
+                        let mut spans = vec![
+                            (
+                                num_prefix,
+                                Style::default().fg(theme_color(theme.fg_subtle)).bg(bg),
+                            ),
+                            (
+                                line_trunc,
+                                Style::default().fg(theme_color(theme.fg)).bg(bg),
+                            ),
+                        ];
+                        if *has_nl {
+                            spans.push((
+                                " ↵".to_string(),
+                                Style::default().fg(theme_color(theme.warning)).bg(bg),
+                            ));
+                        }
+                        put_spans(&mut self.back, inner.x, cur_y, &spans, inner.right());
+                        cur_y = cur_y.saturating_add(1);
+                    }
+                    if preview.extra_lines > 0 && cur_y < preview_limit {
+                        let more_suffix = if preview.extra_lines == 1 { "" } else { "s" };
+                        let more = format!("   … (+{} more line{more_suffix})", preview.extra_lines);
+                        let more_trunc = truncate_width(&more, inner.width as usize);
+                        put_str(
+                            &mut self.back,
+                            inner.x,
+                            cur_y,
+                            &more_trunc,
+                            Style::default().fg(theme_color(theme.fg_muted)).bg(bg),
+                            inner.right(),
+                        );
+                    }
+
+                    let btn_y = inner.bottom().saturating_sub(1);
+                    if btn_y > inner.y && btn_y < inner.bottom() {
+                        let btn_spans = vec![
+                            (
+                                " y  Paste ".to_string(),
+                                Style::default()
+                                    .fg(theme_color(theme.danger))
+                                    .bg(theme_color(theme.danger_bg))
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            ("   ".to_string(), Style::default().bg(bg)),
+                            (
+                                " n  Cancel ".to_string(),
+                                Style::default()
+                                    .fg(theme_color(theme.fg_muted))
+                                    .bg(theme_color(theme.surface_alt)),
+                            ),
+                        ];
+                        let total_w = spans_width(&btn_spans);
+                        let bx = inner
+                            .x
+                            .saturating_add(inner.width.saturating_sub(total_w) / 2);
+                        put_spans(&mut self.back, bx, btn_y, &btn_spans, inner.right());
+                    }
+                }
+                None
             }
             OverlayState::PinnedCloseConfirm | OverlayState::DeleteWindowConfirm { .. } => {
                 let (title, msg, confirm_label) = match overlay {
@@ -4719,6 +5025,7 @@ mod tests {
                 name: "main".into(),
                 tab_count: 1,
                 is_current: true,
+                tabs: Vec::new(),
             }],
             active_tab: TabId::from("t1"),
             tabs: vec![TabSummary {
@@ -4783,6 +5090,10 @@ mod tests {
         let overlays = vec![
             OverlayState::None,
             OverlayState::PinnedCloseConfirm,
+            OverlayState::PasteConfirm {
+                split_id: SplitId::from("s1"),
+                text: "echo 日本語🚀\n\x1b[31mnext line\r\nthird\nfourth\nfifth\nsixth\n".into(),
+            },
             OverlayState::DeleteWindowConfirm {
                 window_id: termul_core::WindowId::from("w1"),
                 window_name: "work".into(),
@@ -4975,6 +5286,7 @@ mod tests {
                 name: "main".into(),
                 tab_count: 2,
                 is_current: true,
+                tabs: Vec::new(),
             }],
             tabs: vec![
                 TabSummary {
@@ -5755,18 +6067,21 @@ mod tests {
                     name: "main".into(),
                     tab_count: 5,
                     is_current: true,
+                    tabs: Vec::new(),
                 },
                 WindowSummary {
                     id: WindowId::from("w2"),
                     name: "ops".into(),
                     tab_count: 2,
                     is_current: false,
+                    tabs: Vec::new(),
                 },
                 WindowSummary {
                     id: WindowId::from("w3"),
                     name: "playground".into(),
                     tab_count: 1,
                     is_current: false,
+                    tabs: Vec::new(),
                 },
             ],
             active_tab: TabId::from("t3"),
@@ -6488,12 +6803,14 @@ mod tests {
                 name: "main".into(),
                 tab_count: 2,
                 is_current: true,
+                tabs: Vec::new(),
             },
             WindowSummary {
                 id: termul_core::WindowId::from("w2"),
                 name: "ops".into(),
                 tab_count: 1,
                 is_current: false,
+                tabs: Vec::new(),
             },
         ];
         snap.tabs = vec![
@@ -6606,5 +6923,95 @@ mod tests {
         let create_plain = buffer_to_plain(&rm.back);
         assert!(create_plain.contains("Create window"));
         assert!(create_plain.contains("deploy"));
+    }
+
+    #[test]
+    fn window_switcher_tabs_and_paste_confirm_render() {
+        use termul_proto::{TabSummary, WindowSummary};
+
+        let g_nerd = Glyphs::for_tier(GlyphTier::Nerd);
+        let mut snap = test_snapshot();
+        let tab_alpha = TabSummary {
+            id: TabId::from("t1"),
+            title: "alpha".into(),
+            pinned: false,
+            is_favorite: false,
+            split_count: 1,
+            is_active: true,
+            preview: None,
+        };
+        let tab_beta = TabSummary {
+            id: TabId::from("t2"),
+            title: "beta-ops".into(),
+            pinned: false,
+            is_favorite: false,
+            split_count: 2,
+            is_active: true,
+            preview: None,
+        };
+        snap.windows = vec![
+            WindowSummary {
+                id: termul_core::WindowId::from("w1"),
+                name: "main".into(),
+                tab_count: 1,
+                is_current: true,
+                tabs: vec![tab_alpha.clone()],
+            },
+            WindowSummary {
+                id: termul_core::WindowId::from("w2"),
+                name: "ops".into(),
+                tab_count: 1,
+                is_current: false,
+                tabs: vec![tab_beta],
+            },
+        ];
+        snap.tabs = vec![tab_alpha];
+
+        let mut rw = Renderer::new(100, 26);
+        rw.compose_frame_with_glyphs(
+            100,
+            26,
+            &Config::default(),
+            Some(&snap),
+            &OverlayState::WindowSwitcher {
+                query: TextInput::default(),
+                selected: 1,
+            },
+            false,
+            None,
+            None,
+            None,
+            &g_nerd,
+        );
+        let ws_plain = buffer_to_plain(&rw.back);
+        assert!(ws_plain.contains("Windows & Tabs"));
+        assert!(ws_plain.contains("main"));
+        assert!(ws_plain.contains("alpha"));
+        assert!(ws_plain.contains("ops"));
+        assert!(ws_plain.contains("beta-ops"));
+
+        let mut rp = Renderer::new(90, 24);
+        rp.compose_frame_with_glyphs(
+            90,
+            24,
+            &Config::default(),
+            Some(&snap),
+            &OverlayState::PasteConfirm {
+                split_id: SplitId::from("s1"),
+                text: "echo 1\necho 2\necho 3\necho 4\necho 5\necho 6\n".into(),
+            },
+            false,
+            None,
+            None,
+            None,
+            &g_nerd,
+        );
+        let paste_plain = buffer_to_plain(&rp.back);
+        assert!(paste_plain.contains("Paste contains Enter?"));
+        assert!(paste_plain.contains("6 newlines"));
+        assert!(paste_plain.contains("echo 1"));
+        assert!(paste_plain.contains("+1 more line"));
+        assert!(paste_plain.contains("Paste"));
+        assert!(paste_plain.contains("Cancel"));
     }
 }

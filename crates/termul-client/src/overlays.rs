@@ -533,7 +533,7 @@ pub enum OverlayTrigger {
     KeyBindings,
 }
 
-pub const SETTINGS_ROW_COUNT: usize = 14;
+pub const SETTINGS_ROW_COUNT: usize = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollbackSearchDir {
@@ -633,6 +633,10 @@ pub enum OverlayState {
         input: TextInput,
     },
     PinnedCloseConfirm,
+    PasteConfirm {
+        split_id: SplitId,
+        text: String,
+    },
     DeleteWindowConfirm {
         window_id: WindowId,
         window_name: String,
@@ -902,7 +906,7 @@ pub fn all_palette_entries() -> Vec<PaletteEntry> {
         },
         PaletteEntry {
             name: "Switch / Create Window",
-            description: "",
+            description: "Switch windows or opened tabs",
             shortcut: "Ctrl+Space w",
             action: PaletteAction::OpenOverlay(OverlayTrigger::WindowSwitcher),
         },
@@ -1151,6 +1155,173 @@ pub fn filter_pane_picker_tabs<'a>(snapshot: &'a UiSnapshot, query: &str) -> Vec
         .collect();
     scored.sort_by_key(|a| std::cmp::Reverse(a.0));
     scored.into_iter().map(|(_, t)| t).collect()
+}
+
+pub fn paste_contains_newline(text: &str) -> bool {
+    text.contains('\n') || text.contains('\r')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PastePreview {
+    pub newline_count: usize,
+    pub char_count: usize,
+    pub preview_lines: Vec<(usize, String, bool)>,
+    pub extra_lines: usize,
+}
+
+fn sanitize_paste_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for ch in line.chars() {
+        if ch == '\t' {
+            out.push_str("  ");
+        } else if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub fn summarize_paste_for_confirm(text: &str, max_lines: usize) -> PastePreview {
+    let mut lines: Vec<(String, bool)> = Vec::new();
+    let mut newline_count = 0usize;
+    let mut line_start = 0usize;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                lines.push((sanitize_paste_line(&text[line_start..i]), true));
+                newline_count += 1;
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                line_start = i;
+            }
+            b'\n' => {
+                lines.push((sanitize_paste_line(&text[line_start..i]), true));
+                newline_count += 1;
+                i += 1;
+                line_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if line_start < bytes.len() {
+        lines.push((sanitize_paste_line(&text[line_start..]), false));
+    }
+
+    let total_lines = lines.len();
+    let extra_lines = total_lines.saturating_sub(max_lines);
+    let preview_lines = lines
+        .into_iter()
+        .take(max_lines)
+        .enumerate()
+        .map(|(idx, (line_str, has_nl))| (idx + 1, line_str, has_nl))
+        .collect();
+
+    PastePreview {
+        newline_count,
+        char_count: text.chars().count(),
+        preview_lines,
+        extra_lines,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum WindowSwitcherEntry<'a> {
+    Window(&'a termul_proto::WindowSummary),
+    Tab {
+        window: &'a termul_proto::WindowSummary,
+        tab: &'a TabSummary,
+        tab_index: usize,
+        is_last_in_window: bool,
+    },
+}
+
+pub fn filter_window_switcher<'a>(
+    snapshot: &'a UiSnapshot,
+    query: &str,
+) -> Vec<WindowSwitcherEntry<'a>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        let mut out = Vec::new();
+        for w in &snapshot.windows {
+            out.push(WindowSwitcherEntry::Window(w));
+            let len = w.tabs.len();
+            for (idx, tab) in w.tabs.iter().enumerate() {
+                out.push(WindowSwitcherEntry::Tab {
+                    window: w,
+                    tab,
+                    tab_index: idx + 1,
+                    is_last_in_window: idx + 1 == len,
+                });
+            }
+        }
+        return out;
+    }
+
+    let mut matcher = Matcher::new(NucleoConfig::DEFAULT);
+    let pat = Pattern::parse(trimmed, CaseMatching::Ignore, Normalization::Smart);
+    let mut buf = Vec::new();
+    let mut scored: Vec<(u32, WindowSwitcherEntry<'a>)> = Vec::new();
+
+    for w in &snapshot.windows {
+        buf.clear();
+        if let Some(mut score) = pat.score(Utf32Str::new(&w.name, &mut buf), &mut matcher) {
+            if w.name.eq_ignore_ascii_case(trimmed) {
+                score = score.saturating_add(64);
+            }
+            scored.push((score, WindowSwitcherEntry::Window(w)));
+        }
+
+        let len = w.tabs.len();
+        for (idx, tab) in w.tabs.iter().enumerate() {
+            buf.clear();
+            let direct_score = pat.score(Utf32Str::new(&tab.title, &mut buf), &mut matcher);
+            buf.clear();
+            let combined = format!("{} {}", w.name, tab.title);
+            let combined_score = pat.score(Utf32Str::new(&combined, &mut buf), &mut matcher);
+            if direct_score.is_some() || combined_score.is_some() {
+                let score = direct_score
+                    .map(|s| s.saturating_add(32))
+                    .unwrap_or(0)
+                    .max(combined_score.unwrap_or(0));
+                scored.push((
+                    score,
+                    WindowSwitcherEntry::Tab {
+                        window: w,
+                        tab,
+                        tab_index: idx + 1,
+                        is_last_in_window: idx + 1 == len,
+                    },
+                ));
+            }
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.into_iter().map(|(_, entry)| entry).collect()
+}
+
+pub fn initial_window_switcher_index(snapshot: &UiSnapshot) -> usize {
+    let entries = filter_window_switcher(snapshot, "");
+    if let Some(idx) = entries.iter().position(|entry| {
+        matches!(
+            entry,
+            WindowSwitcherEntry::Tab { window, tab, .. }
+                if window.is_current && (tab.is_active || tab.id == snapshot.active_tab)
+        )
+    }) {
+        return idx;
+    }
+    entries
+        .iter()
+        .position(|entry| matches!(entry, WindowSwitcherEntry::Window(w) if w.is_current))
+        .unwrap_or(0)
 }
 
 pub fn filter_move_tab_windows<'a>(
@@ -1486,7 +1657,7 @@ pub fn build_key_bindings(config: &Config) -> Vec<KeyBindingItem> {
         ),
         item(
             "WINDOWS",
-            "Window Switcher",
+            "Window & Tab Switcher",
             format_prefix_chords_display(&p_primary, &chords.window_switcher),
         ),
         item(
@@ -1877,5 +2048,109 @@ mod tests {
         let plain = format_key_bindings_plain(&cfg);
         assert!(plain.contains("GENERAL & OVERLAYS"));
         assert!(plain.contains("SCROLLBACK MODE"));
+    }
+
+    #[test]
+    fn paste_confirm_detection_and_preview_summary() {
+        assert!(!paste_contains_newline("echo hello"));
+        assert!(paste_contains_newline("echo hello\n"));
+        assert!(paste_contains_newline("echo hello\r"));
+        assert!(paste_contains_newline("echo hello\r\n"));
+
+        let single_nl = summarize_paste_for_confirm("rm -rf /\n", 5);
+        assert_eq!(single_nl.newline_count, 1);
+        assert_eq!(single_nl.extra_lines, 0);
+        assert_eq!(
+            single_nl.preview_lines,
+            vec![(1, "rm -rf /".to_string(), true)]
+        );
+
+        let mixed = summarize_paste_for_confirm("first\r\nsecond\rthird\n\x1b[31mred\tline", 3);
+        assert_eq!(mixed.newline_count, 3);
+        assert_eq!(mixed.extra_lines, 1);
+        assert_eq!(
+            mixed.preview_lines,
+            vec![
+                (1, "first".to_string(), true),
+                (2, "second".to_string(), true),
+                (3, "third".to_string(), true),
+            ]
+        );
+
+        let sanitized = summarize_paste_for_confirm("a\x1b[2J\t\x07b\n", 5);
+        assert_eq!(
+            sanitized.preview_lines,
+            vec![(1, "a [2J   b".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn window_switcher_lists_windows_and_tabs_and_fuzzy_filters() {
+        use termul_proto::WindowSummary;
+        let make_tab = |id: &str, title: &str, active: bool| TabSummary {
+            id: TabId::from(id),
+            title: title.into(),
+            pinned: false,
+            is_favorite: false,
+            split_count: 1,
+            is_active: active,
+            preview: None,
+        };
+        let snap = UiSnapshot {
+            window_id: WindowId::from("w1"),
+            window_name: "main".into(),
+            windows: vec![
+                WindowSummary {
+                    id: WindowId::from("w1"),
+                    name: "main".into(),
+                    tab_count: 2,
+                    is_current: true,
+                    tabs: vec![
+                        make_tab("t1", "shell", false),
+                        make_tab("t2", "api-server", true),
+                    ],
+                },
+                WindowSummary {
+                    id: WindowId::from("w2"),
+                    name: "work".into(),
+                    tab_count: 1,
+                    is_current: false,
+                    tabs: vec![make_tab("t3", "worker-logs", true)],
+                },
+            ],
+            active_tab: TabId::from("t2"),
+            tabs: vec![],
+            focused_split: SplitId::from("s1"),
+            zoomed: false,
+            splits: vec![],
+            borders: vec![],
+            focused_ssh: None,
+            archive_count: 0,
+            archived_tabs: vec![],
+            favorites: vec![],
+            ssh_hosts: vec![],
+            recent_tabs: vec![],
+        };
+
+        let all = filter_window_switcher(&snap, "");
+        assert_eq!(all.len(), 5);
+        assert!(matches!(all[0], WindowSwitcherEntry::Window(w) if w.name == "main"));
+        assert!(matches!(all[1], WindowSwitcherEntry::Tab { tab, tab_index: 1, is_last_in_window: false, .. } if tab.id.as_str() == "t1"));
+        assert!(matches!(all[2], WindowSwitcherEntry::Tab { tab, tab_index: 2, is_last_in_window: true, .. } if tab.id.as_str() == "t2"));
+        assert!(matches!(all[3], WindowSwitcherEntry::Window(w) if w.name == "work"));
+        assert!(matches!(all[4], WindowSwitcherEntry::Tab { tab, tab_index: 1, is_last_in_window: true, .. } if tab.id.as_str() == "t3"));
+        assert_eq!(initial_window_switcher_index(&snap), 2);
+
+        let logs_hits = filter_window_switcher(&snap, "worker");
+        assert!(!logs_hits.is_empty());
+        assert!(matches!(
+            logs_hits[0],
+            WindowSwitcherEntry::Tab { tab, window, .. } if tab.id.as_str() == "t3" && window.name == "work"
+        ));
+
+        let win_hits = filter_window_switcher(&snap, "work");
+        assert!(win_hits
+            .iter()
+            .any(|e| matches!(e, WindowSwitcherEntry::Window(w) if w.name == "work")));
     }
 }

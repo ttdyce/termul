@@ -157,7 +157,7 @@ Switch to the last used window.
 .BR "c" " / " "x" " / " "r"
 Create new tab / close split or tab / rename active tab.
 .TP
-.BR "\e" " or " "v" " / " "\-" " or " "s"
+.BR "\e" " / " "\-"
 Split right (horizontal) / split down (vertical).
 .TP
 .BR "h" ", " "j" ", " "k" ", " "l" " or Arrow keys / " ";"
@@ -182,7 +182,7 @@ Archive active tab / open Archive Drawer.
 Previous tab / next tab / focus tab N or last / last used tab.
 .TP
 .BR "w" " / " "m" " / " "W" " / " "R" " / " "X" " / " "(" " / " ")"
-Window switcher / move active tab to another window / create / rename / delete / prev window / next window.
+Window & tab switcher / move active tab to another window / create / rename / delete / prev window / next window.
 .TP
 .BR "p" " / " ":" " or " "Space" " / " "?"
 Recent Tab Switcher / Command Palette / Keyboard Shortcuts overlay.
@@ -255,10 +255,11 @@ All text inputs and forwarded shell prompts support cursor movement and editing 
 .BR Opt+Backspace / Delete ,
 and
 .BR Cmd+Backspace / Delete .
+Pasting text that contains newlines prompts for confirmation before sending to the active pane (configurable via \fBconfirm_paste_newlines = true\fR).
 .SH FILES
 .TP
 .I ~/.config/termul/config.toml
-User configuration (theme, status bar placement/width, \fB[padding]\fR viewport margins \fBleft\fR/\fBright\fR/\fBbottom\fR/\fBtop\fR — also configurable live in Settings via \fBCmd+,\fR, Nerd Fonts, \fBdefault_shell\fR, \fBset_titles\fR, \fBuse_pane_title\fR, \fBvim_navigator\fR, \fBrepeat_timeout_ms\fR, single or multi-key \fB[keys]\fR aliases, \fB[keys.prefix_chords]\fR remapping, archive timeouts, SSH badges).
+User configuration (theme, status bar placement/width, \fB[padding]\fR viewport margins \fBleft\fR/\fBright\fR/\fBbottom\fR/\fBtop\fR — also configurable live in Settings via \fBCmd+,\fR, Nerd Fonts, \fBdefault_shell\fR, \fBset_titles\fR, \fBuse_pane_title\fR, \fBvim_navigator\fR, \fBrepeat_timeout_ms\fR, \fBconfirm_paste_newlines\fR, single or multi-key \fB[keys]\fR aliases, \fB[keys.prefix_chords]\fR remapping, archive timeouts, SSH badges).
 .TP
 .I ~/.ssh/config
 SSH host aliases discovered automatically for the SSH picker and \fBtermul ssh\fR.

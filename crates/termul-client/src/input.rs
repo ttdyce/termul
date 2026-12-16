@@ -1,9 +1,10 @@
 use crate::overlays::{
     filter_archived_tabs, filter_extracted_items, filter_favorites, filter_key_bindings,
     filter_move_tab_windows, filter_palette_entries, filter_pane_picker_tabs,
-    filter_ssh_hosts, recent_tab_list, OverlayState, OverlayTrigger, PaletteAction,
+    filter_ssh_hosts, filter_window_switcher, initial_window_switcher_index,
+    paste_contains_newline, recent_tab_list, OverlayState, OverlayTrigger, PaletteAction,
     PaneTransferMode, PromptKind, ScrollbackSearchDir, ScrollbackState, TextInput,
-    TextInputOutcome, SETTINGS_ROW_COUNT,
+    TextInputOutcome, WindowSwitcherEntry, SETTINGS_ROW_COUNT,
 };
 use crate::renderer::{HitRegions, SelectionOverlay, SplitGrid, TabDragOverlay};
 use crossterm::event::{
@@ -822,6 +823,11 @@ impl InputController {
                 self.mouse.selecting = None;
             }
         }
+        if let OverlayState::PasteConfirm { ref split_id, .. } = self.overlay {
+            if snap.splits.iter().all(|sp| &sp.id != split_id) {
+                self.overlay = OverlayState::None;
+            }
+        }
         if let OverlayState::Scrollback(ref sb) = self.overlay {
             if snap.tabs.is_empty() || snap.focused_split != sb.split_id {
                 let sid = sb.split_id.clone();
@@ -990,6 +996,7 @@ impl InputController {
                 | OverlayState::RecentTabSwitcher { .. }
                 | OverlayState::Settings { .. }
                 | OverlayState::PinnedCloseConfirm
+                | OverlayState::PasteConfirm { .. }
                 | OverlayState::DeleteWindowConfirm { .. } => {
                     return InputOutcome::None;
                 }
@@ -998,6 +1005,13 @@ impl InputController {
         if let Some(s) = snap {
             if !s.focused_split.as_str().is_empty() {
                 self.mouse.selecting = None;
+                if self.config.confirm_paste_newlines && paste_contains_newline(&text) {
+                    self.set_overlay(OverlayState::PasteConfirm {
+                        split_id: s.focused_split.clone(),
+                        text,
+                    });
+                    return InputOutcome::Redraw;
+                }
                 return InputOutcome::Send(ClientMsg::Paste {
                     split_id: s.focused_split.clone(),
                     text,
@@ -1588,6 +1602,9 @@ impl InputController {
             12 => {
                 next.use_pane_title = !next.use_pane_title;
             }
+            13 => {
+                next.confirm_paste_newlines = !next.confirm_paste_newlines;
+            }
             _ => return InputOutcome::Redraw,
         }
         self.apply_config(&next);
@@ -1692,6 +1709,16 @@ impl InputController {
                 KeyCode::Char('n' | 'N') if is_plain_text_mod => InputOutcome::Redraw,
                 _ => {
                     self.overlay = OverlayState::PinnedCloseConfirm;
+                    InputOutcome::None
+                }
+            },
+            OverlayState::PasteConfirm { split_id, text } => match key.code {
+                KeyCode::Enter | KeyCode::Char('y' | 'Y') if is_plain_text_mod => {
+                    InputOutcome::Send(ClientMsg::Paste { split_id, text })
+                }
+                KeyCode::Char('n' | 'N') if is_plain_text_mod => InputOutcome::Redraw,
+                _ => {
+                    self.overlay = OverlayState::PasteConfirm { split_id, text };
                     InputOutcome::None
                 }
             },
@@ -2278,17 +2305,12 @@ impl InputController {
                 let Some(s) = snap else {
                     return InputOutcome::Redraw;
                 };
-                let q_lower = query.as_str().to_lowercase();
-                let filtered: Vec<_> = s
-                    .windows
-                    .iter()
-                    .filter(|w| q_lower.is_empty() || w.name.to_lowercase().contains(&q_lower))
-                    .collect();
-                selected = selected.min(filtered.len().saturating_sub(1));
+                let entries = filter_window_switcher(s, query.as_str());
+                selected = selected.min(entries.len().saturating_sub(1));
                 match key.code {
                     KeyCode::Down => {
-                        if !filtered.is_empty() {
-                            selected = (selected + 1).min(filtered.len() - 1);
+                        if !entries.is_empty() {
+                            selected = (selected + 1).min(entries.len() - 1);
                         }
                         self.overlay = OverlayState::WindowSwitcher { query, selected };
                         InputOutcome::Redraw
@@ -2300,17 +2322,27 @@ impl InputController {
                     }
                     KeyCode::Enter => {
                         let trimmed = query.as_str().trim();
-                        let name =
-                            if !trimmed.is_empty() && filtered.iter().all(|w| w.name != trimmed) {
-                                trimmed.to_string()
-                            } else if let Some(w) = filtered.get(selected) {
-                                w.name.clone()
-                            } else {
-                                return InputOutcome::Redraw;
-                            };
-                        InputOutcome::Send(ClientMsg::Action(CommandAction::SwitchOrCreateWindow(
-                            name,
-                        )))
+                        match entries.get(selected) {
+                            Some(WindowSwitcherEntry::Window(w)) => {
+                                InputOutcome::Send(ClientMsg::Action(
+                                    CommandAction::SwitchOrCreateWindow(w.name.clone()),
+                                ))
+                            }
+                            Some(WindowSwitcherEntry::Tab { tab, .. }) => {
+                                InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(
+                                    tab.id.clone(),
+                                )))
+                            }
+                            None => {
+                                if !trimmed.is_empty() {
+                                    InputOutcome::Send(ClientMsg::Action(
+                                        CommandAction::SwitchOrCreateWindow(trimmed.to_string()),
+                                    ))
+                                } else {
+                                    InputOutcome::Redraw
+                                }
+                            }
+                        }
                     }
                     KeyCode::Char('n' | 'N') if key.modifiers == KeyModifiers::CONTROL => {
                         self.set_overlay(OverlayState::TextPrompt {
@@ -2320,18 +2352,27 @@ impl InputController {
                         InputOutcome::Redraw
                     }
                     KeyCode::Char('r' | 'R') if key.modifiers == KeyModifiers::CONTROL => {
-                        if let Some(w) = filtered.get(selected) {
-                            let wid = w.id.clone();
-                            let wname = w.name.clone();
-                            self.set_overlay(OverlayState::TextPrompt {
-                                kind: PromptKind::RenameWindow {
-                                    id: wid,
-                                    current_name: wname.clone(),
-                                },
-                                input: TextInput::new(wname),
-                            });
-                        } else {
-                            self.overlay = OverlayState::WindowSwitcher { query, selected };
+                        match entries.get(selected) {
+                            Some(WindowSwitcherEntry::Window(w)) => {
+                                let wid = w.id.clone();
+                                let wname = w.name.clone();
+                                self.set_overlay(OverlayState::TextPrompt {
+                                    kind: PromptKind::RenameWindow {
+                                        id: wid,
+                                        current_name: wname.clone(),
+                                    },
+                                    input: TextInput::new(wname),
+                                });
+                            }
+                            Some(WindowSwitcherEntry::Tab { tab, .. }) => {
+                                self.set_overlay(OverlayState::TextPrompt {
+                                    kind: PromptKind::RenameTab(tab.id.clone()),
+                                    input: TextInput::new(tab.title.clone()),
+                                });
+                            }
+                            None => {
+                                self.overlay = OverlayState::WindowSwitcher { query, selected };
+                            }
                         }
                         InputOutcome::Redraw
                     }
@@ -2339,7 +2380,7 @@ impl InputController {
                         if (key.code == KeyCode::Delete && key.modifiers.is_empty())
                             || key.modifiers == KeyModifiers::CONTROL =>
                     {
-                        if let Some(w) = filtered.get(selected) {
+                        if let Some(WindowSwitcherEntry::Window(w)) = entries.get(selected) {
                             let wid = w.id.clone();
                             let wname = w.name.clone();
                             self.trigger_delete_window(wid, wname, s)
@@ -3752,7 +3793,7 @@ impl InputController {
             OverlayTrigger::WindowSwitcher => {
                 self.set_overlay(OverlayState::WindowSwitcher {
                     query: TextInput::default(),
-                    selected: 0,
+                    selected: snap.map_or(0, initial_window_switcher_index),
                 });
                 InputOutcome::Redraw
             }
@@ -5761,12 +5802,14 @@ mod tests {
                 name: "main".into(),
                 tab_count: 1,
                 is_current: true,
+                tabs: Vec::new(),
             },
             WindowSummary {
                 id: WindowId::from("w2"),
                 name: "work".into(),
                 tab_count: 2,
                 is_current: false,
+                tabs: Vec::new(),
             },
         ];
 
@@ -6156,18 +6199,21 @@ mod tests {
                 name: "main".into(),
                 tab_count: 2,
                 is_current: true,
+                tabs: Vec::new(),
             },
             WindowSummary {
                 id: WindowId::from("w2"),
                 name: "work".into(),
                 tab_count: 1,
                 is_current: false,
+                tabs: Vec::new(),
             },
             WindowSummary {
                 id: WindowId::from("w3"),
                 name: "ops".into(),
                 tab_count: 1,
                 is_current: false,
+                tabs: Vec::new(),
             },
         ];
 
@@ -6253,12 +6299,14 @@ mod tests {
                 name: "main".into(),
                 tab_count: 2,
                 is_current: true,
+                tabs: Vec::new(),
             },
             WindowSummary {
                 id: WindowId::from("w2"),
                 name: "work".into(),
                 tab_count: 1,
                 is_current: false,
+                tabs: Vec::new(),
             },
         ];
         snap.favorites = vec![FavoriteSummary {
@@ -8215,12 +8263,14 @@ mod tests {
                 name: "main".into(),
                 tab_count: 2,
                 is_current: true,
+                tabs: Vec::new(),
             },
             WindowSummary {
                 id: WindowId::from("w2"),
                 name: "ops".into(),
                 tab_count: 1,
                 is_current: false,
+                tabs: Vec::new(),
             },
         ];
         snap.tabs = vec![
@@ -8478,5 +8528,237 @@ mod tests {
             press_rel_ctrl,
             InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref id))) if id == &TabId::from("t2")
         ));
+    }
+
+    #[test]
+    fn split_defaults_drop_v_and_s_while_custom_config_works() {
+        let snap = sample_snapshot();
+        let mut ctrl = InputController::default();
+
+        for ch in ['v', 's'] {
+            ctrl.handle_key(
+                KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+                Some(&snap),
+            );
+            let out = ctrl.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), Some(&snap));
+            assert!(!ctrl.prefix_active);
+            assert!(
+                matches!(out, InputOutcome::Redraw),
+                "default Prefix+{ch} must not split"
+            );
+        }
+
+        // Prefix+\ and Prefix+- remain default split chords
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(
+            ctrl.handle_key(KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::NONE), Some(&snap)),
+            InputOutcome::Send(ClientMsg::Action(CommandAction::Split(Axis::Horizontal)))
+        ));
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(
+            ctrl.handle_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE), Some(&snap)),
+            InputOutcome::Send(ClientMsg::Action(CommandAction::Split(Axis::Vertical)))
+        ));
+
+        // Explicit user config can still bind v / s
+        let mut cfg = Config::default();
+        cfg.keys.prefix_chords.split_horizontal = KeyBindingList::from_slice(&["\\", "v"]);
+        cfg.keys.prefix_chords.split_vertical = KeyBindingList::from_slice(&["-", "s"]);
+        ctrl.apply_config(&cfg);
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(
+            ctrl.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), Some(&snap)),
+            InputOutcome::Send(ClientMsg::Action(CommandAction::Split(Axis::Horizontal)))
+        ));
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        assert!(matches!(
+            ctrl.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), Some(&snap)),
+            InputOutcome::Send(ClientMsg::Action(CommandAction::Split(Axis::Vertical)))
+        ));
+    }
+
+    #[test]
+    fn window_switcher_switches_tabs_across_windows_and_guards_tab_delete() {
+        use termul_proto::{TabSummary, WindowSummary};
+        let make_tab = |id: &str, title: &str, active: bool| TabSummary {
+            id: TabId::from(id),
+            title: title.into(),
+            pinned: false,
+            is_favorite: false,
+            split_count: 1,
+            is_active: active,
+            preview: None,
+        };
+        let mut snap = sample_snapshot();
+        snap.active_tab = TabId::from("t2");
+        snap.windows = vec![
+            WindowSummary {
+                id: WindowId::from("w1"),
+                name: "main".into(),
+                tab_count: 2,
+                is_current: true,
+                tabs: vec![
+                    make_tab("t1", "shell", false),
+                    make_tab("t2", "editor", true),
+                ],
+            },
+            WindowSummary {
+                id: WindowId::from("w2"),
+                name: "work".into(),
+                tab_count: 1,
+                is_current: false,
+                tabs: vec![make_tab("t3", "deploy-logs", true)],
+            },
+        ];
+
+        let mut ctrl = InputController::default();
+        // Prefix + w opens WindowSwitcher pre-selected on current window's active tab ("t2", idx 2)
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::WindowSwitcher { selected: 2, .. }
+        ));
+
+        // Delete on a tab row does NOT open DeleteWindowConfirm
+        ctrl.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(ctrl.overlay, OverlayState::WindowSwitcher { .. }));
+
+        // Ctrl+R on a tab row opens RenameTab
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL), Some(&snap));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::TextPrompt {
+                kind: PromptKind::RenameTab(ref tid),
+                ref input,
+            } if tid == &TabId::from("t2") && input.as_str() == "editor"
+        ));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), Some(&snap));
+
+        // Reopen, move Down twice (past "work" header to "deploy-logs") and press Enter -> FocusTab("t3")
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE), Some(&snap));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), Some(&snap));
+        ctrl.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), Some(&snap));
+        let focus_out = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            focus_out,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref tid))) if tid == &TabId::from("t3")
+        ));
+
+        // Fuzzy filter by tab title -> Enter sends FocusTab("t3")
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE), Some(&snap));
+        for c in "deploy".chars() {
+            ctrl.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), Some(&snap));
+        }
+        let filtered_out = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            filtered_out,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(ref tid))) if tid == &TabId::from("t3")
+        ));
+
+        // Non-matching query + Enter creates window with that name
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        ctrl.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE), Some(&snap));
+        for c in "brandnew".chars() {
+            ctrl.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), Some(&snap));
+        }
+        let create_out = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            create_out,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::SwitchOrCreateWindow(ref name))) if name == "brandnew"
+        ));
+    }
+
+    #[test]
+    fn paste_confirm_prompts_on_newlines_and_respects_setting() {
+        let snap = sample_snapshot();
+        let mut ctrl = InputController::default();
+
+        // Single-line paste goes straight through
+        let single = ctrl.handle_paste("echo ok".into(), Some(&snap));
+        assert!(matches!(
+            single,
+            InputOutcome::Send(ClientMsg::Paste { ref text, .. }) if text == "echo ok"
+        ));
+        assert!(!ctrl.overlay.is_open());
+
+        // Multiline pastes (\n, \r, \r\n) open PasteConfirm; 'y' / Enter sends, 'n' / Esc cancels
+        for payload in ["rm -rf /\n", "line1\rline2", "line1\r\nline2"] {
+            let prompt = ctrl.handle_paste(payload.into(), Some(&snap));
+            assert!(matches!(prompt, InputOutcome::Redraw));
+            assert!(matches!(
+                ctrl.overlay,
+                OverlayState::PasteConfirm { ref text, .. } if text == payload
+            ));
+            let cancel = ctrl.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), Some(&snap));
+            assert!(matches!(cancel, InputOutcome::Redraw));
+            assert!(!ctrl.overlay.is_open());
+
+            ctrl.handle_paste(payload.into(), Some(&snap));
+            let esc = ctrl.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), Some(&snap));
+            assert!(matches!(esc, InputOutcome::Redraw));
+            assert!(!ctrl.overlay.is_open());
+
+            ctrl.handle_paste(payload.into(), Some(&snap));
+            let confirm_y = ctrl.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), Some(&snap));
+            assert!(matches!(
+                confirm_y,
+                InputOutcome::Send(ClientMsg::Paste { ref text, .. }) if text == payload
+            ));
+            assert!(!ctrl.overlay.is_open());
+
+            ctrl.handle_paste(payload.into(), Some(&snap));
+            let confirm_enter = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+            assert!(matches!(
+                confirm_enter,
+                InputOutcome::Send(ClientMsg::Paste { ref text, .. }) if text == payload
+            ));
+            assert!(!ctrl.overlay.is_open());
+        }
+
+        // sync_with_snapshot dismisses PasteConfirm if target split disappears
+        ctrl.handle_paste("echo hi\n".into(), Some(&snap));
+        assert!(matches!(ctrl.overlay, OverlayState::PasteConfirm { .. }));
+        let mut empty_snap = sample_snapshot();
+        empty_snap.splits.clear();
+        ctrl.sync_with_snapshot(&empty_snap);
+        assert!(!ctrl.overlay.is_open());
+
+        // Setting confirm_paste_newlines = false sends multiline paste directly
+        let mut cfg = Config::default();
+        cfg.confirm_paste_newlines = false;
+        ctrl.apply_config(&cfg);
+        let direct = ctrl.handle_paste("echo hi\n".into(), Some(&snap));
+        assert!(matches!(
+            direct,
+            InputOutcome::Send(ClientMsg::Paste { ref text, .. }) if text == "echo hi\n"
+        ));
+        assert!(!ctrl.overlay.is_open());
     }
 }

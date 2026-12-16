@@ -6,7 +6,7 @@ use termul_core::{
     TabBarPosition, TabId, WindowId,
 };
 
-pub const PROTOCOL_VERSION: u16 = 11;
+pub const PROTOCOL_VERSION: u16 = 12;
 
 pub const FLAG_BOLD: u16 = 1 << 0;
 pub const FLAG_ITALIC: u16 = 1 << 1;
@@ -445,12 +445,14 @@ pub enum PreviewNode {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowSummary {
     pub id: WindowId,
     pub name: String,
     pub tab_count: usize,
     pub is_current: bool,
+    #[serde(default)]
+    pub tabs: Vec<TabSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
