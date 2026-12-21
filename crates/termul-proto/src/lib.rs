@@ -6,7 +6,7 @@ use termul_core::{
     TabBarPosition, TabId, WindowId,
 };
 
-pub const PROTOCOL_VERSION: u16 = 12;
+pub const PROTOCOL_VERSION: u16 = 13;
 
 pub const FLAG_BOLD: u16 = 1 << 0;
 pub const FLAG_ITALIC: u16 = 1 << 1;
@@ -133,6 +133,9 @@ pub enum ClientMsg {
         query: String,
         mode: SearchMode,
     },
+    GlobalSearch {
+        query: String,
+    },
     ExtractPaneItems {
         split_id: SplitId,
     },
@@ -258,6 +261,7 @@ pub enum CommandAction {
     NextLayout,
     ApplyLayout(LayoutPreset),
     ToggleZoom,
+    ToggleSyncTyping,
     TogglePin(Option<TabId>),
     PinAllTabs,
     FocusLastTab,
@@ -340,6 +344,10 @@ pub enum ServerMsg {
         matches: Vec<SearchHit>,
         error: Option<String>,
     },
+    GlobalSearchResults {
+        query: String,
+        hits: Vec<GlobalSearchHit>,
+    },
     ExtractedItems {
         split_id: SplitId,
         items: Vec<ExtractedItem>,
@@ -409,6 +417,24 @@ pub struct SearchHit {
     pub matched_text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalSearchHit {
+    pub window_id: WindowId,
+    pub window_name: String,
+    pub tab_id: TabId,
+    pub tab_index: usize,
+    pub tab_title: String,
+    pub split_id: SplitId,
+    pub split_index: usize,
+    pub split_count: usize,
+    pub is_current_window: bool,
+    pub row: u16,
+    pub start_col: u16,
+    pub end_col: u16,
+    pub preview: String,
+    pub matched_text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiSnapshot {
     pub window_id: WindowId,
@@ -418,6 +444,8 @@ pub struct UiSnapshot {
     pub tabs: Vec<TabSummary>,
     pub focused_split: SplitId,
     pub zoomed: bool,
+    #[serde(default)]
+    pub sync_typing: bool,
     pub splits: Vec<SplitLayoutInfo>,
     pub borders: Vec<BorderSegment>,
     pub focused_ssh: Option<SshContext>,

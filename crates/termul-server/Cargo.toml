@@ -15,3 +15,5 @@ notify.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 regex-automata.workspace = true
+unicode-width.workspace = true
+zstd.workspace = true

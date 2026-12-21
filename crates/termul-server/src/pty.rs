@@ -1,3 +1,4 @@
+use crate::state::DaemonEvent;
 use anyhow::{Context, Result};
 use nix::pty::{openpty, Winsize};
 use std::collections::VecDeque;
@@ -6,13 +7,15 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use termul_core::SplitId;
+use termul_core::{PtyId, SplitId};
 use tokio::sync::mpsc;
 
 /// Maximum buffered outbound PTY write bytes per split before rejecting with `WouldBlock`.
 const MAX_WRITE_QUEUE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum reads per PTY per poll cycle so a noisy pane cannot starve other panes.
+const MAX_READS_PER_TURN: usize = 4;
 
 struct WriteQueue {
     chunks: VecDeque<Vec<u8>>,
@@ -66,7 +69,7 @@ impl WriteQueue {
 
 pub struct PtyHandle {
     master_fd: Arc<OwnedFd>,
-    wake_wr: OwnedFd,
+    wake_wr: Arc<OwnedFd>,
     write_queue: Arc<Mutex<WriteQueue>>,
     shutdown_flag: Arc<AtomicBool>,
     reaped_flag: Arc<AtomicBool>,
@@ -83,8 +86,8 @@ impl PtyHandle {
         Arc::clone(&self.master_fd)
     }
 
-    /// Enqueues `bytes` for non-blocking delivery to the PTY master by the I/O thread.
-    /// Never blocks on the PTY kernel buffer (preventing Tokio event-loop deadlocks).
+    /// Enqueues `bytes` for non-blocking delivery to the PTY master by the shared I/O mux thread.
+    /// Never blocks on the PTY kernel buffer (preventing event-loop deadlocks).
     pub fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
@@ -102,7 +105,7 @@ impl PtyHandle {
                 .unwrap_or_else(|e| e.into_inner());
             q.push(bytes)?;
         }
-        self.signal_wake();
+        signal_wake(&self.wake_wr);
         Ok(())
     }
 
@@ -122,7 +125,7 @@ impl PtyHandle {
     }
 
     /// Sends `SIGHUP` to the active foreground process group, shell process group, and child PID,
-    /// and signals the I/O thread to shut down, close the master FD, and reap the child.
+    /// and signals the mux thread to close the master FD and reap the child.
     pub fn send_sighup(&self) {
         self.shutdown_flag.store(true, Ordering::Release);
         if !self.reaped_flag.load(Ordering::Acquire) {
@@ -133,25 +136,25 @@ impl PtyHandle {
                 libc::SIGHUP,
             );
         }
-        self.signal_wake();
-    }
-
-    fn signal_wake(&self) {
-        let byte = 1u8;
-        unsafe {
-            let _ = libc::write(
-                self.wake_wr.as_raw_fd(),
-                (&byte as *const u8).cast::<libc::c_void>(),
-                1,
-            );
-        }
+        signal_wake(&self.wake_wr);
     }
 }
 
 impl Drop for PtyHandle {
     fn drop(&mut self) {
         self.shutdown_flag.store(true, Ordering::Release);
-        self.signal_wake();
+        signal_wake(&self.wake_wr);
+    }
+}
+
+fn signal_wake(wake_wr: &OwnedFd) {
+    let byte = 1u8;
+    unsafe {
+        let _ = libc::write(
+            wake_wr.as_raw_fd(),
+            (&byte as *const u8).cast::<libc::c_void>(),
+            1,
+        );
     }
 }
 
@@ -230,15 +233,77 @@ fn ensure_fd_above_stdio(fd: OwnedFd) -> std::io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(duped) })
 }
 
-/// Spawns a POSIX PTY running `command` (or `default_shell` / `$SHELL`) in `cwd` and streams its output.
-pub fn spawn_pty(
+enum PtySink {
+    Raw(mpsc::Sender<Vec<u8>>),
+    Daemon {
+        split_id: SplitId,
+        pty_id: PtyId,
+        event_tx: mpsc::Sender<DaemonEvent>,
+    },
+}
+
+struct MuxEntry {
+    master_fd: Arc<OwnedFd>,
+    write_queue: Arc<Mutex<WriteQueue>>,
+    shutdown_flag: Arc<AtomicBool>,
+    reaped_flag: Arc<AtomicBool>,
+    child: std::process::Child,
+    child_pid: i32,
+    shell_pgid: i32,
+    sink: PtySink,
+    pending_chunk: Option<Vec<u8>>,
+}
+
+struct ReapingChild {
+    child: std::process::Child,
+    shell_pgid: i32,
+    fg_pgid: i32,
+    deadline: Instant,
+    reaped_flag: Arc<AtomicBool>,
+}
+
+struct PtyMux {
+    wake_wr: Arc<OwnedFd>,
+    incoming: Arc<Mutex<Vec<MuxEntry>>>,
+}
+
+fn global_pty_mux() -> Result<&'static PtyMux> {
+    static MUX: OnceLock<PtyMux> = OnceLock::new();
+    static INIT_LOCK: Mutex<()> = Mutex::new(());
+
+    if let Some(m) = MUX.get() {
+        return Ok(m);
+    }
+    let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = MUX.get() {
+        return Ok(m);
+    }
+
+    let (wake_rd, wake_wr) = create_wake_pipe().context("create shared PTY mux wakeup pipe")?;
+    let wake_wr = Arc::new(wake_wr);
+    let incoming: Arc<Mutex<Vec<MuxEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    let mux_incoming = Arc::clone(&incoming);
+
+    std::thread::Builder::new()
+        .name("pty-mux".to_string())
+        .spawn(move || run_pty_mux_loop(wake_rd, mux_incoming))
+        .context("failed to spawn shared pty-mux thread")?;
+
+    let _ = MUX.set(PtyMux { wake_wr, incoming });
+    Ok(MUX.get().expect("MUX just initialized"))
+}
+
+fn spawn_pty_common(
     cwd: &Path,
     command: Option<&[String]>,
     default_shell: Option<&str>,
     cols: u16,
     rows: u16,
     split_id: &SplitId,
-) -> Result<(PtyHandle, mpsc::Receiver<Vec<u8>>)> {
+    sink: PtySink,
+) -> Result<PtyHandle> {
+    let mux = global_pty_mux()?;
+
     let ws = Winsize {
         ws_row: rows.max(1),
         ws_col: cols.max(1),
@@ -257,8 +322,6 @@ pub fn spawn_pty(
         ensure_fd_above_stdio(pty.slave).context("relocate PTY slave FD above stdio")?;
     let master_raw = master_fd.as_raw_fd();
     let slave_raw = slave_fd.as_raw_fd();
-
-    let (wake_rd, wake_wr) = create_wake_pipe().context("create PTY wakeup pipe")?;
 
     let effective_cwd = if cwd.is_dir() {
         cwd.to_path_buf()
@@ -333,272 +396,423 @@ pub fn spawn_pty(
     let shell_pgid = child_pid;
     drop(slave_fd);
 
-    let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
     let write_queue = Arc::new(Mutex::new(WriteQueue::new()));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let reaped_flag = Arc::new(AtomicBool::new(false));
 
-    let io_master = Arc::clone(&master_fd);
-    let io_write_queue = Arc::clone(&write_queue);
-    let io_shutdown = Arc::clone(&shutdown_flag);
-    let io_reaped = Arc::clone(&reaped_flag);
-
-    let spawn_res = std::thread::Builder::new()
-        .name(format!("pty-io-{}", split_id.as_str()))
-        .spawn(move || {
-            run_pty_io_loop(
-                io_master,
-                wake_rd,
-                io_write_queue,
-                io_shutdown,
-                io_reaped,
-                child,
-                child_pid,
-                shell_pgid,
-                tx,
-            );
-        });
-
-    if let Err(err) = spawn_res {
-        // Avoid leaking an orphan/zombie child if thread creation fails.
-        signal_pty_processes(master_fd.as_raw_fd(), child_pid, shell_pgid, libc::SIGKILL);
-        unsafe {
-            let mut status: libc::c_int = 0;
-            libc::waitpid(child_pid, &mut status, 0);
-        }
-        return Err(err).context("failed to spawn pty io thread");
-    }
-
-    Ok((
-        PtyHandle {
-            master_fd,
-            wake_wr,
-            write_queue,
-            shutdown_flag,
-            reaped_flag,
+    {
+        let mut guard = mux.incoming.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(MuxEntry {
+            master_fd: Arc::clone(&master_fd),
+            write_queue: Arc::clone(&write_queue),
+            shutdown_flag: Arc::clone(&shutdown_flag),
+            reaped_flag: Arc::clone(&reaped_flag),
+            child,
             child_pid,
             shell_pgid,
-        },
-        rx,
-    ))
+            sink,
+            pending_chunk: None,
+        });
+    }
+    signal_wake(&mux.wake_wr);
+
+    Ok(PtyHandle {
+        master_fd,
+        wake_wr: Arc::clone(&mux.wake_wr),
+        write_queue,
+        shutdown_flag,
+        reaped_flag,
+        child_pid,
+        shell_pgid,
+    })
 }
 
+/// Spawns a POSIX PTY running `command` (or `default_shell` / `$SHELL`) in `cwd` and streams
+/// its output over a dedicated receiver (used by unit tests).
+#[allow(dead_code)]
+pub fn spawn_pty(
+    cwd: &Path,
+    command: Option<&[String]>,
+    default_shell: Option<&str>,
+    cols: u16,
+    rows: u16,
+    split_id: &SplitId,
+) -> Result<(PtyHandle, mpsc::Receiver<Vec<u8>>)> {
+    let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
+    let handle = spawn_pty_common(
+        cwd,
+        command,
+        default_shell,
+        cols,
+        rows,
+        split_id,
+        PtySink::Raw(tx),
+    )?;
+    Ok((handle, rx))
+}
+
+/// Spawns a POSIX PTY that delivers output and exit notifications directly into the daemon's
+/// `DaemonEvent` channel on the single shared `pty-mux` thread (zero per-PTY threads or tasks).
 #[allow(clippy::too_many_arguments)]
-fn run_pty_io_loop(
-    master_fd: Arc<OwnedFd>,
-    wake_rd: OwnedFd,
-    write_queue: Arc<Mutex<WriteQueue>>,
-    shutdown_flag: Arc<AtomicBool>,
-    reaped_flag: Arc<AtomicBool>,
-    mut child: std::process::Child,
-    child_pid: i32,
-    shell_pgid: i32,
-    tx: mpsc::Sender<Vec<u8>>,
-) {
-    let raw_master = master_fd.as_raw_fd();
-    let raw_wake = wake_rd.as_raw_fd();
-    let mut buf = [0u8; 16 * 1024];
+pub fn spawn_pty_for_daemon(
+    cwd: &Path,
+    command: Option<&[String]>,
+    default_shell: Option<&str>,
+    cols: u16,
+    rows: u16,
+    split_id: &SplitId,
+    pty_id: PtyId,
+    event_tx: mpsc::Sender<DaemonEvent>,
+) -> Result<PtyHandle> {
+    spawn_pty_common(
+        cwd,
+        command,
+        default_shell,
+        cols,
+        rows,
+        split_id,
+        PtySink::Daemon {
+            split_id: split_id.clone(),
+            pty_id,
+            event_tx,
+        },
+    )
+}
 
-    'io: loop {
-        if shutdown_flag.load(Ordering::Acquire) {
-            break 'io;
-        }
+enum SendOutcome {
+    Sent,
+    Full(Vec<u8>),
+    Closed,
+}
 
-        let has_pending_write = !write_queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty();
-
-        let mut pollfds = [
-            libc::pollfd {
-                fd: raw_wake,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: raw_master,
-                events: libc::POLLIN | if has_pending_write { libc::POLLOUT } else { 0 },
-                revents: 0,
-            },
-        ];
-
-        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
+fn try_send_chunk(sink: &PtySink, chunk: Vec<u8>) -> SendOutcome {
+    match sink {
+        PtySink::Raw(tx) => match tx.try_send(chunk) {
+            Ok(()) => SendOutcome::Sent,
+            Err(mpsc::error::TrySendError::Full(b)) => SendOutcome::Full(b),
+            Err(mpsc::error::TrySendError::Closed(_)) => SendOutcome::Closed,
+        },
+        PtySink::Daemon {
+            split_id,
+            pty_id,
+            event_tx,
+        } => match event_tx.try_send(DaemonEvent::PtyOutput {
+            split_id: split_id.clone(),
+            pty_id: *pty_id,
+            bytes: chunk,
+        }) {
+            Ok(()) => SendOutcome::Sent,
+            Err(mpsc::error::TrySendError::Full(DaemonEvent::PtyOutput { bytes, .. })) => {
+                SendOutcome::Full(bytes)
             }
-            break 'io;
-        }
-
-        if (pollfds[0].revents & libc::POLLIN) != 0 {
-            drain_pipe(raw_wake);
-            if shutdown_flag.load(Ordering::Acquire) {
-                break 'io;
-            }
-        }
-
-        if (pollfds[1].revents & libc::POLLOUT) != 0 {
-            let mut q = write_queue.lock().unwrap_or_else(|e| e.into_inner());
-            while let Some(slice) = q.front_slice() {
-                let n = unsafe {
-                    libc::write(raw_master, slice.as_ptr().cast::<libc::c_void>(), slice.len())
-                };
-                if n > 0 {
-                    q.consume(n as usize);
-                } else if n == 0 {
-                    // Guard against infinite spin on zero-byte write.
-                    drop(q);
-                    break 'io;
-                } else {
-                    let err = std::io::Error::last_os_error();
-                    let raw = err.raw_os_error();
-                    if raw == Some(libc::EINTR) {
-                        continue;
-                    }
-                    if raw == Some(libc::EAGAIN) || raw == Some(libc::EWOULDBLOCK) {
-                        break;
-                    }
-                    drop(q);
-                    break 'io;
-                }
-            }
-        }
-
-        if (pollfds[1].revents & libc::POLLIN) != 0 {
-            loop {
-                if shutdown_flag.load(Ordering::Acquire) {
-                    break 'io;
-                }
-                let n = unsafe {
-                    libc::read(raw_master, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len())
-                };
-                if n > 0 {
-                    let mut chunk = buf[..n as usize].to_vec();
-                    // Deliver with backpressure while staying interruptible on shutdown.
-                    loop {
-                        match tx.try_send(chunk) {
-                            Ok(()) => break,
-                            Err(mpsc::error::TrySendError::Closed(_)) => break 'io,
-                            Err(mpsc::error::TrySendError::Full(returned)) => {
-                                chunk = returned;
-                                if shutdown_flag.load(Ordering::Acquire) {
-                                    break 'io;
-                                }
-                                let mut wfd = libc::pollfd {
-                                    fd: raw_wake,
-                                    events: libc::POLLIN,
-                                    revents: 0,
-                                };
-                                let _ = unsafe { libc::poll(&mut wfd, 1, 5) };
-                                if (wfd.revents & libc::POLLIN) != 0 {
-                                    drain_pipe(raw_wake);
-                                    if shutdown_flag.load(Ordering::Acquire) {
-                                        break 'io;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else if n == 0 {
-                    break 'io;
-                } else {
-                    let err = std::io::Error::last_os_error();
-                    let raw = err.raw_os_error();
-                    if raw == Some(libc::EINTR) {
-                        continue;
-                    }
-                    if raw == Some(libc::EAGAIN) || raw == Some(libc::EWOULDBLOCK) {
-                        break;
-                    }
-                    // EIO is normal on Linux when the slave PTY closes.
-                    break 'io;
-                }
-            }
-        } else if (pollfds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
-            break 'io;
-        }
+            Err(mpsc::error::TrySendError::Full(_)) => unreachable!(),
+            Err(mpsc::error::TrySendError::Closed(_)) => SendOutcome::Closed,
+        },
     }
+}
 
-    let forced_shutdown = shutdown_flag.load(Ordering::Acquire);
+fn finish_entry(
+    mut entry: MuxEntry,
+    pending_exits: &mut Vec<(SplitId, PtyId, mpsc::Sender<DaemonEvent>)>,
+    reaping: &mut Vec<ReapingChild>,
+) {
+    let forced_shutdown = entry.shutdown_flag.load(Ordering::Acquire);
+    let raw_master = entry.master_fd.as_raw_fd();
     let fg_pgid = unsafe { libc::tcgetpgrp(raw_master) };
 
     // Release our reference to the master FD BEFORE reaping so the kernel tears down
     // the PTY pair and delivers SIGHUP to the controlling terminal's foreground group.
-    drop(master_fd);
-    drop(wake_rd);
-    drop(tx);
+    drop(entry.master_fd);
 
-    reap_child(
-        &mut child,
-        child_pid,
-        shell_pgid,
-        fg_pgid,
-        forced_shutdown,
-        &reaped_flag,
-    );
-}
+    if let PtySink::Daemon {
+        split_id,
+        pty_id,
+        event_tx,
+    } = entry.sink
+    {
+        match event_tx.try_send(DaemonEvent::PtyExited {
+            split_id: split_id.clone(),
+            pty_id,
+        }) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                pending_exits.push((split_id, pty_id, event_tx));
+            }
+        }
+    }
 
-fn reap_child(
-    child: &mut std::process::Child,
-    child_pid: i32,
-    shell_pgid: i32,
-    fg_pgid: i32,
-    forced_shutdown: bool,
-    reaped_flag: &AtomicBool,
-) {
     if forced_shutdown {
         unsafe {
-            if fg_pgid > 0 && fg_pgid != shell_pgid {
+            if fg_pgid > 0 && fg_pgid != entry.shell_pgid {
                 libc::kill(-fg_pgid, libc::SIGHUP);
             }
-            if shell_pgid > 0 {
-                libc::kill(-shell_pgid, libc::SIGHUP);
+            if entry.shell_pgid > 0 {
+                libc::kill(-entry.shell_pgid, libc::SIGHUP);
             }
-            if child_pid > 0 {
-                libc::kill(child_pid, libc::SIGHUP);
+            if entry.child_pid > 0 {
+                libc::kill(entry.child_pid, libc::SIGHUP);
             }
         }
     }
 
-    let grace = if forced_shutdown {
-        Duration::from_millis(300)
-    } else {
-        Duration::from_millis(500)
-    };
-    let deadline = Instant::now() + grace;
+    match entry.child.try_wait() {
+        Ok(Some(_)) | Err(_) => {
+            entry.reaped_flag.store(true, Ordering::Release);
+        }
+        Ok(None) => {
+            let grace = if forced_shutdown {
+                Duration::from_millis(300)
+            } else {
+                Duration::from_millis(500)
+            };
+            reaping.push(ReapingChild {
+                child: entry.child,
+                shell_pgid: entry.shell_pgid,
+                fg_pgid,
+                deadline: Instant::now() + grace,
+                reaped_flag: entry.reaped_flag,
+            });
+        }
+    }
+}
 
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                reaped_flag.store(true, Ordering::Release);
-                return;
+fn poll_reaping(reaping: &mut Vec<ReapingChild>) {
+    let now = Instant::now();
+    let mut i = 0;
+    while i < reaping.len() {
+        let rc = &mut reaping[i];
+        match rc.child.try_wait() {
+            Ok(Some(_)) | Err(_) => {
+                rc.reaped_flag.store(true, Ordering::Release);
+                reaping.swap_remove(i);
+            }
+            Ok(None) if now >= rc.deadline => {
+                // Escalate to SIGKILL so a SIGHUP-ignoring process never leaks a zombie.
+                unsafe {
+                    if rc.fg_pgid > 0 && rc.fg_pgid != rc.shell_pgid {
+                        libc::kill(-rc.fg_pgid, libc::SIGKILL);
+                    }
+                    if rc.shell_pgid > 0 {
+                        libc::kill(-rc.shell_pgid, libc::SIGKILL);
+                    }
+                }
+                let _ = rc.child.kill();
+                let _ = rc.child.wait();
+                rc.reaped_flag.store(true, Ordering::Release);
+                reaping.swap_remove(i);
             }
             Ok(None) => {
-                if Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                reaped_flag.store(true, Ordering::Release);
-                return;
+                i += 1;
             }
         }
     }
+}
 
-    // Escalate to SIGKILL so a SIGHUP-ignoring process never leaks a thread or zombie.
-    unsafe {
-        if fg_pgid > 0 && fg_pgid != shell_pgid {
-            libc::kill(-fg_pgid, libc::SIGKILL);
+fn run_pty_mux_loop(wake_rd: OwnedFd, incoming: Arc<Mutex<Vec<MuxEntry>>>) {
+    let raw_wake = wake_rd.as_raw_fd();
+    let mut entries: Vec<MuxEntry> = Vec::new();
+    let mut pending_exits: Vec<(SplitId, PtyId, mpsc::Sender<DaemonEvent>)> = Vec::new();
+    let mut reaping: Vec<ReapingChild> = Vec::new();
+    let mut pollfds: Vec<libc::pollfd> = Vec::new();
+    let mut to_remove: Vec<usize> = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+
+    loop {
+        // 1. Register newly spawned PTYs.
+        {
+            let mut guard = incoming.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.is_empty() {
+                entries.append(&mut *guard);
+            }
         }
-        if shell_pgid > 0 {
-            libc::kill(-shell_pgid, libc::SIGKILL);
+
+        // 2. Retry any deferred DaemonEvent::PtyExited notifications.
+        let mut ex_i = 0;
+        while ex_i < pending_exits.len() {
+            let (split_id, pty_id, tx) = &pending_exits[ex_i];
+            match tx.try_send(DaemonEvent::PtyExited {
+                split_id: split_id.clone(),
+                pty_id: *pty_id,
+            }) {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
+                    pending_exits.swap_remove(ex_i);
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    ex_i += 1;
+                }
+            }
+        }
+
+        // 3. Reap exiting children.
+        if !reaping.is_empty() {
+            poll_reaping(&mut reaping);
+        }
+
+        // 4. Retry any backpressured chunks and drop shut-down entries.
+        to_remove.clear();
+        for (idx, entry) in entries.iter_mut().enumerate() {
+            if entry.shutdown_flag.load(Ordering::Acquire) {
+                to_remove.push(idx);
+                continue;
+            }
+            if let Some(chunk) = entry.pending_chunk.take() {
+                match try_send_chunk(&entry.sink, chunk) {
+                    SendOutcome::Sent => {}
+                    SendOutcome::Full(returned) => entry.pending_chunk = Some(returned),
+                    SendOutcome::Closed => to_remove.push(idx),
+                }
+            }
+        }
+        for idx in to_remove.drain(..).rev() {
+            let entry = entries.swap_remove(idx);
+            finish_entry(entry, &mut pending_exits, &mut reaping);
+        }
+
+        // 5. Build pollfd slice: [0] is shared wakeup pipe, [1..] are active PTY masters.
+        pollfds.clear();
+        pollfds.push(libc::pollfd {
+            fd: raw_wake,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let mut any_backpressure = false;
+        for entry in &entries {
+            let has_pending_write = !entry
+                .write_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            let can_read = entry.pending_chunk.is_none();
+            if !can_read {
+                any_backpressure = true;
+            }
+            let mut events = 0;
+            if can_read {
+                events |= libc::POLLIN;
+            }
+            if has_pending_write {
+                events |= libc::POLLOUT;
+            }
+            pollfds.push(libc::pollfd {
+                fd: entry.master_fd.as_raw_fd(),
+                events,
+                revents: 0,
+            });
+        }
+
+        let timeout_ms = if any_backpressure || !pending_exits.is_empty() {
+            5
+        } else if !reaping.is_empty() {
+            10
+        } else {
+            -1
+        };
+
+        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, timeout_ms) };
+        if rc < 0 {
+            continue;
+        }
+
+        if (pollfds[0].revents & libc::POLLIN) != 0 {
+            drain_pipe(raw_wake);
+        }
+
+        // 6. Service ready PTY masters.
+        to_remove.clear();
+        for (idx, entry) in entries.iter_mut().enumerate() {
+            let pfd = &pollfds[idx + 1];
+            if entry.shutdown_flag.load(Ordering::Acquire) {
+                to_remove.push(idx);
+                continue;
+            }
+
+            let raw_master = entry.master_fd.as_raw_fd();
+            let mut closed = false;
+
+            if (pfd.revents & libc::POLLOUT) != 0 {
+                let mut q = entry
+                    .write_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                while let Some(slice) = q.front_slice() {
+                    let n = unsafe {
+                        libc::write(raw_master, slice.as_ptr().cast::<libc::c_void>(), slice.len())
+                    };
+                    if n > 0 {
+                        q.consume(n as usize);
+                    } else if n == 0 {
+                        closed = true;
+                        break;
+                    } else {
+                        let err = std::io::Error::last_os_error();
+                        let raw = err.raw_os_error();
+                        if raw == Some(libc::EINTR) {
+                            continue;
+                        }
+                        if raw == Some(libc::EAGAIN) || raw == Some(libc::EWOULDBLOCK) {
+                            break;
+                        }
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+
+            if !closed && (pfd.revents & libc::POLLIN) != 0 {
+                for _ in 0..MAX_READS_PER_TURN {
+                    if entry.shutdown_flag.load(Ordering::Acquire) {
+                        closed = true;
+                        break;
+                    }
+                    let n = unsafe {
+                        libc::read(raw_master, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len())
+                    };
+                    if n > 0 {
+                        let chunk = buf[..n as usize].to_vec();
+                        match try_send_chunk(&entry.sink, chunk) {
+                            SendOutcome::Sent => {}
+                            SendOutcome::Full(returned) => {
+                                entry.pending_chunk = Some(returned);
+                                break;
+                            }
+                            SendOutcome::Closed => {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    } else if n == 0 {
+                        closed = true;
+                        break;
+                    } else {
+                        let err = std::io::Error::last_os_error();
+                        let raw = err.raw_os_error();
+                        if raw == Some(libc::EINTR) {
+                            continue;
+                        }
+                        if raw == Some(libc::EAGAIN) || raw == Some(libc::EWOULDBLOCK) {
+                            break;
+                        }
+                        // EIO is normal on Linux when the slave PTY closes.
+                        closed = true;
+                        break;
+                    }
+                }
+            } else if !closed
+                && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+            {
+                closed = true;
+            }
+
+            if closed {
+                to_remove.push(idx);
+            }
+        }
+
+        for idx in to_remove.drain(..).rev() {
+            let entry = entries.swap_remove(idx);
+            finish_entry(entry, &mut pending_exits, &mut reaping);
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    reaped_flag.store(true, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -608,7 +822,11 @@ mod tests {
     #[test]
     fn pty_master_has_cloexec_and_nonblock_and_clean_shutdown() {
         let sid = SplitId::from("test-pty-cloexec");
-        let cmd = vec!["/bin/sh".to_string(), "-c".to_string(), "trap '' HUP; sleep 30".to_string()];
+        let cmd = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "trap '' HUP; sleep 30".to_string(),
+        ];
         let (pty, _rx) = spawn_pty(Path::new("/tmp"), Some(&cmd), None, 80, 24, &sid).unwrap();
 
         let fd_flags = unsafe { libc::fcntl(pty.master_raw_fd(), libc::F_GETFD) };
@@ -630,7 +848,10 @@ mod tests {
         while !reaped.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(reaped.load(Ordering::Acquire), "child should be reaped after shutdown");
+        assert!(
+            reaped.load(Ordering::Acquire),
+            "child should be reaped after shutdown"
+        );
     }
 
     #[test]
@@ -665,5 +886,55 @@ mod tests {
             "expected output from configured default_shell /bin/sh, got: {:?}",
             String::from_utf8_lossy(&captured)
         );
+    }
+
+    #[test]
+    fn shared_mux_runs_multiple_concurrent_ptys_and_reaps_cleanly() {
+        let mut handles = Vec::new();
+        let mut rxs = Vec::new();
+        let mut reaped_flags = Vec::new();
+        for i in 0..8 {
+            let sid = SplitId::from(format!("mux-multi-{i}"));
+            let marker = format!("MUX_OK_{i}");
+            let cmd = vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                format!("echo {marker}; sleep 0.05"),
+            ];
+            let (pty, rx) =
+                spawn_pty(Path::new("/tmp"), Some(&cmd), None, 80, 24, &sid).unwrap();
+            reaped_flags.push(Arc::clone(&pty.reaped_flag));
+            handles.push((marker, pty));
+            rxs.push(rx);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut outputs = vec![Vec::new(); handles.len()];
+        while Instant::now() < deadline {
+            let mut all_done = true;
+            for (i, rx) in rxs.iter_mut().enumerate() {
+                while let Ok(chunk) = rx.try_recv() {
+                    outputs[i].extend_from_slice(&chunk);
+                }
+                if !String::from_utf8_lossy(&outputs[i]).contains(&handles[i].0) {
+                    all_done = false;
+                }
+            }
+            if all_done && reaped_flags.iter().all(|f| f.load(Ordering::Acquire)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        for (i, (marker, _)) in handles.iter().enumerate() {
+            assert!(
+                String::from_utf8_lossy(&outputs[i]).contains(marker),
+                "PTY {i} missing {marker}"
+            );
+            assert!(
+                reaped_flags[i].load(Ordering::Acquire),
+                "PTY {i} was not reaped"
+            );
+        }
     }
 }

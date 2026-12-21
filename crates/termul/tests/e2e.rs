@@ -149,6 +149,7 @@ impl DaemonHarness {
             clipboard_texts: Vec::new(),
             notifications: Vec::new(),
             search_results: None,
+            global_search_results: None,
             search_error: None,
             extracted_items: None,
             config_updates: Vec::new(),
@@ -207,6 +208,7 @@ struct TestClient {
     clipboard_texts: Vec<String>,
     notifications: Vec<String>,
     search_results: Option<Vec<termul_proto::SearchHit>>,
+    global_search_results: Option<(String, Vec<termul_proto::GlobalSearchHit>)>,
     search_error: Option<String>,
     extracted_items: Option<Vec<ExtractedItem>>,
     config_updates: Vec<termul_core::Config>,
@@ -260,6 +262,9 @@ impl TestClient {
             ServerMsg::SearchResults { matches, error, .. } => {
                 self.search_results = Some(matches.clone());
                 self.search_error = error.clone();
+            }
+            ServerMsg::GlobalSearchResults { query, hits } => {
+                self.global_search_results = Some((query.clone(), hits.clone()));
             }
             ServerMsg::ExtractedItems { items, .. } => {
                 self.extracted_items = Some(items.clone());
@@ -2015,6 +2020,94 @@ async fn move_tab_to_window_e2e() {
                 && s.tabs.len() == 2
                 && s.tabs.iter().any(|t| t.title == "ops-job")
         })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn global_search_and_sync_typing_e2e() {
+    let h = DaemonHarness::new(None);
+    let mut c = h.connect(100, 30).await;
+
+    let tab1_split = c.snapshot.as_ref().unwrap().focused_split.clone();
+    c.send(ClientMsg::InputBytes {
+        split_id: tab1_split.clone(),
+        bytes: b"echo E2E_GLOBAL_MARKER\r".to_vec(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(4), |cl| {
+        cl.split_text(&tab1_split).contains("E2E_GLOBAL_MARKER")
+    })
+    .await;
+
+    // Open a second tab and split it into 2 panes
+    c.send(ClientMsg::Action(CommandAction::NewTab {
+        title: Some("sync-tab".into()),
+        cmd: None,
+    }))
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.tabs.len() == 2 && s.tabs.iter().any(|t| t.title == "sync-tab"))
+    })
+    .await;
+
+    // GlobalSearch from tab 2 finds the visible screen marker in tab 1
+    c.send(ClientMsg::GlobalSearch {
+        query: "E2E_GLOBAL_MARKER".into(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.global_search_results
+            .as_ref()
+            .is_some_and(|(q, hits)| q == "E2E_GLOBAL_MARKER" && !hits.is_empty())
+    })
+    .await;
+    let (_, hits) = c.global_search_results.as_ref().unwrap();
+    assert!(hits.iter().any(|h| h.split_id == tab1_split));
+
+    // Split tab 2 into 2 panes and enable Sync Typing via CLI `termul pane sync`
+    c.send(ClientMsg::Action(CommandAction::Split(Axis::Horizontal)))
+        .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.splits.len() == 2)
+    })
+    .await;
+    let split_ids: Vec<SplitId> = c
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .splits
+        .iter()
+        .map(|sp| sp.id.clone())
+        .collect();
+    let focused = c.snapshot.as_ref().unwrap().focused_split.clone();
+
+    let out = Command::new(bin_path())
+        .args(["pane", "sync"])
+        .env("TERMUL_SOCKET", &h.sock)
+        .env("TERMUL_DB", &h.db)
+        .env("TERMUL_CONFIG", &h.cfg)
+        .env("TERMUL_NO_DAEMON_AUTOSTART", "1")
+        .output()
+        .expect("run termul pane sync");
+    assert!(out.status.success(), "pane sync failed: {}", String::from_utf8_lossy(&out.stderr));
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.sync_typing)
+    })
+    .await;
+
+    // Type once into focused split; marker must appear in BOTH splits
+    c.send(ClientMsg::InputBytes {
+        split_id: focused,
+        bytes: b"echo SYNC_BROADCAST_OK\r".to_vec(),
+    })
+    .await;
+    c.wait_until(Duration::from_secs(5), |cl| {
+        split_ids
+            .iter()
+            .all(|sid| cl.split_text(sid).contains("SYNC_BROADCAST_OK"))
     })
     .await;
 }

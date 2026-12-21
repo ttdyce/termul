@@ -17,28 +17,64 @@ pub enum FrameError {
     TrailingBytes(usize),
 }
 
+const MAX_REUSABLE_BUF_CAP: usize = 64 * 1024;
+
+/// Writes a single `u32` LE length-prefixed postcard frame reusing `buf` (zero steady-state
+/// allocations and a single `write_all` syscall).
+pub async fn write_frame_buf<W, T>(
+    writer: &mut W,
+    msg: &T,
+    buf: &mut Vec<u8>,
+) -> Result<(), FrameError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    buf.clear();
+    buf.extend_from_slice(&[0u8; 4]);
+    let mut out = std::mem::take(buf);
+    out = postcard::to_extend(msg, out)?;
+    let payload_len = out.len() - 4;
+    if payload_len > MAX_FRAME_BYTES {
+        out.clear();
+        if out.capacity() > MAX_REUSABLE_BUF_CAP {
+            out.shrink_to(MAX_REUSABLE_BUF_CAP);
+        }
+        *buf = out;
+        return Err(FrameError::TooLarge(payload_len));
+    }
+    out[0..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    let res = async {
+        writer.write_all(&out).await?;
+        writer.flush().await?;
+        Ok::<(), std::io::Error>(())
+    }
+    .await;
+    if out.capacity() > MAX_REUSABLE_BUF_CAP {
+        out.shrink_to(MAX_REUSABLE_BUF_CAP);
+    }
+    *buf = out;
+    res?;
+    Ok(())
+}
+
 /// Writes a single `u32` LE length-prefixed postcard frame in one coalesced write.
 pub async fn write_frame<W, T>(writer: &mut W, msg: &T) -> Result<(), FrameError>
 where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let payload = postcard::to_allocvec(msg)?;
-    if payload.len() > MAX_FRAME_BYTES {
-        return Err(FrameError::TooLarge(payload.len()));
-    }
-    let mut frame = Vec::with_capacity(4 + payload.len());
-    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&payload);
-    writer.write_all(&frame).await?;
-    writer.flush().await?;
-    Ok(())
+    let mut buf = Vec::new();
+    write_frame_buf(writer, msg, &mut buf).await
 }
 
-/// Reads a single `u32` LE length-prefixed postcard frame.
+/// Reads a single `u32` LE length-prefixed postcard frame reusing `buf`.
 /// Returns `Ok(None)` ONLY on clean 0-byte EOF before the length header; truncated headers,
 /// truncated payloads, oversized frames, and trailing unread bytes all return `Err`.
-pub async fn read_frame<R, T>(reader: &mut R) -> Result<Option<T>, FrameError>
+pub async fn read_frame_buf<R, T>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> Result<Option<T>, FrameError>
 where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,
@@ -57,24 +93,44 @@ where
 
     // Read incrementally with a capped initial capacity so a 4-byte header cannot force
     // eager multi-megabyte allocation before bytes actually arrive.
-    let mut payload = Vec::with_capacity(len.min(INITIAL_READ_CAP));
+    buf.clear();
+    let target_cap = len.min(INITIAL_READ_CAP);
+    if buf.capacity() < target_cap {
+        buf.reserve(target_cap - buf.capacity());
+    }
     let mut limited = (&mut *reader).take(len as u64);
-    limited.read_to_end(&mut payload).await?;
-    if payload.len() != len {
+    limited.read_to_end(buf).await?;
+    if buf.len() != len {
         return Err(FrameError::Io(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             format!(
                 "truncated frame payload: expected {len} bytes, got {}",
-                payload.len()
+                buf.len()
             ),
         )));
     }
 
-    let (msg, rest) = postcard::take_from_bytes(&payload)?;
-    if !rest.is_empty() {
-        return Err(FrameError::TrailingBytes(rest.len()));
+    let (msg, rest) = postcard::take_from_bytes(buf)?;
+    let trailing = rest.len();
+    if buf.capacity() > MAX_REUSABLE_BUF_CAP {
+        buf.shrink_to(MAX_REUSABLE_BUF_CAP);
+    }
+    if trailing != 0 {
+        return Err(FrameError::TrailingBytes(trailing));
     }
     Ok(Some(msg))
+}
+
+/// Reads a single `u32` LE length-prefixed postcard frame.
+/// Returns `Ok(None)` ONLY on clean 0-byte EOF before the length header; truncated headers,
+/// truncated payloads, oversized frames, and trailing unread bytes all return `Err`.
+pub async fn read_frame<R, T>(reader: &mut R) -> Result<Option<T>, FrameError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut buf = Vec::new();
+    read_frame_buf(reader, &mut buf).await
 }
 
 #[cfg(test)]
@@ -82,11 +138,12 @@ mod tests {
     use super::*;
     use crate::{
         CellColor, CharFindKind, ClientMsg, CommandAction, CursorShape, CursorState, DirtyCell,
-        ExtractedItem, ExtractedItemKind, ScrollbackAction, ScrollbackMotion, SearchHit,
-        SearchMode, SearchPreset, ServerMsg, FLAG_BOLD, PROTOCOL_VERSION,
+        ExtractedItem, ExtractedItemKind, GlobalSearchHit, ScrollbackAction, ScrollbackMotion,
+        SearchHit, SearchMode, SearchPreset, ServerMsg, UiSnapshot, FLAG_BOLD, PROTOCOL_VERSION,
     };
     use termul_core::{
         Axis, Config, KeyBindingList, LayoutPreset, NerdFontsMode, PaddingConfig, SplitId, TabId,
+        WindowId,
     };
 
     #[tokio::test]
@@ -297,6 +354,7 @@ mod tests {
                 path: "/tmp/foo.rs".into(),
                 line: Some(10),
             },
+            CommandAction::ToggleSyncTyping,
         ] {
             let msg = ClientMsg::Action(action);
             write_frame(&mut client_stream, &msg).await.unwrap();
@@ -308,6 +366,73 @@ mod tests {
                 msg
             );
         }
+
+        let gs_req = ClientMsg::GlobalSearch {
+            query: "error".into(),
+        };
+        write_frame(&mut client_stream, &gs_req).await.unwrap();
+        assert_eq!(
+            read_frame::<_, ClientMsg>(&mut server_stream)
+                .await
+                .unwrap()
+                .unwrap(),
+            gs_req
+        );
+
+        let gs_res = ServerMsg::GlobalSearchResults {
+            query: "error".into(),
+            hits: vec![GlobalSearchHit {
+                window_id: WindowId::from("w1"),
+                window_name: "main".into(),
+                tab_id: TabId::from("t2"),
+                tab_index: 2,
+                tab_title: "build".into(),
+                split_id: SplitId::from("s3"),
+                split_index: 1,
+                split_count: 2,
+                is_current_window: true,
+                row: 4,
+                start_col: 0,
+                end_col: 5,
+                preview: "error: build failed".into(),
+                matched_text: "error".into(),
+            }],
+        };
+        write_frame(&mut server_stream, &gs_res).await.unwrap();
+        assert_eq!(
+            read_frame::<_, ServerMsg>(&mut client_stream)
+                .await
+                .unwrap()
+                .unwrap(),
+            gs_res
+        );
+
+        let sync_snap = ServerMsg::StatusDump(Box::new(UiSnapshot {
+            window_id: WindowId::from("w1"),
+            window_name: "main".into(),
+            windows: Vec::new(),
+            active_tab: TabId::from("t1"),
+            tabs: Vec::new(),
+            focused_split: SplitId::from("s1"),
+            zoomed: false,
+            sync_typing: true,
+            splits: Vec::new(),
+            borders: Vec::new(),
+            focused_ssh: None,
+            archive_count: 0,
+            archived_tabs: Vec::new(),
+            favorites: Vec::new(),
+            ssh_hosts: Vec::new(),
+            recent_tabs: Vec::new(),
+        }));
+        write_frame(&mut server_stream, &sync_snap).await.unwrap();
+        assert_eq!(
+            read_frame::<_, ServerMsg>(&mut client_stream)
+                .await
+                .unwrap()
+                .unwrap(),
+            sync_snap
+        );
 
         let ack = ServerMsg::ActionAck {
             ok: false,

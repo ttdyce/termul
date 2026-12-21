@@ -17,7 +17,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use termul_core::{pid_path, socket_path, Config};
-use termul_proto::framing::{read_frame, write_frame};
+use termul_proto::framing::{read_frame, read_frame_buf, write_frame};
 use termul_proto::{ClientMsg, CommandAction, ServerMsg, UiSnapshot, PROTOCOL_VERSION};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
@@ -298,8 +298,9 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
     let mut events = EventStream::new();
     let (server_tx, mut server_rx) = tokio::sync::mpsc::channel(512);
     let reader_task = tokio::spawn(async move {
+        let mut rbuf = Vec::new();
         loop {
-            match read_frame::<_, ServerMsg>(&mut reader).await {
+            match read_frame_buf::<_, ServerMsg>(&mut reader, &mut rbuf).await {
                 Ok(Some(msg)) => {
                     if server_tx.send(Ok(msg)).await.is_err() {
                         break;
@@ -405,6 +406,9 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                         drag.as_ref(),
                         notice_str,
                     )?;
+                    if hits.paste_confirm_visible_lines > 0 {
+                        input.set_paste_confirm_visible_lines(hits.paste_confirm_visible_lines);
+                    }
                     dirty_render = false;
                 }
             }
@@ -544,7 +548,11 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                                 history_size,
                                 clear_first,
                             );
-                            input.on_grid_damage(&split_id, renderer.split_grids.get(&split_id));
+                            if let Some(exit_msg) =
+                                input.on_grid_damage(&split_id, renderer.split_grids.get(&split_id))
+                            {
+                                write_frame(&mut writer, &exit_msg).await?;
+                            }
                             dirty_render = true;
                         }
                         ServerMsg::SearchResults {
@@ -555,6 +563,20 @@ pub async fn run_client(window: Option<String>, create_if_missing: bool) -> Resu
                             let grid = renderer.split_grids.get(&split_id);
                             let outcome =
                                 input.handle_search_results(split_id, matches, error, grid);
+                            if apply_input_outcome(
+                                outcome,
+                                &mut writer,
+                                &mut dirty_render,
+                                &mut notification,
+                                false,
+                            )
+                            .await?
+                            {
+                                break Ok(());
+                            }
+                        }
+                        ServerMsg::GlobalSearchResults { query, hits: gs_hits } => {
+                            let outcome = input.handle_global_search_results(query, gs_hits);
                             if apply_input_outcome(
                                 outcome,
                                 &mut writer,

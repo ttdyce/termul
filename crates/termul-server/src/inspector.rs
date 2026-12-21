@@ -178,6 +178,7 @@ fn parse_procargs2_buf(buf: &[u8]) -> Option<Vec<String>> {
 fn build_pgid_snapshot() -> Option<HashMap<i32, Vec<i32>>> {
     let entries = std::fs::read_dir("/proc").ok()?;
     let mut map: HashMap<i32, Vec<i32>> = HashMap::new();
+    let mut stat_buf = [0u8; 512];
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -186,7 +187,7 @@ fn build_pgid_snapshot() -> Option<HashMap<i32, Vec<i32>>> {
         let Ok(pid) = name_str.parse::<i32>() else {
             continue;
         };
-        if let Some(pgid) = read_proc_pgid(pid) {
+        if let Some(pgid) = read_proc_pgid(pid, &mut stat_buf) {
             map.entry(pgid).or_default().push(pid);
         }
     }
@@ -232,6 +233,7 @@ fn find_pids_in_pgid(target_pgid: i32) -> Vec<i32> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return pids;
     };
+    let mut stat_buf = [0u8; 512];
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -240,7 +242,7 @@ fn find_pids_in_pgid(target_pgid: i32) -> Vec<i32> {
         let Ok(pid) = name_str.parse::<i32>() else {
             continue;
         };
-        if let Some(pgid) = read_proc_pgid(pid) {
+        if let Some(pgid) = read_proc_pgid(pid, &mut stat_buf) {
             if pgid == target_pgid {
                 pids.push(pid);
             }
@@ -251,8 +253,19 @@ fn find_pids_in_pgid(target_pgid: i32) -> Vec<i32> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_proc_pgid(pid: i32) -> Option<i32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+fn read_proc_pgid(pid: i32, buf: &mut [u8; 512]) -> Option<i32> {
+    use std::io::Read as _;
+    let mut path_buf = [0u8; 32];
+    let path = {
+        use std::io::Write as _;
+        let mut cursor = std::io::Cursor::new(&mut path_buf[..]);
+        write!(cursor, "/proc/{pid}/stat").ok()?;
+        let len = cursor.position() as usize;
+        std::str::from_utf8(&path_buf[..len]).ok()?
+    };
+    let mut file = std::fs::File::open(path).ok()?;
+    let n = file.read(buf).ok()?;
+    let stat = std::str::from_utf8(&buf[..n]).ok()?;
     let rparen = stat.rfind(')')?;
     let after = stat.get(rparen + 1..)?.trim_start();
     // After ") ": state (0), ppid (1), pgrp (2)

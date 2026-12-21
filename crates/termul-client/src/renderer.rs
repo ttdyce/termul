@@ -2,9 +2,9 @@ use crate::overlays::{
     filter_archived_tabs, filter_extracted_items, filter_favorites, filter_key_bindings,
     filter_move_tab_windows, filter_palette_entries, filter_pane_picker_tabs,
     filter_ssh_hosts, filter_window_switcher, format_key_display, fuzzy_match_indices,
-    recent_tab_list, summarize_paste_for_confirm, KeyBindingItem, OverlayState, PaneTransferMode,
-    PromptKind, ScrollbackSearchDir, ScrollbackState, TextInput, WindowSwitcherEntry,
-    SETTINGS_ROW_COUNT,
+    paste_confirm_line_count, recent_tab_list, summarize_paste_window, KeyBindingItem,
+    OverlayState, PaneTransferMode, PromptKind, ScrollbackSearchDir, ScrollbackState, TextInput,
+    WindowSwitcherEntry, SETTINGS_ROW_COUNT,
 };
 use crate::ui_kit::{
     dim_color_toward, draw_list_row, draw_modal, draw_preview_card, draw_rounded_pill,
@@ -24,7 +24,7 @@ use ratatui::buffer::{Buffer, Cell as RatatuiCell};
 use ratatui::layout::Rect as RatatuiRect;
 use ratatui::style::{Color as RColor, Modifier, Style};
 use std::collections::HashMap;
-use std::io::{stdout, BufWriter, Write};
+use std::io::{stdout, Write};
 use termul_core::{
     glob_match, Axis, Config, NerdFontsMode, Rect, ShowUserMode, SplitId, SshContext,
     TabBarPosition, TabId, Theme, ThemeColor,
@@ -158,6 +158,7 @@ pub struct HitRegions {
     pub settings_row_rects: Vec<Rect>,
     pub settings_config_btn_rect: Option<Rect>,
     pub search_pill_rect: Option<Rect>,
+    pub paste_confirm_visible_lines: usize,
 }
 
 impl Default for HitRegions {
@@ -170,6 +171,7 @@ impl Default for HitRegions {
             settings_row_rects: Vec::new(),
             settings_config_btn_rect: None,
             search_pill_rect: None,
+            paste_confirm_visible_lines: 0,
         }
     }
 }
@@ -179,6 +181,7 @@ pub struct Renderer {
     back: Buffer,
     pub split_grids: HashMap<SplitId, SplitGrid>,
     force_full_redraw: bool,
+    out_buf: Vec<u8>,
 }
 
 impl Renderer {
@@ -189,6 +192,7 @@ impl Renderer {
             back: Buffer::empty(area),
             split_grids: HashMap::new(),
             force_full_redraw: true,
+            out_buf: Vec::new(),
         }
     }
 
@@ -823,7 +827,30 @@ impl Renderer {
             }
         }
 
-        // 4. Soft-tinted rounded ZOOM tag
+        // 4. Soft-tinted rounded SYNC & ZOOM tags
+        if snap.sync_typing {
+            let spans = vec![(
+                "SYNC".to_string(),
+                Style::default()
+                    .fg(theme_color(theme.warning))
+                    .add_modifier(Modifier::BOLD),
+            )];
+            let tw = rounded_pill_width(&spans, theme.warning_bg, glyphs);
+            if right_x > x.saturating_add(tw).saturating_add(2) {
+                let start = right_x - tw;
+                draw_rounded_pill(
+                    &mut self.back,
+                    start,
+                    bar_y,
+                    &spans,
+                    theme.warning_bg,
+                    theme.bar_bg,
+                    glyphs,
+                    right_x,
+                );
+                right_x = start.saturating_sub(1);
+            }
+        }
         if snap.zoomed {
             let spans = vec![(
                 format!("{}ZOOM", icon_prefix(glyphs.zoom)),
@@ -1465,6 +1492,9 @@ impl Renderer {
             if let Some(ref ssh) = snap.focused_ssh {
                 status_lines.push(format_ssh_tag(ssh, config, theme, glyphs));
             }
+        }
+        if snap.sync_typing {
+            status_lines.push(("SYNC".to_string(), theme.warning, theme.warning_bg));
         }
         if snap.zoomed {
             status_lines.push((
@@ -3894,23 +3924,221 @@ impl Renderer {
                     None
                 }
             }
-            OverlayState::PasteConfirm { text, .. } => {
-                let preview = summarize_paste_for_confirm(text, 5);
-                let nl_suffix = if preview.newline_count == 1 { "" } else { "s" };
-                let desired_body_rows = 2
-                    + preview.preview_lines.len()
-                    + usize::from(preview.extra_lines > 0)
-                    + 2;
-                let desired_h = (desired_body_rows as u16).saturating_add(5).clamp(10, 16);
+            OverlayState::GlobalSearch {
+                query,
+                hits: gs_hits,
+                selected,
+                loading,
+            } => {
+                let sel = (*selected).min(gs_hits.len().saturating_sub(1));
+                let modal = modal_rect(
+                    area,
+                    (area.width * 4 / 5).clamp(64, 118),
+                    (area.height * 4 / 5).clamp(12, 30),
+                    true,
+                );
+                let badge = if *loading {
+                    Some("…".to_string())
+                } else if query.is_empty() {
+                    None
+                } else if gs_hits.is_empty() {
+                    Some("0".to_string())
+                } else {
+                    let mut distinct_tabs: Vec<&TabId> = Vec::new();
+                    for h in gs_hits {
+                        if !distinct_tabs.contains(&&h.tab_id) {
+                            distinct_tabs.push(&h.tab_id);
+                        }
+                    }
+                    let h_s = if gs_hits.len() == 1 { "" } else { "s" };
+                    let t_s = if distinct_tabs.len() == 1 { "" } else { "s" };
+                    Some(format!(
+                        "{} hit{h_s} · {} tab{t_s}",
+                        gs_hits.len(),
+                        distinct_tabs.len()
+                    ))
+                };
+                let hints = [
+                    (glyphs.enter, "jump"),
+                    ("↑/↓", "select"),
+                    ("esc", "close"),
+                ];
+                let layout = draw_modal(
+                    &mut self.back,
+                    area,
+                    modal,
+                    theme,
+                    glyphs,
+                    &ModalSpec {
+                        title: "Global Search",
+                        icon: glyphs.search,
+                        badge,
+                        danger: false,
+                        input: Some((query, "Search visible screen across open tabs…")),
+                        hints: &hints,
+                    },
+                );
+                let body = layout.body;
+                if *loading {
+                    draw_empty_modal_msg(&mut self.back, body, "Searching open tabs…", theme);
+                } else if query.is_empty() {
+                    draw_empty_modal_msg(
+                        &mut self.back,
+                        body,
+                        "Type to search visible screen content across open tabs",
+                        theme,
+                    );
+                } else if gs_hits.is_empty() {
+                    draw_empty_modal_msg(
+                        &mut self.back,
+                        body,
+                        "No matches on screen in open tabs",
+                        theme,
+                    );
+                } else if body.height > 0 && body.width > 0 {
+                    let vis = body.height as usize;
+                    let (start, end) = window_slice(gs_hits.len(), sel, vis);
+                    let max_label_w = ((body.width as usize) / 3).clamp(16, 36);
+                    for (row_idx, (i, hit)) in gs_hits
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(end - start)
+                        .enumerate()
+                    {
+                        let is_sel = i == sel;
+                        let base_fg = if is_sel {
+                            theme.selection_fg
+                        } else {
+                            theme.fg
+                        };
+                        let base_st = Style::default().fg(theme_color(base_fg));
+                        let label_fg = if is_sel {
+                            theme.selection_fg
+                        } else {
+                            theme.info
+                        };
+                        let label_st = Style::default()
+                            .fg(theme_color(label_fg))
+                            .add_modifier(Modifier::BOLD);
+                        let sep_st = Style::default().fg(theme_color(theme.fg_subtle));
+                        let match_st = Style::default()
+                            .fg(theme_color(theme.accent))
+                            .add_modifier(Modifier::BOLD);
+
+                        let mut label = if hit.is_current_window {
+                            format!("#{} {}", hit.tab_index, hit.tab_title)
+                        } else {
+                            format!("{}:#{} {}", hit.window_name, hit.tab_index, hit.tab_title)
+                        };
+                        if hit.split_count > 1 {
+                            label.push_str(&format!(" · {}/{}", hit.split_index, hit.split_count));
+                        }
+                        let label_trunc = truncate_width(&label, max_label_w);
+
+                        let mut left = vec![
+                            (format!("[{label_trunc}]"), label_st),
+                            (" │ ".to_string(), sep_st),
+                        ];
+                        left.extend(highlight_substring_ci(
+                            &hit.preview,
+                            &hit.matched_text,
+                            base_st,
+                            match_st,
+                        ));
+
+                        let row_rect = RatatuiRect::new(
+                            body.x,
+                            body.y.saturating_add(row_idx as u16),
+                            body.width,
+                            1,
+                        );
+                        draw_list_row(
+                            &mut self.back,
+                            row_rect,
+                            theme,
+                            glyphs,
+                            is_sel,
+                            &left,
+                            &[],
+                        );
+                    }
+                    draw_scrollbar(
+                        &mut self.back,
+                        modal.right().saturating_sub(1),
+                        body,
+                        gs_hits.len(),
+                        start,
+                        vis,
+                        theme,
+                        glyphs,
+                    );
+                }
+                layout.cursor.map(|(cx, cy)| (cx, cy, CursorShape::Beam))
+            }
+            OverlayState::PasteConfirm { text, scroll, .. } => {
+                let total_lines = paste_confirm_line_count(text);
+                let max_modal_h = (area.height.saturating_mul(3) / 4)
+                    .clamp(10, 24)
+                    .min(area.height.max(1));
+                let desired_h = (total_lines as u16)
+                    .saturating_add(9)
+                    .clamp(10, 24)
+                    .min(max_modal_h);
                 let modal = modal_rect(
                     area,
                     (area.width * 3 / 5).clamp(56, 84),
-                    desired_h.min(area.height.max(1)),
+                    desired_h,
                     false,
                 );
-                let badge = Some(format!("{} newline{nl_suffix}", preview.newline_count));
+                let use_borderless =
+                    theme.borderless_modals && modal.width >= 10 && modal.height >= 5;
+                let est_inner_h = if use_borderless {
+                    let header_y = if modal.height >= 7 { 1u16 } else { 0u16 };
+                    let footer_h = if modal.height >= 5 { 1u16 } else { 0u16 };
+                    let body_bottom = modal.height.saturating_sub(footer_h);
+                    let mut body_y = header_y.saturating_add(1);
+                    if body_bottom.saturating_sub(body_y) >= 4 {
+                        body_y = body_y.saturating_add(1);
+                    }
+                    body_bottom.saturating_sub(body_y)
+                } else {
+                    modal.height.saturating_sub(2)
+                };
+                let est_btn_reserved = if est_inner_h >= 4 { 2u16 } else { 0u16 };
+                let est_preview_rows = est_inner_h
+                    .saturating_sub(2)
+                    .saturating_sub(est_btn_reserved) as usize;
+                let is_scrollable = total_lines > est_preview_rows && est_preview_rows > 0;
+                let preview_est = summarize_paste_window(text, *scroll, est_preview_rows.max(1));
+                let nl_suffix = if preview_est.newline_count == 1 {
+                    ""
+                } else {
+                    "s"
+                };
+                let badge = if is_scrollable {
+                    let first = preview_est.scroll + 1;
+                    let last = (preview_est.scroll + preview_est.lines.len())
+                        .min(preview_est.total_lines);
+                    Some(format!(
+                        "{} newline{nl_suffix} · {first}-{last}/{}",
+                        preview_est.newline_count, preview_est.total_lines
+                    ))
+                } else {
+                    Some(format!("{} newline{nl_suffix}", preview_est.newline_count))
+                };
                 let y_hint = format!("y/{}", glyphs.enter);
-                let hints = [(y_hint.as_str(), "paste"), ("n/esc", "cancel")];
+                let hints_scroll = [
+                    (y_hint.as_str(), "paste"),
+                    ("↑/↓", "scroll"),
+                    ("n/esc", "cancel"),
+                ];
+                let hints_plain = [(y_hint.as_str(), "paste"), ("n/esc", "cancel")];
+                let hints: &[(&str, &str)] = if is_scrollable {
+                    &hints_scroll
+                } else {
+                    &hints_plain
+                };
                 let layout = draw_modal(
                     &mut self.back,
                     area,
@@ -3923,12 +4151,19 @@ impl Renderer {
                         badge,
                         danger: true,
                         input: None,
-                        hints: &hints,
+                        hints,
                     },
                 );
                 let inner = layout.body;
                 if inner.height > 0 && inner.width > 0 {
                     let bg = theme_color(theme.overlay_bg);
+                    let cur_y = inner.y.saturating_add(2);
+                    let btn_reserved: u16 = if inner.height >= 4 { 2 } else { 0 };
+                    let preview_limit = inner.bottom().saturating_sub(btn_reserved);
+                    let preview_rows = preview_limit.saturating_sub(cur_y) as usize;
+                    hits.paste_confirm_visible_lines = preview_rows;
+
+                    let preview = summarize_paste_window(text, *scroll, preview_rows.max(1));
                     let warn_msg = format!(
                         "Pasting {} newline{nl_suffix} ({} chars) may run commands immediately.",
                         preview.newline_count, preview.char_count
@@ -3943,14 +4178,13 @@ impl Renderer {
                         inner.right(),
                     );
 
-                    let mut cur_y = inner.y.saturating_add(2);
-                    let btn_reserved: u16 = if inner.height >= 4 { 2 } else { 0 };
-                    let preview_limit = inner.bottom().saturating_sub(btn_reserved);
-                    for (line_no, line_text, has_nl) in &preview.preview_lines {
-                        if cur_y >= preview_limit {
+                    let num_w = preview.total_lines.to_string().len().max(2);
+                    let mut row_y = cur_y;
+                    for (line_no, line_text, has_nl) in &preview.lines {
+                        if row_y >= preview_limit {
                             break;
                         }
-                        let num_prefix = format!("{line_no:>2} │ ");
+                        let num_prefix = format!("{line_no:>num_w$} │ ");
                         let prefix_w = num_prefix.width();
                         let nl_w = if *has_nl { 2 } else { 0 };
                         let avail_w = (inner.width as usize).saturating_sub(prefix_w + nl_w);
@@ -3971,20 +4205,26 @@ impl Renderer {
                                 Style::default().fg(theme_color(theme.warning)).bg(bg),
                             ));
                         }
-                        put_spans(&mut self.back, inner.x, cur_y, &spans, inner.right());
-                        cur_y = cur_y.saturating_add(1);
+                        put_spans(&mut self.back, inner.x, row_y, &spans, inner.right());
+                        row_y = row_y.saturating_add(1);
                     }
-                    if preview.extra_lines > 0 && cur_y < preview_limit {
-                        let more_suffix = if preview.extra_lines == 1 { "" } else { "s" };
-                        let more = format!("   … (+{} more line{more_suffix})", preview.extra_lines);
-                        let more_trunc = truncate_width(&more, inner.width as usize);
-                        put_str(
-                            &mut self.back,
+
+                    if preview.total_lines > preview_rows && preview_rows > 0 {
+                        let preview_rect = RatatuiRect::new(
                             inner.x,
                             cur_y,
-                            &more_trunc,
-                            Style::default().fg(theme_color(theme.fg_muted)).bg(bg),
-                            inner.right(),
+                            inner.width,
+                            preview_rows as u16,
+                        );
+                        draw_scrollbar(
+                            &mut self.back,
+                            modal.right().saturating_sub(1),
+                            preview_rect,
+                            preview.total_lines,
+                            preview.scroll,
+                            preview_rows,
+                            theme,
+                            glyphs,
                         );
                     }
 
@@ -4103,8 +4343,8 @@ impl Renderer {
     }
 
     fn flush_to_stdout(&mut self, cursor: Option<(u16, u16, CursorShape)>) -> Result<()> {
-        let mut out = BufWriter::new(stdout().lock());
-        queue!(out, Hide)?;
+        self.out_buf.clear();
+        queue!(self.out_buf, Hide)?;
 
         let mut last_fg: Option<RColor> = None;
         let mut last_bg: Option<RColor> = None;
@@ -4117,7 +4357,7 @@ impl Renderer {
                     if let Some(cell) = self.back.cell((x, y)) {
                         if !cell.skip {
                             emit_cell(
-                                &mut out,
+                                &mut self.out_buf,
                                 x,
                                 y,
                                 cell,
@@ -4135,7 +4375,7 @@ impl Renderer {
             let diffs = self.front.diff(&self.back);
             for (x, y, cell) in diffs {
                 emit_cell(
-                    &mut out,
+                    &mut self.out_buf,
                     x,
                     y,
                     cell,
@@ -4147,7 +4387,7 @@ impl Renderer {
             }
         }
 
-        queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+        queue!(self.out_buf, ResetColor, SetAttribute(Attribute::Reset))?;
 
         if let Some((cx, cy, shape)) = cursor {
             let ct_shape = match shape {
@@ -4157,11 +4397,18 @@ impl Renderer {
                 CursorShape::Hidden => SetCursorStyle::DefaultUserShape,
             };
             if shape != CursorShape::Hidden {
-                queue!(out, MoveTo(cx, cy), ct_shape, Show)?;
+                queue!(self.out_buf, MoveTo(cx, cy), ct_shape, Show)?;
             }
         }
 
-        out.flush()?;
+        {
+            let mut out = stdout().lock();
+            out.write_all(&self.out_buf)?;
+            out.flush()?;
+        }
+        if self.out_buf.capacity() > 256 * 1024 {
+            self.out_buf.shrink_to(64 * 1024);
+        }
         std::mem::swap(&mut self.front, &mut self.back);
         Ok(())
     }
@@ -4497,6 +4744,52 @@ fn window_horizontal_tabs(
     (start, end)
 }
 
+fn highlight_substring_ci(
+    text: &str,
+    needle: &str,
+    base_st: Style,
+    match_st: Style,
+) -> Vec<(String, Style)> {
+    if needle.is_empty() {
+        return vec![(text.to_string(), base_st)];
+    }
+    let needle_lower = needle.to_lowercase();
+    let mut lower = String::with_capacity(text.len());
+    let mut byte_map: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (orig_b, ch) in text.char_indices() {
+        for lc in ch.to_lowercase() {
+            let lb = lower.len();
+            lower.push(lc);
+            byte_map.push((lb, orig_b));
+        }
+    }
+    let Some(start_lb) = lower.find(&needle_lower) else {
+        return vec![(text.to_string(), base_st)];
+    };
+    let end_lb = start_lb + needle_lower.len();
+    let start_orig = byte_map
+        .iter()
+        .find(|&&(lb, _)| lb >= start_lb)
+        .map(|&(_, ob)| ob)
+        .unwrap_or(0);
+    let end_orig = byte_map
+        .iter()
+        .find(|&&(lb, _)| lb >= end_lb)
+        .map(|&(_, ob)| ob)
+        .unwrap_or(text.len());
+    let mut spans = Vec::with_capacity(3);
+    if start_orig > 0 {
+        spans.push((text[..start_orig].to_string(), base_st));
+    }
+    if end_orig > start_orig {
+        spans.push((text[start_orig..end_orig].to_string(), match_st));
+    }
+    if end_orig < text.len() {
+        spans.push((text[end_orig..].to_string(), base_st));
+    }
+    spans
+}
+
 fn draw_empty_modal_msg(buf: &mut Buffer, body: RatatuiRect, msg: &str, theme: &Theme) {
     if body.height == 0 || body.width == 0 {
         return;
@@ -4796,6 +5089,16 @@ fn draw_split_grid(
 
     for r in 0..rows {
         let cell_line_offset = r as i64 - grid.display_offset as i64;
+        // Slice hits for this row once via binary search (O(log N)) instead of scanning all hits per cell.
+        let row_hits: Option<(&[SearchHit], Option<usize>)> = search.map(|(hits, active_idx)| {
+            let start = hits.partition_point(|h| (h.line_offset as i64) < cell_line_offset);
+            let mut end = start;
+            while end < hits.len() && (hits[end].line_offset as i64) == cell_line_offset {
+                end += 1;
+            }
+            let local_active = (active_idx >= start && active_idx < end).then(|| active_idx - start);
+            (&hits[start..end], local_active)
+        });
         for c in 0..cols {
             let gcell = &grid.cells[r as usize * grid.cols as usize + c as usize];
             let bx = rect.x.saturating_add(c);
@@ -4805,14 +5108,11 @@ fn draw_split_grid(
             let is_selected =
                 selection.is_some_and(|sel| cell_in_selection(c, cell_line_offset, sel))
                     || (gcell.flags & FLAG_SELECTED) != 0;
-            let search_match = search.and_then(|(hits, active_idx)| {
+            let search_match = row_hits.and_then(|(rh, local_active)| {
                 let mut any_match = false;
-                for (idx, hit) in hits.iter().enumerate() {
-                    if hit.line_offset as i64 == cell_line_offset
-                        && c >= hit.start_col
-                        && c < hit.end_col
-                    {
-                        if idx == active_idx {
+                for (idx, hit) in rh.iter().enumerate() {
+                    if c >= hit.start_col && c < hit.end_col {
+                        if local_active == Some(idx) {
                             return Some(true);
                         }
                         any_match = true;
@@ -4897,7 +5197,11 @@ fn draw_split_grid(
             } else {
                 gcell.ch
             };
-            let cw = unicode_width::UnicodeWidthChar::width(raw_ch).unwrap_or(0);
+            let cw = if raw_ch.is_ascii() {
+                1
+            } else {
+                unicode_width::UnicodeWidthChar::width(raw_ch).unwrap_or(0)
+            };
             let ch = if cw == 0 || (cw == 2 && c + 1 >= cols) {
                 ' '
             } else {
@@ -5039,6 +5343,7 @@ mod tests {
             }],
             focused_split: SplitId::from("s1"),
             zoomed: false,
+            sync_typing: false,
             splits: vec![SplitLayoutInfo {
                 id: SplitId::from("s1"),
                 rect: termul_core::Rect::new(0, 1, 20, 4),
@@ -5093,6 +5398,28 @@ mod tests {
             OverlayState::PasteConfirm {
                 split_id: SplitId::from("s1"),
                 text: "echo 日本語🚀\n\x1b[31mnext line\r\nthird\nfourth\nfifth\nsixth\n".into(),
+                scroll: 0,
+            },
+            OverlayState::GlobalSearch {
+                query: "err".into(),
+                hits: vec![termul_proto::GlobalSearchHit {
+                    window_id: termul_core::WindowId::from("w1"),
+                    window_name: "main".into(),
+                    tab_id: TabId::from("t1"),
+                    tab_index: 1,
+                    tab_title: "shell".into(),
+                    split_id: SplitId::from("s1"),
+                    split_index: 1,
+                    split_count: 1,
+                    is_current_window: true,
+                    row: 0,
+                    start_col: 0,
+                    end_col: 3,
+                    preview: "error: something broke".into(),
+                    matched_text: "err".into(),
+                }],
+                selected: 0,
+                loading: false,
             },
             OverlayState::DeleteWindowConfirm {
                 window_id: termul_core::WindowId::from("w1"),
@@ -5313,6 +5640,7 @@ mod tests {
             borders: Vec::new(),
             focused_split: SplitId::from("s1"),
             zoomed: false,
+            sync_typing: false,
             focused_ssh: None,
             archive_count: 3,
             archived_tabs: Vec::new(),
@@ -6134,6 +6462,7 @@ mod tests {
             ],
             focused_split: SplitId::from("sb"),
             zoomed: false,
+            sync_typing: false,
             splits: vec![
                 SplitLayoutInfo {
                     id: SplitId::from("sa"),
@@ -6999,6 +7328,7 @@ mod tests {
             &OverlayState::PasteConfirm {
                 split_id: SplitId::from("s1"),
                 text: "echo 1\necho 2\necho 3\necho 4\necho 5\necho 6\n".into(),
+                scroll: 0,
             },
             false,
             None,
@@ -7010,8 +7340,142 @@ mod tests {
         assert!(paste_plain.contains("Paste contains Enter?"));
         assert!(paste_plain.contains("6 newlines"));
         assert!(paste_plain.contains("echo 1"));
-        assert!(paste_plain.contains("+1 more line"));
+        assert!(paste_plain.contains("echo 6"));
         assert!(paste_plain.contains("Paste"));
         assert!(paste_plain.contains("Cancel"));
+    }
+
+    #[test]
+    fn global_search_sync_badge_and_scrollable_paste_confirm_render() {
+        let g_nerd = Glyphs::for_tier(GlyphTier::Nerd);
+        let mut snap = test_snapshot();
+        snap.sync_typing = true;
+
+        // Horizontal bar shows SYNC pill
+        let mut rh = Renderer::new(90, 24);
+        let cfg_top = Config {
+            tab_bar_position: TabBarPosition::Top,
+            ..Config::default()
+        };
+        rh.compose_frame_with_glyphs(
+            90,
+            24,
+            &cfg_top,
+            Some(&snap),
+            &OverlayState::None,
+            false,
+            None,
+            None,
+            None,
+            &g_nerd,
+        );
+        assert!(buffer_to_plain(&rh.back).contains("SYNC"));
+
+        // Vertical sidebar shows SYNC status tag
+        let mut rv = Renderer::new(90, 24);
+        let cfg_left = Config {
+            tab_bar_position: TabBarPosition::Left,
+            ..Config::default()
+        };
+        rv.compose_frame_with_glyphs(
+            90,
+            24,
+            &cfg_left,
+            Some(&snap),
+            &OverlayState::None,
+            false,
+            None,
+            None,
+            None,
+            &g_nerd,
+        );
+        assert!(buffer_to_plain(&rv.back).contains("SYNC"));
+
+        // GlobalSearch renders tab labels, previews, and hit/tab badge
+        let mut rg = Renderer::new(100, 26);
+        let (_hits, cursor) = rg.compose_frame_with_glyphs(
+            100,
+            26,
+            &Config::default(),
+            Some(&snap),
+            &OverlayState::GlobalSearch {
+                query: "needle".into(),
+                hits: vec![
+                    termul_proto::GlobalSearchHit {
+                        window_id: termul_core::WindowId::from("w1"),
+                        window_name: "main".into(),
+                        tab_id: TabId::from("t1"),
+                        tab_index: 1,
+                        tab_title: "api".into(),
+                        split_id: SplitId::from("s1"),
+                        split_index: 1,
+                        split_count: 2,
+                        is_current_window: true,
+                        row: 2,
+                        start_col: 6,
+                        end_col: 12,
+                        preview: "found needle here".into(),
+                        matched_text: "needle".into(),
+                    },
+                    termul_proto::GlobalSearchHit {
+                        window_id: termul_core::WindowId::from("w2"),
+                        window_name: "ops".into(),
+                        tab_id: TabId::from("t2"),
+                        tab_index: 2,
+                        tab_title: "logs".into(),
+                        split_id: SplitId::from("s2"),
+                        split_index: 1,
+                        split_count: 1,
+                        is_current_window: false,
+                        row: 0,
+                        start_col: 0,
+                        end_col: 6,
+                        preview: "NEEDLE in logs".into(),
+                        matched_text: "NEEDLE".into(),
+                    },
+                ],
+                selected: 0,
+                loading: false,
+            },
+            false,
+            None,
+            None,
+            None,
+            &g_nerd,
+        );
+        let gs_plain = buffer_to_plain(&rg.back);
+        assert!(cursor.is_some());
+        assert!(gs_plain.contains("Global Search"));
+        assert!(gs_plain.contains("2 hits · 2 tabs"));
+        assert!(gs_plain.contains("#1 api · 1/2"));
+        assert!(gs_plain.contains("ops:#2 logs"));
+        assert!(gs_plain.contains("found needle here"));
+
+        // Scrollable PasteConfirm renders scrolled window, line-range badge, and scroll hint
+        let long_paste: String = (1..=30).map(|i| format!("echo line-{i:02}\n")).collect();
+        let mut rp = Renderer::new(90, 24);
+        let (hits, _) = rp.compose_frame_with_glyphs(
+            90,
+            24,
+            &Config::default(),
+            Some(&snap),
+            &OverlayState::PasteConfirm {
+                split_id: SplitId::from("s1"),
+                text: long_paste,
+                scroll: 10,
+            },
+            false,
+            None,
+            None,
+            None,
+            &g_nerd,
+        );
+        assert!(hits.paste_confirm_visible_lines > 0);
+        let p_plain = buffer_to_plain(&rp.back);
+        assert!(p_plain.contains("30 newlines"));
+        assert!(p_plain.contains("/30"));
+        assert!(p_plain.contains("line-11"));
+        assert!(!p_plain.contains("line-01"));
+        assert!(p_plain.contains("scroll"));
     }
 }

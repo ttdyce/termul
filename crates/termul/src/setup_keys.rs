@@ -22,7 +22,7 @@ struct KeyBindingSpec {
     kitty_line: &'static str,
 }
 
-const BINDINGS: [KeyBindingSpec; 8] = [
+const BINDINGS: [KeyBindingSpec; 9] = [
     KeyBindingSpec {
         label: "Cmd+P",
         csi_suffix: "[112;9u",
@@ -46,6 +46,14 @@ const BINDINGS: [KeyBindingSpec; 8] = [
         alacritty_mods: "Command",
         ghostty_line: r"keybind = super+f=text:\x1b[102;9u",
         kitty_line: r"map cmd+f send_text all \x1b[102;9u",
+    },
+    KeyBindingSpec {
+        label: "Shift+Cmd+F",
+        csi_suffix: "[102;10u",
+        alacritty_key: "F",
+        alacritty_mods: "Command|Shift",
+        ghostty_line: r"keybind = super+shift+f=text:\x1b[102;10u",
+        kitty_line: r"map cmd+shift+f send_text all \x1b[102;10u",
     },
     KeyBindingSpec {
         label: "Cmd+T",
@@ -104,6 +112,7 @@ pub fn snippet_for(terminal: TerminalKind) -> &'static str {
 keybind = super+p=text:\x1b[112;9u
 keybind = super+shift+p=text:\x1b[112;10u
 keybind = super+f=text:\x1b[102;9u
+keybind = super+shift+f=text:\x1b[102;10u
 keybind = super+t=text:\x1b[116;9u
 keybind = super+comma=text:\x1b[44;9u
 keybind = alt+tab=text:\x1b[9;3u
@@ -116,6 +125,7 @@ keybind = ctrl+shift+tab=text:\x1b[9;6u
 map cmd+p send_text all \x1b[112;9u
 map cmd+shift+p send_text all \x1b[112;10u
 map cmd+f send_text all \x1b[102;9u
+map cmd+shift+f send_text all \x1b[102;10u
 map cmd+t send_text all \x1b[116;9u
 map cmd+comma send_text all \x1b[44;9u
 map opt+tab send_text all \x1b[9;3u
@@ -128,6 +138,7 @@ map ctrl+shift+tab send_text all \x1b[9;6u
 { key = "p", mods = "SUPER", action = wezterm.action.SendString("\x1b[112;9u") },
 { key = "P", mods = "SUPER|SHIFT", action = wezterm.action.SendString("\x1b[112;10u") },
 { key = "f", mods = "SUPER", action = wezterm.action.SendString("\x1b[102;9u") },
+{ key = "F", mods = "SUPER|SHIFT", action = wezterm.action.SendString("\x1b[102;10u") },
 { key = "t", mods = "SUPER", action = wezterm.action.SendString("\x1b[116;9u") },
 { key = ",", mods = "SUPER", action = wezterm.action.SendString("\x1b[44;9u") },
 { key = "Tab", mods = "ALT", action = wezterm.action.SendString("\x1b[9;3u") },
@@ -151,6 +162,11 @@ chars = "\u001b[112;10u"
 key = "F"
 mods = "Command"
 chars = "\u001b[102;9u"
+
+[[keyboard.bindings]]
+key = "F"
+mods = "Command|Shift"
+chars = "\u001b[102;10u"
 
 [[keyboard.bindings]]
 key = "T"
@@ -184,6 +200,7 @@ chars = "\u001b[9;6u"
 #   Cmd+P          -> [112;9u
 #   Shift+Cmd+P    -> [112;10u
 #   Cmd+F          -> [102;9u
+#   Shift+Cmd+F    -> [102;10u
 #   Cmd+T          -> [116;9u
 #   Cmd+,          -> [44;9u
 #   Opt+Tab        -> [9;3u
@@ -806,6 +823,7 @@ mod tests {
             assert!(s.contains("[112;9u"));
             assert!(s.contains("[112;10u"));
             assert!(s.contains("[102;9u"));
+            assert!(s.contains("[102;10u"));
             assert!(s.contains("[116;9u"));
             assert!(s.contains("[44;9u"));
             assert!(s.contains("[9;3u"));
@@ -907,7 +925,7 @@ action = "CreateNewTab"
         assert_eq!(out.already_present, vec!["Cmd+P", "Cmd+,"]);
         assert_eq!(
             out.added,
-            vec!["Shift+Cmd+P", "Cmd+F", "Opt+Tab", "Ctrl+Tab", "Ctrl+Shift+Tab"]
+            vec!["Shift+Cmd+P", "Cmd+F", "Shift+Cmd+F", "Opt+Tab", "Ctrl+Tab", "Ctrl+Shift+Tab"]
         );
         assert_eq!(out.conflicts.len(), 1);
         assert!(out.conflicts[0].contains("Cmd+T"));
@@ -915,10 +933,11 @@ action = "CreateNewTab"
         let updated = std::fs::read_to_string(&path).unwrap();
         let parsed: toml::Value = toml::from_str(&updated).expect("merged TOML must be valid");
         let arr = parsed["keyboard"]["bindings"].as_array().unwrap();
-        // 3 original + 5 added = 8 (conflicting Cmd+T was not duplicated)
-        assert_eq!(arr.len(), 8);
+        // 3 original + 6 added = 9 (conflicting Cmd+T was not duplicated)
+        assert_eq!(arr.len(), 9);
         assert!(updated.contains("[112;10u"));
         assert!(updated.contains("[102;9u"));
+        assert!(updated.contains("[102;10u"));
         assert!(updated.contains("[9;3u"));
         assert!(updated.contains("[9;5u"));
         assert!(updated.contains("[9;6u"));

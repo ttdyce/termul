@@ -1,11 +1,16 @@
+use crate::scrollback::CompactScrollback;
 use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, GridCell, Row, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermDamage, TermMode};
 use alacritty_terminal::vi_mode::ViMotion;
-use alacritty_terminal::vte::ansi::{Color, CursorShape as VtCursorShape, NamedColor, Processor};
+use alacritty_terminal::vte::ansi::{
+    Attr, CharsetIndex, ClearMode, Color, CursorShape as VtCursorShape, CursorStyle, Handler,
+    Hyperlink, KeyboardModes, KeyboardModesApplyBehavior, LineClearMode, Mode, NamedColor,
+    NamedPrivateMode, PrivateMode, Processor, Rgb, StandardCharset, TabulationClearMode,
+};
 use regex_automata::meta::{Config as RegexMetaConfig, Regex};
 use regex_automata::util::syntax::Config as RegexSyntaxConfig;
 use std::collections::HashSet;
@@ -22,6 +27,7 @@ use termul_proto::{
     FLAG_WIDE_CHAR_SPACER,
 };
 use termul_store::{SavedCell, SavedLine, ScrollbackSnapshot};
+use unicode_width::UnicodeWidthChar;
 
 /// Maximum number of `SearchHit`s returned by a single scrollback search so responses
 /// always stay well below `termul_proto::framing::MAX_FRAME_BYTES`.
@@ -296,11 +302,428 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+struct ScrollCaptureHandler<'a> {
+    term: &'a mut Term<TermulEventListener>,
+    scrollback: &'a mut CompactScrollback,
+    display_offset: &'a mut usize,
+    scroll_region: &'a mut std::ops::Range<Line>,
+}
+
+impl ScrollCaptureHandler<'_> {
+    fn capture_top_rows(&mut self, count: usize) {
+        if self.term.mode().contains(TermMode::ALT_SCREEN) || count == 0 {
+            return;
+        }
+        let grid = self.term.grid();
+        let screen_lines = grid.screen_lines();
+        let cols = grid.columns();
+        let n = count.min(screen_lines);
+        if n == 0 {
+            return;
+        }
+        for r in 0..n {
+            self.scrollback.push_row(&grid[Line(r as i32)], cols);
+        }
+        if *self.display_offset > 0 {
+            *self.display_offset = (*self.display_offset + n).min(self.scrollback.len());
+        }
+    }
+
+    fn reset_region(&mut self) {
+        *self.scroll_region = Line(0)..Line(self.term.screen_lines() as i32);
+    }
+}
+
+impl Handler for ScrollCaptureHandler<'_> {
+    fn input(&mut self, c: char) {
+        if self.term.mode().contains(TermMode::LINE_WRAP)
+            && self.scroll_region.start == Line(0)
+            && self.scroll_region.end > Line(0)
+            && self.term.grid().cursor.point.line + 1 == self.scroll_region.end
+        {
+            let w = if c.is_ascii() {
+                if c.is_ascii_control() {
+                    0
+                } else {
+                    1
+                }
+            } else {
+                UnicodeWidthChar::width(c).unwrap_or(0)
+            };
+            if w > 0 {
+                let grid = self.term.grid();
+                let needs_wrap = grid.cursor.input_needs_wrap;
+                let cols = grid.columns();
+                let col = grid.cursor.point.column.0;
+                let wide_wrap = !needs_wrap && w == 2 && col + 1 >= cols;
+                if needs_wrap || wide_wrap {
+                    if grid.cursor.point.line == Line(0) {
+                        if wide_wrap {
+                            let cell = self.term.grid_mut().cursor_cell();
+                            cell.c = ' ';
+                            cell.flags.insert(Flags::LEADING_WIDE_CHAR_SPACER);
+                        }
+                        self.term
+                            .grid_mut()
+                            .cursor_cell()
+                            .flags
+                            .insert(Flags::WRAPLINE);
+                    }
+                    self.capture_top_rows(1);
+                }
+            }
+        }
+        self.term.input(c);
+    }
+
+    fn decaln(&mut self) {
+        self.term.decaln();
+    }
+
+    fn goto(&mut self, line: i32, col: usize) {
+        self.term.goto(line, col);
+    }
+
+    fn goto_line(&mut self, line: i32) {
+        self.term.goto_line(line);
+    }
+
+    fn goto_col(&mut self, col: usize) {
+        self.term.goto_col(col);
+    }
+
+    fn insert_blank(&mut self, count: usize) {
+        self.term.insert_blank(count);
+    }
+
+    fn move_up(&mut self, lines: usize) {
+        self.term.move_up(lines);
+    }
+
+    fn move_down(&mut self, lines: usize) {
+        self.term.move_down(lines);
+    }
+
+    fn move_forward(&mut self, cols: usize) {
+        self.term.move_forward(cols);
+    }
+
+    fn move_backward(&mut self, cols: usize) {
+        self.term.move_backward(cols);
+    }
+
+    fn identify_terminal(&mut self, intermediate: Option<char>) {
+        self.term.identify_terminal(intermediate);
+    }
+
+    fn report_keyboard_mode(&mut self) {
+        self.term.report_keyboard_mode();
+    }
+
+    fn push_keyboard_mode(&mut self, mode: KeyboardModes) {
+        self.term.push_keyboard_mode(mode);
+    }
+
+    fn pop_keyboard_modes(&mut self, to_pop: u16) {
+        self.term.pop_keyboard_modes(to_pop);
+    }
+
+    fn set_keyboard_mode(&mut self, mode: KeyboardModes, apply: KeyboardModesApplyBehavior) {
+        self.term.set_keyboard_mode(mode, apply);
+    }
+
+    fn device_status(&mut self, arg: usize) {
+        self.term.device_status(arg);
+    }
+
+    fn move_down_and_cr(&mut self, lines: usize) {
+        self.term.move_down_and_cr(lines);
+    }
+
+    fn move_up_and_cr(&mut self, lines: usize) {
+        self.term.move_up_and_cr(lines);
+    }
+
+    fn put_tab(&mut self, count: u16) {
+        self.term.put_tab(count);
+    }
+
+    fn backspace(&mut self) {
+        self.term.backspace();
+    }
+
+    fn carriage_return(&mut self) {
+        self.term.carriage_return();
+    }
+
+    fn linefeed(&mut self) {
+        if self.scroll_region.start == Line(0)
+            && self.scroll_region.end > Line(0)
+            && self.term.grid().cursor.point.line + 1 == self.scroll_region.end
+        {
+            self.capture_top_rows(1);
+        }
+        self.term.linefeed();
+    }
+
+    fn bell(&mut self) {
+        self.term.bell();
+    }
+
+    fn substitute(&mut self) {
+        self.term.substitute();
+    }
+
+    fn newline(&mut self) {
+        if self.scroll_region.start == Line(0)
+            && self.scroll_region.end > Line(0)
+            && self.term.grid().cursor.point.line + 1 == self.scroll_region.end
+        {
+            self.capture_top_rows(1);
+        }
+        self.term.newline();
+    }
+
+    fn set_horizontal_tabstop(&mut self) {
+        self.term.set_horizontal_tabstop();
+    }
+
+    fn scroll_up(&mut self, lines: usize) {
+        if self.scroll_region.start == Line(0) {
+            let max_n = (self.scroll_region.end.0 - self.scroll_region.start.0).max(0) as usize;
+            let n = lines.min(max_n);
+            if n > 0 {
+                self.capture_top_rows(n);
+            }
+        }
+        self.term.scroll_up(lines);
+    }
+
+    fn scroll_down(&mut self, lines: usize) {
+        self.term.scroll_down(lines);
+    }
+
+    fn insert_blank_lines(&mut self, lines: usize) {
+        self.term.insert_blank_lines(lines);
+    }
+
+    fn delete_lines(&mut self, lines: usize) {
+        let origin = self.term.grid().cursor.point.line;
+        if origin == Line(0) && self.scroll_region.contains(&Line(0)) {
+            let screen_lines = self.term.grid().screen_lines();
+            let region_len =
+                (self.scroll_region.end.0 - self.scroll_region.start.0).max(0) as usize;
+            let n = lines.min(screen_lines).min(region_len);
+            if n > 0 {
+                self.capture_top_rows(n);
+            }
+        }
+        self.term.delete_lines(lines);
+    }
+
+    fn erase_chars(&mut self, count: usize) {
+        self.term.erase_chars(count);
+    }
+
+    fn delete_chars(&mut self, count: usize) {
+        self.term.delete_chars(count);
+    }
+
+    fn move_backward_tabs(&mut self, count: u16) {
+        self.term.move_backward_tabs(count);
+    }
+
+    fn move_forward_tabs(&mut self, count: u16) {
+        self.term.move_forward_tabs(count);
+    }
+
+    fn save_cursor_position(&mut self) {
+        self.term.save_cursor_position();
+    }
+
+    fn restore_cursor_position(&mut self) {
+        self.term.restore_cursor_position();
+    }
+
+    fn clear_line(&mut self, mode: LineClearMode) {
+        self.term.clear_line(mode);
+    }
+
+    fn set_color(&mut self, index: usize, color: Rgb) {
+        self.term.set_color(index, color);
+    }
+
+    fn dynamic_color_sequence(&mut self, prefix: String, index: usize, terminator: &str) {
+        self.term.dynamic_color_sequence(prefix, index, terminator);
+    }
+
+    fn reset_color(&mut self, index: usize) {
+        self.term.reset_color(index);
+    }
+
+    fn clipboard_store(&mut self, clipboard: u8, base64: &[u8]) {
+        self.term.clipboard_store(clipboard, base64);
+    }
+
+    fn clipboard_load(&mut self, clipboard: u8, terminator: &str) {
+        self.term.clipboard_load(clipboard, terminator);
+    }
+
+    fn clear_screen(&mut self, mode: ClearMode) {
+        match mode {
+            ClearMode::Saved if !self.term.mode().contains(TermMode::ALT_SCREEN) => {
+                self.scrollback.clear();
+                *self.display_offset = 0;
+            }
+            ClearMode::All if !self.term.mode().contains(TermMode::ALT_SCREEN) => {
+                let grid = self.term.grid();
+                let screen_lines = grid.screen_lines();
+                let cols = grid.columns();
+                let mut last_non_empty: Option<usize> = None;
+                for r in (0..screen_lines).rev() {
+                    let row = &grid[Line(r as i32)];
+                    if (0..cols).any(|c| !row[Column(c)].is_empty()) {
+                        last_non_empty = Some(r);
+                        break;
+                    }
+                }
+                if let Some(r) = last_non_empty {
+                    self.capture_top_rows(r + 1);
+                }
+            }
+            _ => {}
+        }
+        self.term.clear_screen(mode);
+    }
+
+    fn clear_tabs(&mut self, mode: TabulationClearMode) {
+        self.term.clear_tabs(mode);
+    }
+
+    fn reset_state(&mut self) {
+        self.scrollback.clear();
+        *self.display_offset = 0;
+        self.reset_region();
+        self.term.reset_state();
+    }
+
+    fn reverse_index(&mut self) {
+        self.term.reverse_index();
+    }
+
+    fn set_hyperlink(&mut self, hyperlink: Option<Hyperlink>) {
+        self.term.set_hyperlink(hyperlink);
+    }
+
+    fn terminal_attribute(&mut self, attr: Attr) {
+        self.term.terminal_attribute(attr);
+    }
+
+    fn set_private_mode(&mut self, mode: PrivateMode) {
+        if matches!(mode, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
+            self.reset_region();
+        }
+        self.term.set_private_mode(mode);
+    }
+
+    fn unset_private_mode(&mut self, mode: PrivateMode) {
+        if matches!(mode, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
+            self.reset_region();
+        }
+        self.term.unset_private_mode(mode);
+    }
+
+    fn report_private_mode(&mut self, mode: PrivateMode) {
+        self.term.report_private_mode(mode);
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        self.term.set_mode(mode);
+    }
+
+    fn unset_mode(&mut self, mode: Mode) {
+        self.term.unset_mode(mode);
+    }
+
+    fn report_mode(&mut self, mode: Mode) {
+        self.term.report_mode(mode);
+    }
+
+    fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
+        let screen_lines = self.term.screen_lines();
+        let eff_bottom = bottom.unwrap_or(screen_lines);
+        if top < eff_bottom {
+            let start = Line((top as i32).saturating_sub(1).max(0));
+            let end = Line(eff_bottom.min(i32::MAX as usize) as i32);
+            let limit = Line(screen_lines as i32);
+            self.scroll_region.start = start.min(limit);
+            self.scroll_region.end = end.min(limit);
+        }
+        self.term.set_scrolling_region(top, bottom);
+    }
+
+    fn set_keypad_application_mode(&mut self) {
+        self.term.set_keypad_application_mode();
+    }
+
+    fn unset_keypad_application_mode(&mut self) {
+        self.term.unset_keypad_application_mode();
+    }
+
+    fn configure_charset(&mut self, index: CharsetIndex, charset: StandardCharset) {
+        self.term.configure_charset(index, charset);
+    }
+
+    fn set_active_charset(&mut self, index: CharsetIndex) {
+        self.term.set_active_charset(index);
+    }
+
+    fn set_cursor_style(&mut self, style: Option<CursorStyle>) {
+        self.term.set_cursor_style(style);
+    }
+
+    fn set_cursor_shape(&mut self, shape: VtCursorShape) {
+        self.term.set_cursor_shape(shape);
+    }
+
+    fn set_title(&mut self, title: Option<String>) {
+        self.term.set_title(title);
+    }
+
+    fn push_title(&mut self) {
+        self.term.push_title();
+    }
+
+    fn pop_title(&mut self) {
+        self.term.pop_title();
+    }
+
+    fn text_area_size_pixels(&mut self) {
+        self.term.text_area_size_pixels();
+    }
+
+    fn text_area_size_chars(&mut self) {
+        self.term.text_area_size_chars();
+    }
+}
+
+pub(crate) fn maybe_malloc_trim() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 pub struct VtSplit {
     term: Term<TermulEventListener>,
     listener: TermulEventListener,
     processor: Processor,
     osc7: Osc7Scanner,
+    scrollback: CompactScrollback,
+    max_history: usize,
+    scroll_display_offset: usize,
+    scroll_region: std::ops::Range<Line>,
+    pending_recompact: bool,
     pub cols: u16,
     pub rows: u16,
 }
@@ -310,8 +733,10 @@ impl VtSplit {
         let cols = cols.max(1);
         let rows = rows.max(1);
         let listener = TermulEventListener::default();
+        // Keep alacritty's live grid at 0 history so it never allocates MAX_CACHE_SIZE (1,000)
+        // or 10,000 full-width Row<Cell> buffers; scrollback streams directly into CompactScrollback.
         let cfg = TermConfig {
-            scrolling_history: scrollback_lines,
+            scrolling_history: 0,
             ..Default::default()
         };
         let term = Term::new(
@@ -327,15 +752,105 @@ impl VtSplit {
             listener,
             processor: Processor::new(),
             osc7: Osc7Scanner::default(),
+            scrollback: CompactScrollback::new(scrollback_lines),
+            max_history: scrollback_lines,
+            scroll_display_offset: 0,
+            scroll_region: Line(0)..Line(rows as i32),
+            pending_recompact: false,
             cols,
             rows,
+        }
+    }
+
+    fn advance_bytes(&mut self, bytes: &[u8]) {
+        if self.in_scrollback_mode() || self.pending_recompact {
+            self.processor.advance(&mut self.term, bytes);
+            if self.pending_recompact && !self.in_alt_screen() {
+                self.recompact_from_term();
+            }
+        } else {
+            let mut handler = ScrollCaptureHandler {
+                term: &mut self.term,
+                scrollback: &mut self.scrollback,
+                display_offset: &mut self.scroll_display_offset,
+                scroll_region: &mut self.scroll_region,
+            };
+            self.processor.advance(&mut handler, bytes);
+        }
+    }
+
+    fn hydrate_term_for_vi(&mut self) {
+        if self.in_alt_screen() || self.pending_recompact {
+            return;
+        }
+        let target_offset = self.scroll_display_offset;
+        self.scroll_display_offset = 0;
+
+        let cols = self.cols.max(1) as usize;
+        let k = self.scrollback.len().min(self.max_history);
+        self.term.grid_mut().update_history(self.max_history);
+        if k > 0 {
+            let start = self.scrollback.len() - k;
+            let mut rows_to_insert = Vec::with_capacity(k);
+            self.scrollback.for_each_range(start, self.scrollback.len(), |line| {
+                rows_to_insert.push(line.to_grid_row(cols));
+            });
+            self.scrollback.clear();
+            let actual_k = rows_to_insert.len();
+            if actual_k > 0 {
+                let grid = self.term.grid_mut();
+                let s = grid.screen_lines();
+                grid.scroll_up::<Color>(&(Line(0)..Line(s as i32)), actual_k);
+                let top = grid.topmost_line().0;
+                let total = actual_k + s;
+                for i in (actual_k..total).rev() {
+                    let r = std::mem::replace(
+                        &mut grid[Line(top + (i - actual_k) as i32)],
+                        Row::new(1),
+                    );
+                    grid[Line(top + i as i32)] = r;
+                }
+                for (j, row) in rows_to_insert.into_iter().enumerate() {
+                    grid[Line(top + j as i32)] = row;
+                }
+            }
+        } else {
+            self.scrollback.clear();
+        }
+        if target_offset > 0 {
+            let delta = target_offset.min(i32::MAX as usize) as i32;
+            self.term.scroll_display(Scroll::Delta(delta));
+        }
+    }
+
+    fn recompact_from_term(&mut self) {
+        if self.in_alt_screen() {
+            self.pending_recompact = true;
+            return;
+        }
+        let h = self.term.grid().history_size();
+        if h > 0 {
+            let grid = self.term.grid();
+            let cols = grid.columns();
+            for l in -(h as i32)..0 {
+                self.scrollback.push_row(&grid[Line(l)], cols);
+            }
+        }
+        let grid = self.term.grid_mut();
+        grid.update_history(0);
+        grid.clear_history();
+        grid.truncate();
+        self.pending_recompact = false;
+        self.scroll_display_offset = 0;
+        if h > 0 {
+            maybe_malloc_trim();
         }
     }
 
     pub fn process_bytes(&mut self, bytes: &[u8]) -> VtOutputEvents {
         let prev_mouse = self.mouse_mode();
         let osc7_cwd = self.osc7.feed(bytes);
-        self.processor.advance(&mut self.term, bytes);
+        self.advance_bytes(bytes);
         let (clipboard_text, pty_replies, pane_title) = self.listener.drain();
         let mouse_mode_changed = prev_mouse != self.mouse_mode();
         VtOutputEvents {
@@ -368,8 +883,15 @@ impl VtSplit {
     }
 
     pub fn scroll_to_bottom(&mut self) -> bool {
-        if self.term.grid().display_offset() > 0 {
-            self.term.scroll_display(Scroll::Bottom);
+        if self.in_scrollback_mode() {
+            if self.term.grid().display_offset() > 0 {
+                self.term.scroll_display(Scroll::Bottom);
+                true
+            } else {
+                false
+            }
+        } else if self.scroll_display_offset > 0 {
+            self.scroll_display_offset = 0;
             true
         } else {
             false
@@ -382,17 +904,124 @@ impl VtSplit {
         if self.cols == cols && self.rows == rows {
             return;
         }
+        if self.in_scrollback_mode() || self.pending_recompact {
+            self.cols = cols;
+            self.rows = rows;
+            self.term.resize(TermSize {
+                cols: cols as usize,
+                rows: rows as usize,
+            });
+            self.scroll_region = Line(0)..Line(rows as i32);
+            return;
+        }
+
+        let old_cols = self.cols;
+        let old_rows = self.rows;
+        if self.in_alt_screen() {
+            if cols != old_cols {
+                self.scrollback.reflow(cols as usize);
+            }
+            self.term.resize(TermSize {
+                cols: cols as usize,
+                rows: rows as usize,
+            });
+        } else {
+            // 1. Resize rows first (matching alacritty's Grid::resize order).
+            if rows < old_rows {
+                let req = (self.term.grid().cursor.point.line.0 as usize + 1)
+                    .saturating_sub(rows as usize);
+                if req > 0 {
+                    let grid = self.term.grid();
+                    let n = req.min(grid.screen_lines());
+                    let gcols = grid.columns();
+                    for r in 0..n {
+                        self.scrollback.push_row(&grid[Line(r as i32)], gcols);
+                    }
+                    if self.scroll_display_offset > 0 {
+                        self.scroll_display_offset =
+                            (self.scroll_display_offset + n).min(self.scrollback.len());
+                    }
+                }
+                self.term.resize(TermSize {
+                    cols: old_cols as usize,
+                    rows: rows as usize,
+                });
+            } else if rows > old_rows {
+                let added = (rows - old_rows) as usize;
+                self.term.resize(TermSize {
+                    cols: old_cols as usize,
+                    rows: rows as usize,
+                });
+                let from_history = self.scrollback.len().min(added);
+                if from_history > 0 {
+                    let grid = self.term.grid_mut();
+                    for r in (0..old_rows as usize).rev() {
+                        let moved = std::mem::replace(&mut grid[Line(r as i32)], Row::new(1));
+                        grid[Line((r + from_history) as i32)] = moved;
+                    }
+                    for i in (0..from_history).rev() {
+                        if let Some(line) = self.scrollback.pop_newest() {
+                            grid[Line(i as i32)] = line.to_grid_row(old_cols as usize);
+                        }
+                    }
+                    let max_line = Line(rows as i32 - 1);
+                    grid.cursor.point.line =
+                        (grid.cursor.point.line + from_history).min(max_line);
+                }
+                self.scroll_display_offset = self.scroll_display_offset.saturating_sub(added);
+            }
+
+            // 2. Resize columns second.
+            if cols != old_cols {
+                self.scrollback.reflow(cols as usize);
+                if cols < old_cols {
+                    // Temporarily allow live grid history so lines pushed off during shrink_columns
+                    // reflow are captured into CompactScrollback rather than dropped.
+                    self.term.grid_mut().update_history(self.max_history);
+                    self.term.resize(TermSize {
+                        cols: cols as usize,
+                        rows: rows as usize,
+                    });
+                    let h = self.term.grid().history_size();
+                    if h > 0 {
+                        let grid = self.term.grid();
+                        let gcols = grid.columns();
+                        for l in -(h as i32)..0 {
+                            self.scrollback.push_row(&grid[Line(l)], gcols);
+                        }
+                    }
+                    let grid = self.term.grid_mut();
+                    grid.update_history(0);
+                    grid.clear_history();
+                    grid.truncate();
+                    if h > 0 {
+                        maybe_malloc_trim();
+                    }
+                } else {
+                    self.term.resize(TermSize {
+                        cols: cols as usize,
+                        rows: rows as usize,
+                    });
+                }
+            }
+        }
+
         self.cols = cols;
         self.rows = rows;
-        self.term.resize(TermSize {
-            cols: cols as usize,
-            rows: rows as usize,
-        });
+        self.scroll_region = Line(0)..Line(rows as i32);
+        self.scroll_display_offset = self.scroll_display_offset.min(self.scrollback.len());
     }
 
     pub fn scroll_display(&mut self, delta: i32) {
-        if delta != 0 {
+        if delta == 0 {
+            return;
+        }
+        if self.in_scrollback_mode() {
             self.term.scroll_display(Scroll::Delta(delta));
+        } else if !self.in_alt_screen() {
+            let max_off = self.scrollback.len() as i64;
+            let next = (self.scroll_display_offset as i64 + delta as i64).clamp(0, max_off);
+            self.scroll_display_offset = next as usize;
         }
     }
 
@@ -401,15 +1030,28 @@ impl VtSplit {
     }
 
     pub fn history_size(&self) -> usize {
-        self.term.grid().history_size()
+        if self.in_scrollback_mode() || self.pending_recompact {
+            self.term.grid().history_size()
+        } else if self.in_alt_screen() {
+            0
+        } else {
+            self.scrollback.len()
+        }
     }
 
     pub fn display_offset(&self) -> usize {
-        self.term.grid().display_offset()
+        if self.in_scrollback_mode() {
+            self.term.grid().display_offset()
+        } else if self.in_alt_screen() {
+            0
+        } else {
+            self.scroll_display_offset
+        }
     }
 
     pub fn enter_scrollback_mode(&mut self, scroll_page_up: bool) {
         if !self.in_scrollback_mode() {
+            self.hydrate_term_for_vi();
             self.term.toggle_vi_mode();
         }
         self.term.selection = None;
@@ -426,7 +1068,18 @@ impl VtSplit {
         } else {
             false
         };
-        let scrolled = self.scroll_to_bottom();
+        let scrolled = if self.term.grid().display_offset() > 0 {
+            self.term.scroll_display(Scroll::Bottom);
+            true
+        } else if self.scroll_display_offset > 0 {
+            self.scroll_display_offset = 0;
+            true
+        } else {
+            false
+        };
+        if was_vi {
+            self.recompact_from_term();
+        }
         had_selection || was_vi || scrolled
     }
 
@@ -587,6 +1240,15 @@ impl VtSplit {
             ScrollbackAction::ScrollViewportLines(delta) => {
                 self.term
                     .scroll_display(Scroll::Delta(delta.clamp(-100_000, 100_000)));
+                let vp_top = -(self.term.grid().display_offset() as i32);
+                let vp_bot = vp_top + self.term.bottommost_line().0;
+                let cur_line = self.term.vi_mode_cursor.point.line.0;
+                if cur_line < vp_top || cur_line > vp_bot {
+                    self.term.vi_mode_cursor.point.line = Line(cur_line.clamp(vp_top, vp_bot));
+                    let last_col = self.term.last_column();
+                    self.term.vi_mode_cursor.point.column =
+                        self.term.vi_mode_cursor.point.column.min(last_col);
+                }
                 self.sync_vi_selection();
             }
             ScrollbackAction::GotoHistoryTop => {
@@ -821,19 +1483,23 @@ impl VtSplit {
         } else {
             0
         };
-        let cur = self.term.grid().display_offset() as i64;
-        let delta = (desired_offset - cur).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-        if delta != 0 {
-            self.term.scroll_display(Scroll::Delta(delta));
+        if self.in_scrollback_mode() {
+            let cur = self.term.grid().display_offset() as i64;
+            let delta = (desired_offset - cur).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            if delta != 0 {
+                self.term.scroll_display(Scroll::Delta(delta));
+            }
+        } else if !self.in_alt_screen() {
+            self.scroll_display_offset = desired_offset.clamp(0, self.scrollback.len() as i64) as usize;
         }
     }
 
     pub fn extract_damage(&mut self, split_id: &SplitId, force_full: bool) -> Option<ServerMsg> {
-        let display_offset = self.term.grid().display_offset();
-        let history_size = self.term.grid().history_size();
+        let in_vi = self.in_scrollback_mode();
+        let display_offset = self.display_offset();
+        let history_size = self.history_size();
         let screen_lines = self.term.grid().screen_lines();
         let num_cols = self.term.grid().columns();
-        let in_vi = self.in_scrollback_mode();
 
         // Determine damaged lines first.
         let mut full = force_full || display_offset > 0 || in_vi;
@@ -868,35 +1534,83 @@ impl VtSplit {
         let grid = self.term.grid();
 
         if full {
-            dirty_cells.reserve(screen_lines * num_cols);
+            let topmost = if in_vi {
+                grid.topmost_line().0
+            } else {
+                -(self.scrollback.len() as i32)
+            };
+            let bottommost = grid.bottommost_line().0;
             for row in 0..screen_lines {
-                let grid_line = Line(row as i32 - display_offset as i32);
-                if grid_line < grid.topmost_line() || grid_line > grid.bottommost_line() {
+                let line_idx = row as i32 - display_offset as i32;
+                if line_idx < topmost || line_idx > bottommost {
                     continue;
                 }
-                let line_cells = &grid[grid_line];
-                for col in 0..num_cols {
-                    let cell = &line_cells[Column(col)];
-                    let mut flags = map_flags(cell.flags);
-                    if let Some(sr) = sel_range {
-                        let pt = Point::new(grid_line, Column(col));
-                        if sr.contains(pt)
-                            || (cell.flags.contains(Flags::WIDE_CHAR)
-                                && col + 1 < num_cols
-                                && sr.contains(Point::new(grid_line, Column(col + 1))))
-                        {
-                            flags |= FLAG_SELECTED;
+                if line_idx < 0 && !in_vi {
+                    let offset_from_bottom = (-line_idx) as usize;
+                    if let Some(line) = self.scrollback.get_line_from_end(offset_from_bottom) {
+                        for (col, ch, attr) in line.iter_cells() {
+                            if col >= num_cols {
+                                break;
+                            }
+                            let fg = map_color(attr.fg);
+                            let bg = map_color(attr.bg);
+                            let flags = map_flags(attr.flags);
+                            // clear_first resets the client SplitGrid to default blank cells.
+                            if ch == ' '
+                                && fg == CellColor::Default
+                                && bg == CellColor::Default
+                                && flags == 0
+                            {
+                                continue;
+                            }
+                            dirty_cells.push(DirtyCell {
+                                col: col as u16,
+                                row: row as u16,
+                                ch,
+                                fg,
+                                bg,
+                                flags,
+                            });
                         }
                     }
-                    dirty_cells.push(DirtyCell {
-                        col: col as u16,
-                        row: row as u16,
-                        ch: cell.c,
-                        fg: map_color(cell.fg),
-                        bg: map_color(cell.bg),
-                        flags,
-                    });
+                } else {
+                    let grid_line = Line(line_idx);
+                    let line_cells = &grid[grid_line];
+                    for col in 0..num_cols {
+                        let cell = &line_cells[Column(col)];
+                        let mut flags = map_flags(cell.flags);
+                        if let Some(sr) = sel_range {
+                            let pt = Point::new(grid_line, Column(col));
+                            if sr.contains(pt)
+                                || (cell.flags.contains(Flags::WIDE_CHAR)
+                                    && col + 1 < num_cols
+                                    && sr.contains(Point::new(grid_line, Column(col + 1))))
+                            {
+                                flags |= FLAG_SELECTED;
+                            }
+                        }
+                        let fg = map_color(cell.fg);
+                        let bg = map_color(cell.bg);
+                        if cell.c == ' '
+                            && fg == CellColor::Default
+                            && bg == CellColor::Default
+                            && flags == 0
+                        {
+                            continue;
+                        }
+                        dirty_cells.push(DirtyCell {
+                            col: col as u16,
+                            row: row as u16,
+                            ch: cell.c,
+                            fg,
+                            bg,
+                            flags,
+                        });
+                    }
                 }
+            }
+            if !in_vi && display_offset > 0 {
+                self.scrollback.clear_cache();
             }
         } else {
             for (row, left, right) in partial_lines {
@@ -944,16 +1658,20 @@ impl VtSplit {
     }
 
     pub fn extract_selection(
-        &self,
+        &mut self,
         start_col: u16,
         start_row: i32,
         end_col: u16,
         end_row: i32,
     ) -> String {
-        let grid = self.term.grid();
-        let num_cols = grid.columns();
-        let topmost = grid.topmost_line().0;
-        let bottommost = grid.bottommost_line().0;
+        let in_vi = self.in_scrollback_mode() || self.pending_recompact;
+        let num_cols = self.term.grid().columns();
+        let topmost = if in_vi {
+            self.term.grid().topmost_line().0
+        } else {
+            -(self.scrollback.len() as i32)
+        };
+        let bottommost = self.term.grid().bottommost_line().0;
 
         let (sr, sc, er, ec) = if (start_row, start_col) <= (end_row, end_col) {
             (start_row, start_col, end_row, end_col)
@@ -988,16 +1706,33 @@ impl VtSplit {
                 continue;
             }
 
-            let line_cells = &grid[Line(line_idx)];
             let mut line_str = String::new();
-            for col in c_start..=c_end {
-                let cell = &line_cells[Column(col)];
-                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                    continue;
+            if line_idx < 0 && !in_vi {
+                if let Some(line) = self.scrollback.get_line_from_end((-line_idx) as usize) {
+                    for (col, ch, attr) in line.iter_cells() {
+                        if col > c_end {
+                            break;
+                        }
+                        if col < c_start || attr.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                            continue;
+                        }
+                        line_str.push(ch);
+                    }
                 }
-                line_str.push(cell.c);
+            } else {
+                let line_cells = &self.term.grid()[Line(line_idx)];
+                for col in c_start..=c_end {
+                    let cell = &line_cells[Column(col)];
+                    if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                        continue;
+                    }
+                    line_str.push(cell.c);
+                }
             }
             out.push_str(line_str.trim_end());
+        }
+        if !in_vi {
+            self.scrollback.clear_cache();
         }
         out
     }
@@ -1010,6 +1745,7 @@ impl VtSplit {
             };
         }
 
+        let in_vi = self.in_scrollback_mode() || self.pending_recompact;
         let grid = self.term.grid();
         let topmost = grid.topmost_line().0;
         let bottommost = grid.bottommost_line().0;
@@ -1032,34 +1768,56 @@ impl VtSplit {
             }
         }
 
-        let Some(last_line) = last_content else {
-            return ScrollbackSnapshot {
-                cols: self.cols,
-                lines: Vec::new(),
-            };
+        let mut live_lines = if let Some(last_line) = last_content {
+            let max_i32 = max_lines.min(i32::MAX as usize) as i32;
+            let start_line = topmost.max(last_line.saturating_sub(max_i32).saturating_add(1));
+            let mut lines = Vec::new();
+            for l in start_line..=last_line {
+                let row = &grid[Line(l)];
+                let mut cells = Vec::with_capacity(num_cols);
+                for c in 0..num_cols {
+                    let cell = &row[Column(c)];
+                    cells.push(SavedCell {
+                        ch: cell.c,
+                        fg: map_color(cell.fg),
+                        bg: map_color(cell.bg),
+                        flags: map_flags(cell.flags),
+                    });
+                }
+                lines.push(SavedLine { cells });
+            }
+            lines
+        } else {
+            Vec::new()
         };
 
-        let max_i32 = max_lines.min(i32::MAX as usize) as i32;
-        let start_line = topmost.max(last_line.saturating_sub(max_i32).saturating_add(1));
-        let mut lines = Vec::new();
-        for l in start_line..=last_line {
-            let row = &grid[Line(l)];
-            let mut cells = Vec::with_capacity(num_cols);
-            for c in 0..num_cols {
-                let cell = &row[Column(c)];
-                cells.push(SavedCell {
-                    ch: cell.c,
-                    fg: map_color(cell.fg),
-                    bg: map_color(cell.bg),
-                    flags: map_flags(cell.flags),
-                });
-            }
-            lines.push(SavedLine { cells });
+        if !in_vi && !self.scrollback.is_empty() && live_lines.len() < max_lines {
+            let need = max_lines - live_lines.len();
+            let total = self.scrollback.len();
+            let start = total.saturating_sub(need);
+            let mut lines = Vec::with_capacity(need.min(total) + live_lines.len());
+            self.scrollback.for_each_range(start, total, |line| {
+                let cells = line
+                    .iter_cells()
+                    .map(|(_, ch, attr)| SavedCell {
+                        ch,
+                        fg: map_color(attr.fg),
+                        bg: map_color(attr.bg),
+                        flags: map_flags(attr.flags),
+                    })
+                    .collect();
+                lines.push(SavedLine { cells });
+            });
+            lines.append(&mut live_lines);
+            return ScrollbackSnapshot {
+                cols: self.cols,
+                lines,
+            };
         }
 
         ScrollbackSnapshot {
             cols: self.cols,
-            lines,
+            lines: live_lines,
         }
     }
 
@@ -1074,52 +1832,186 @@ impl VtSplit {
         if replay_cols != orig_cols {
             self.resize(replay_cols, orig_rows);
         }
-        self.processor.advance(&mut self.term, &bytes);
+        self.advance_bytes(&bytes);
+        let _ = self.listener.drain();
         if self.cols != orig_cols || self.rows != orig_rows {
             self.resize(orig_cols, orig_rows);
         }
     }
 
-    pub fn search_scrollback(&self, query: &str) -> Vec<SearchHit> {
+    pub fn search_scrollback(&mut self, query: &str) -> Vec<SearchHit> {
         self.search_scrollback_with_mode(query, SearchMode::Plain)
             .unwrap_or_default()
     }
 
     pub fn search_scrollback_with_mode(
-        &self,
+        &mut self,
         query: &str,
         mode: SearchMode,
     ) -> Result<Vec<SearchHit>, String> {
-        match mode {
+        let res = match mode {
             SearchMode::Plain => Ok(self.search_plain(query)),
             SearchMode::Regex => self.search_regex(query),
             SearchMode::Preset(preset) => Ok(self.search_preset(preset, query)),
+        };
+        if !self.in_scrollback_mode() {
+            self.scrollback.clear_cache();
         }
+        res
     }
 
-    fn search_plain(&self, query: &str) -> Vec<SearchHit> {
-        if query.is_empty() {
+    /// Case-insensitive plain-text search over the currently visible screen rows only.
+    /// Returns `(row, start_col, end_col, preview, matched_text)` in top-to-bottom order
+    /// (at most one hit per row, capped at `max_hits`).
+    /// When `display_offset == 0`, reads only `self.term.grid()` with zero scrollback decompression.
+    pub fn search_visible_screen(
+        &mut self,
+        query: &str,
+        max_hits: usize,
+    ) -> Vec<(u16, u16, u16, String, String)> {
+        if query.is_empty() || max_hits == 0 {
             return Vec::new();
         }
         let needle = query.to_lowercase();
-        let grid = self.term.grid();
-        let topmost = grid.topmost_line().0;
-        let bottommost = grid.bottommost_line().0;
-        let num_cols = grid.columns();
+        let in_vi = self.in_scrollback_mode() || self.pending_recompact;
+        let num_cols = self.term.grid().columns();
+        let screen_lines = self.term.grid().screen_lines() as i32;
+        let start_l = -(self.display_offset() as i32);
+        let end_l = start_l + screen_lines;
         let mut hits = Vec::new();
+        let mut line_chars: Vec<(char, u16, bool)> = Vec::with_capacity(num_cols);
 
-        // Scan newest-to-oldest so capping at MAX_SEARCH_HITS preserves the most recent matches,
-        // then reverse to return matches in chronological (oldest -> newest) order.
-        'lines: for l in (topmost..=bottommost).rev() {
-            let row = &grid[Line(l)];
-            let mut line_chars: Vec<(char, u16, bool)> = Vec::with_capacity(num_cols);
+        for (row_idx, l) in (start_l..end_l).enumerate() {
+            Self::read_row_chars(
+                &self.term,
+                &mut self.scrollback,
+                in_vi,
+                l,
+                num_cols,
+                &mut line_chars,
+            );
+            while line_chars.last().is_some_and(|(ch, _, _)| ch.is_whitespace()) {
+                line_chars.pop();
+            }
+            if line_chars.is_empty() {
+                continue;
+            }
+
+            let trimmed: String = line_chars.iter().map(|(ch, _, _)| *ch).collect();
+            let mut lower = String::with_capacity(trimmed.len());
+            let mut char_cols: Vec<(usize, u16, bool, usize)> = Vec::with_capacity(line_chars.len());
+            let mut orig_byte_offsets: Vec<usize> = Vec::with_capacity(line_chars.len() + 1);
+            let mut cur_orig = 0usize;
+            for (idx, &(ch, col, is_wide)) in line_chars.iter().enumerate() {
+                orig_byte_offsets.push(cur_orig);
+                cur_orig += ch.len_utf8();
+                for lc in ch.to_lowercase() {
+                    let byte_idx = lower.len();
+                    lower.push(lc);
+                    char_cols.push((byte_idx, col, is_wide, idx));
+                }
+            }
+            orig_byte_offsets.push(cur_orig);
+
+            if let Some(byte_pos) = lower.find(&needle) {
+                let end_byte = byte_pos + needle.len();
+                let start_idx = char_cols
+                    .binary_search_by_key(&byte_pos, |&(b, _, _, _)| b)
+                    .unwrap_or_else(|i| i.saturating_sub(1));
+                let end_idx = char_cols
+                    .partition_point(|&(b, _, _, _)| b < end_byte)
+                    .saturating_sub(1);
+
+                let (start_col, orig_start_ci) = char_cols
+                    .get(start_idx)
+                    .map(|&(_, c, _, ci)| (c, ci))
+                    .unwrap_or((0, 0));
+                let (end_col, orig_end_ci) = char_cols
+                    .get(end_idx)
+                    .map(|&(_, c, wide, ci)| (c.saturating_add(if wide { 2 } else { 1 }), ci))
+                    .unwrap_or_else(|| (start_col.saturating_add(1), orig_start_ci));
+
+                let orig_b0 = orig_byte_offsets.get(orig_start_ci).copied().unwrap_or(0);
+                let orig_b1 = orig_byte_offsets
+                    .get(orig_end_ci + 1)
+                    .copied()
+                    .unwrap_or(trimmed.len());
+                let matched_text = trimmed.get(orig_b0..orig_b1).unwrap_or("").to_string();
+
+                let preview = window_preview_around_match(&trimmed, orig_start_ci, MAX_PREVIEW_CHARS);
+                hits.push((row_idx as u16, start_col, end_col, preview, matched_text));
+                if hits.len() >= max_hits {
+                    break;
+                }
+            }
+        }
+
+        if !self.in_scrollback_mode() && start_l < 0 {
+            self.scrollback.clear_cache();
+        }
+        hits
+    }
+
+    fn read_row_chars(
+        term: &Term<TermulEventListener>,
+        scrollback: &mut CompactScrollback,
+        in_vi: bool,
+        line_idx: i32,
+        num_cols: usize,
+        out: &mut Vec<(char, u16, bool)>,
+    ) {
+        out.clear();
+        if line_idx < 0 && !in_vi {
+            if let Some(line) = scrollback.get_line_from_end((-line_idx) as usize) {
+                for (c, ch, attr) in line.iter_cells() {
+                    if c >= num_cols {
+                        break;
+                    }
+                    if attr.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                        continue;
+                    }
+                    out.push((ch, c as u16, attr.flags.contains(Flags::WIDE_CHAR)));
+                }
+            }
+        } else {
+            let row = &term.grid()[Line(line_idx)];
             for c in 0..num_cols {
                 let cell = &row[Column(c)];
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                     continue;
                 }
-                line_chars.push((cell.c, c as u16, cell.flags.contains(Flags::WIDE_CHAR)));
+                out.push((cell.c, c as u16, cell.flags.contains(Flags::WIDE_CHAR)));
             }
+        }
+    }
+
+    fn search_plain(&mut self, query: &str) -> Vec<SearchHit> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let needle = query.to_lowercase();
+        let in_vi = self.in_scrollback_mode() || self.pending_recompact;
+        let num_cols = self.term.grid().columns();
+        let topmost = if in_vi {
+            self.term.grid().topmost_line().0
+        } else {
+            -(self.scrollback.len() as i32)
+        };
+        let bottommost = self.term.grid().bottommost_line().0;
+        let mut hits = Vec::new();
+        let mut line_chars: Vec<(char, u16, bool)> = Vec::with_capacity(num_cols);
+
+        // Scan newest-to-oldest so capping at MAX_SEARCH_HITS preserves the most recent matches,
+        // then reverse to return matches in chronological (oldest -> newest) order.
+        'lines: for l in (topmost..=bottommost).rev() {
+            Self::read_row_chars(
+                &self.term,
+                &mut self.scrollback,
+                in_vi,
+                l,
+                num_cols,
+                &mut line_chars,
+            );
 
             // Trim trailing spaces while preserving original column indices.
             while line_chars.last().is_some_and(|(ch, _, _)| ch.is_whitespace()) {
@@ -1204,7 +2096,7 @@ impl VtSplit {
         hits
     }
 
-    fn search_regex(&self, query: &str) -> Result<Vec<SearchHit>, String> {
+    fn search_regex(&mut self, query: &str) -> Result<Vec<SearchHit>, String> {
         if query.is_empty() {
             return Ok(Vec::new());
         }
@@ -1213,47 +2105,42 @@ impl VtSplit {
         Ok(self.search_with_regex(&re, None, false))
     }
 
-    fn search_preset(&self, preset: SearchPreset, query: &str) -> Vec<SearchHit> {
-        let pattern = match preset {
-            SearchPreset::Url => r#"https?://[^\s<>"'\]\)\}]+|www\.[^\s<>"'\]\)\}]+"#,
-            SearchPreset::FilePath => {
-                r#"(?:~|\.\.?|/)?(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+(?::\d+(?::\d+)?)?"#
-            }
-            SearchPreset::GitHash => r"\b[0-9a-f]{7,40}\b",
-            SearchPreset::IpAddress => r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b",
-            SearchPreset::Digit => r"\b\d{4,}\b",
-        };
-        let re = compile_regex(pattern, false).expect("built-in search preset regex must compile");
+    fn search_preset(&mut self, preset: SearchPreset, query: &str) -> Vec<SearchHit> {
+        let re = preset_regex(preset);
         let filter_lower = (!query.trim().is_empty()).then(|| query.trim().to_lowercase());
         self.search_with_regex(
-            &re,
+            re,
             filter_lower.as_deref(),
             matches!(preset, SearchPreset::Url),
         )
     }
 
     fn search_with_regex(
-        &self,
+        &mut self,
         re: &Regex,
         filter_lower: Option<&str>,
         trim_url_punct: bool,
     ) -> Vec<SearchHit> {
-        let grid = self.term.grid();
-        let topmost = grid.topmost_line().0;
-        let bottommost = grid.bottommost_line().0;
-        let num_cols = grid.columns();
+        let in_vi = self.in_scrollback_mode() || self.pending_recompact;
+        let num_cols = self.term.grid().columns();
+        let topmost = if in_vi {
+            self.term.grid().topmost_line().0
+        } else {
+            -(self.scrollback.len() as i32)
+        };
+        let bottommost = self.term.grid().bottommost_line().0;
         let mut hits = Vec::new();
+        let mut line_chars: Vec<(char, u16, bool)> = Vec::with_capacity(num_cols);
 
         'lines: for l in (topmost..=bottommost).rev() {
-            let row = &grid[Line(l)];
-            let mut line_chars: Vec<(char, u16, bool)> = Vec::with_capacity(num_cols);
-            for c in 0..num_cols {
-                let cell = &row[Column(c)];
-                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                    continue;
-                }
-                line_chars.push((cell.c, c as u16, cell.flags.contains(Flags::WIDE_CHAR)));
-            }
+            Self::read_row_chars(
+                &self.term,
+                &mut self.scrollback,
+                in_vi,
+                l,
+                num_cols,
+                &mut line_chars,
+            );
             while line_chars.last().is_some_and(|(ch, _, _)| ch.is_whitespace()) {
                 line_chars.pop();
             }
@@ -1327,51 +2214,63 @@ impl VtSplit {
 
     /// Extracts file paths and URLs from the most recent `max_lines` logical lines (newest-first,
     /// joining soft-wrapped grid rows) for the interactive `PathPicker` overlay.
-    pub fn extract_pane_items(&self, cwd: &Path, max_lines: usize) -> Vec<ExtractedItem> {
+    pub fn extract_pane_items(&mut self, cwd: &Path, max_lines: usize) -> Vec<ExtractedItem> {
         const MAX_EXTRACTED_ITEMS: usize = 200;
 
-        let url_re = compile_regex(
-            r#"https?://[^\s<>"'\]\)\}]+|www\.[^\s<>"'\]\)\}]+"#,
-            false,
-        )
-        .expect("url regex");
-        let path_re = compile_regex(
-            r#"(?:~|\.\.?|/)?(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+(?::\d+(?::\d+)?)?"#,
-            false,
-        )
-        .expect("path regex");
-        let bare_file_re = compile_regex(
-            r#"\b[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,10}(?::\d+(?::\d+)?)?\b"#,
-            false,
-        )
-        .expect("bare file regex");
+        let url_re = preset_regex(SearchPreset::Url);
+        let path_re = preset_regex(SearchPreset::FilePath);
+        let bare_file_re = bare_file_regex();
 
-        let grid = self.term.grid();
-        let topmost = grid.topmost_line().0;
-        let bottommost = grid.bottommost_line().0;
-        let num_cols = grid.columns();
+        let in_vi = self.in_scrollback_mode() || self.pending_recompact;
+        let num_cols = self.term.grid().columns();
         if num_cols == 0 {
             return Vec::new();
         }
+        let topmost = if in_vi {
+            self.term.grid().topmost_line().0
+        } else {
+            -(self.scrollback.len() as i32)
+        };
+        let bottommost = self.term.grid().bottommost_line().0;
 
         let start_row = topmost.max(bottommost.saturating_sub(max_lines.min(i32::MAX as usize) as i32));
         let mut logical_lines: Vec<String> = Vec::new();
         let mut current = String::new();
+        let mut row_text = String::with_capacity(num_cols);
         let mut continuing_wrap = false;
 
         for l in start_row..=bottommost {
-            let row = &grid[Line(l)];
-            let last_cell_wrapped = row[Column(num_cols - 1)]
-                .flags
-                .contains(Flags::WRAPLINE);
-            let mut row_text = String::with_capacity(num_cols);
-            for c in 0..num_cols {
-                let cell = &row[Column(c)];
-                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                    continue;
+            row_text.clear();
+            let last_cell_wrapped = if l < 0 && !in_vi {
+                if let Some(line) = self.scrollback.get_line_from_end((-l) as usize) {
+                    let wrapped = line.is_wrapped();
+                    for (c, ch, attr) in line.iter_cells() {
+                        if c >= num_cols {
+                            break;
+                        }
+                        if attr.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                            continue;
+                        }
+                        row_text.push(ch);
+                    }
+                    wrapped
+                } else {
+                    false
                 }
-                row_text.push(cell.c);
-            }
+            } else {
+                let row = &self.term.grid()[Line(l)];
+                let wrapped = row[Column(num_cols - 1)]
+                    .flags
+                    .contains(Flags::WRAPLINE);
+                for c in 0..num_cols {
+                    let cell = &row[Column(c)];
+                    if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                        continue;
+                    }
+                    row_text.push(cell.c);
+                }
+                wrapped
+            };
             if last_cell_wrapped {
                 if !continuing_wrap {
                     current.clear();
@@ -1395,6 +2294,9 @@ impl VtSplit {
         }
         if continuing_wrap && !current.trim().is_empty() {
             logical_lines.push(current);
+        }
+        if !in_vi {
+            self.scrollback.clear_cache();
         }
 
         let mut seen: HashSet<(bool, String)> = HashSet::new();
@@ -1475,6 +2377,48 @@ impl VtSplit {
 
         out
     }
+}
+
+fn preset_regex(preset: SearchPreset) -> &'static Regex {
+    static URL_RE: OnceLock<Regex> = OnceLock::new();
+    static PATH_RE: OnceLock<Regex> = OnceLock::new();
+    static HASH_RE: OnceLock<Regex> = OnceLock::new();
+    static IP_RE: OnceLock<Regex> = OnceLock::new();
+    static DIGIT_RE: OnceLock<Regex> = OnceLock::new();
+
+    match preset {
+        SearchPreset::Url => URL_RE.get_or_init(|| {
+            compile_regex(r#"https?://[^\s<>"'\]\)\}]+|www\.[^\s<>"'\]\)\}]+"#, false)
+                .expect("url regex")
+        }),
+        SearchPreset::FilePath => PATH_RE.get_or_init(|| {
+            compile_regex(
+                r#"(?:~|\.\.?|/)?(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+(?::\d+(?::\d+)?)?"#,
+                false,
+            )
+            .expect("path regex")
+        }),
+        SearchPreset::GitHash => HASH_RE.get_or_init(|| {
+            compile_regex(r"\b[0-9a-f]{7,40}\b", false).expect("git hash regex")
+        }),
+        SearchPreset::IpAddress => IP_RE.get_or_init(|| {
+            compile_regex(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b", false).expect("ip regex")
+        }),
+        SearchPreset::Digit => {
+            DIGIT_RE.get_or_init(|| compile_regex(r"\b\d{4,}\b", false).expect("digit regex"))
+        }
+    }
+}
+
+fn bare_file_regex() -> &'static Regex {
+    static BARE_FILE_RE: OnceLock<Regex> = OnceLock::new();
+    BARE_FILE_RE.get_or_init(|| {
+        compile_regex(
+            r#"\b[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,10}(?::\d+(?::\d+)?)?\b"#,
+            false,
+        )
+        .expect("bare file regex")
+    })
 }
 
 fn compile_regex(pattern: &str, case_insensitive: bool) -> Result<Regex, String> {
@@ -1558,6 +2502,22 @@ fn truncate_preview(s: &str, max_chars: usize) -> String {
         format!("{truncated}…")
     } else {
         truncated
+    }
+}
+
+fn window_preview_around_match(s: &str, match_char_idx: usize, max_chars: usize) -> String {
+    let total_chars = s.chars().count();
+    if total_chars <= max_chars || match_char_idx <= 36 {
+        return truncate_preview(s, max_chars);
+    }
+    let start_char = match_char_idx.saturating_sub(12);
+    let budget = max_chars.saturating_sub(1);
+    let mut iter = s.chars().skip(start_char);
+    let slice: String = iter.by_ref().take(budget).collect();
+    if iter.next().is_some() {
+        format!("…{slice}…")
+    } else {
+        format!("…{slice}")
     }
 }
 
@@ -2067,5 +3027,246 @@ mod tests {
         }));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn collect_all_lines(vt: &mut VtSplit) -> Vec<String> {
+        let h = vt.history_size();
+        let rows = vt.rows as usize;
+        let cols = vt.cols as usize;
+        let mut out = Vec::with_capacity(h + rows);
+        let in_vi = vt.in_scrollback_mode() || vt.pending_recompact;
+        if in_vi {
+            let grid = vt.term.grid();
+            for l in grid.topmost_line().0..=grid.bottommost_line().0 {
+                let row = &grid[Line(l)];
+                let mut s = String::with_capacity(cols);
+                for c in 0..cols {
+                    s.push(row[Column(c)].c);
+                }
+                out.push(s.trim_end().to_string());
+            }
+        } else {
+            vt.scrollback.for_each_range(0, vt.scrollback.len(), |line| {
+                out.push(line.text.trim_end().to_string());
+            });
+            let grid = vt.term.grid();
+            for r in 0..rows {
+                let row = &grid[Line(r as i32)];
+                let mut s = String::with_capacity(cols);
+                for c in 0..cols {
+                    s.push(row[Column(c)].c);
+                }
+                out.push(s.trim_end().to_string());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn zero_history_live_term_captures_scrollback_colors_and_wrapline() {
+        let mut vt = VtSplit::new(40, 5, 1000);
+        for i in 0..298 {
+            vt.process_bytes(format!("line_{i:03}\r\n").as_bytes());
+        }
+        vt.process_bytes(b"\x1b[31mRED_TAG\x1b[0m\r\n");
+        let long_line = "W".repeat(100);
+        vt.process_bytes(format!("{long_line}\r\n").as_bytes());
+
+        // Live alacritty grid MUST stay at 0 history rows at all times outside vi-mode.
+        assert_eq!(vt.term.grid().history_size(), 0);
+        assert!(vt.history_size() >= 295);
+
+        // Scroll display and verify extract_damage renders straight from CompactScrollback.
+        vt.scroll_display(10);
+        assert_eq!(vt.display_offset(), 10);
+        let dmg = vt.extract_damage(&SplitId::from("s1"), false).unwrap();
+        if let ServerMsg::GridDamage {
+            display_offset,
+            history_size,
+            clear_first,
+            dirty_cells,
+            ..
+        } = dmg
+        {
+            assert_eq!(display_offset, 10);
+            assert_eq!(history_size as usize, vt.history_size());
+            assert!(clear_first);
+            assert!(!dirty_cells.is_empty());
+        } else {
+            panic!("expected GridDamage");
+        }
+        assert_eq!(vt.term.grid().history_size(), 0);
+        assert!(vt.scroll_to_bottom());
+
+        // Snapshot works without touching live grid history.
+        let snap = vt.snapshot_scrollback(1000);
+        assert_eq!(vt.term.grid().history_size(), 0);
+        assert!(snap.lines.len() >= 295);
+
+        // Enter vi-mode hydrates history; exit recompacts back to 0 live history.
+        let before = collect_all_lines(&mut vt);
+        vt.enter_scrollback_mode(false);
+        assert!(vt.in_scrollback_mode());
+        assert_eq!(vt.term.grid().history_size(), vt.history_size());
+        let in_vi_lines = collect_all_lines(&mut vt);
+        assert_eq!(in_vi_lines, before);
+
+        // Verify red foreground color and WRAPLINE survived hydrate into vi-mode.
+        let grid = vt.term.grid();
+        let mut found_red = false;
+        let mut found_wrap = false;
+        for l in grid.topmost_line().0..=grid.bottommost_line().0 {
+            let row = &grid[Line(l)];
+            if row[Column(0)].c == 'R' && row[Column(1)].c == 'E' && row[Column(2)].c == 'D' {
+                assert_eq!(row[Column(0)].fg, Color::Named(NamedColor::Red));
+                found_red = true;
+            }
+            if row[Column(0)].c == 'W' && row[Column(39)].flags.contains(Flags::WRAPLINE) {
+                found_wrap = true;
+            }
+        }
+        assert!(found_red, "expected RED_TAG color to survive CompactScrollback -> vi-mode");
+        assert!(found_wrap, "expected WRAPLINE flag to survive CompactScrollback -> vi-mode");
+
+        vt.exit_scrollback_mode();
+        assert!(!vt.in_scrollback_mode());
+        assert_eq!(vt.term.grid().history_size(), 0);
+        assert_eq!(collect_all_lines(&mut vt), before);
+    }
+
+    #[test]
+    fn scroll_capture_respects_regions_delete_lines_and_clear_modes() {
+        let mut vt = VtSplit::new(40, 5, 500);
+        for i in 0..5 {
+            vt.process_bytes(format!("r{i}\r\n").as_bytes());
+        }
+        let h_before = vt.history_size();
+
+        // Scrolling inside a sub-region that does NOT start at line 1 must not pollute history.
+        vt.process_bytes(b"\x1b[2;5r\x1b[5;1Hsub1\r\nsub2\r\nsub3\r\n");
+        assert_eq!(vt.history_size(), h_before);
+        // Reset scrolling region to full screen.
+        vt.process_bytes(b"\x1b[r");
+
+        // Deleting a line at row 1 (Line(0)) pushes it into scrollback.
+        vt.process_bytes(b"\x1b[1;1HTOP_DEL\x1b[1M");
+        assert!(vt.history_size() == h_before + 1);
+        assert_eq!(vt.search_scrollback("TOP_DEL").len(), 1);
+
+        // ClearMode::All (ED 2) pushes non-empty screen lines into scrollback.
+        vt.process_bytes(b"\x1b[1;1HSAVED_BY_ED2\x1b[2J");
+        assert_eq!(vt.search_scrollback("SAVED_BY_ED2").len(), 1);
+        assert_eq!(vt.term.grid().history_size(), 0);
+
+        // ClearMode::Saved (ED 3) clears scrollback history.
+        vt.process_bytes(b"\x1b[3J");
+        assert_eq!(vt.history_size(), 0);
+        assert!(vt.search_scrollback("SAVED_BY_ED2").is_empty());
+    }
+
+    #[test]
+    fn resize_rows_and_cols_preserve_scrollback_with_zero_live_history() {
+        let mut vt = VtSplit::new(40, 5, 500);
+        for i in 0..20 {
+            vt.process_bytes(format!("line_{i:02}\r\n").as_bytes());
+        }
+        let before_count = vt.history_size();
+        assert!(before_count >= 15);
+
+        // Grow rows pulls history onto screen.
+        vt.resize(40, 10);
+        assert_eq!(vt.history_size(), before_count.saturating_sub(5));
+        assert_eq!(vt.term.grid().history_size(), 0);
+        assert_eq!(vt.search_scrollback("line_00").len(), 1);
+
+        // Shrink rows pushes overflow back into scrollback.
+        vt.resize(40, 5);
+        assert_eq!(vt.term.grid().history_size(), 0);
+        assert_eq!(vt.search_scrollback("line_00").len(), 1);
+
+        // Add a long wrapped line and resize cols narrow then wide.
+        let long_line = "Z".repeat(60);
+        vt.process_bytes(format!("{long_line}\r\n").as_bytes());
+        vt.resize(20, 5);
+        assert_eq!(vt.term.grid().history_size(), 0);
+        vt.resize(80, 5);
+        assert_eq!(vt.term.grid().history_size(), 0);
+        assert_eq!(vt.search_scrollback(&long_line).len(), 1);
+    }
+
+    #[test]
+    fn alt_screen_does_not_pollute_scrollback_and_search_keeps_zero_live_history() {
+        let mut vt = VtSplit::new(40, 5, 500);
+        for i in 0..150 {
+            vt.process_bytes(format!("prim_{i:03}\r\n").as_bytes());
+        }
+        let h_prim = vt.history_size();
+        assert!(h_prim >= 145);
+
+        vt.process_bytes(b"\x1b[?1049h");
+        for i in 0..30 {
+            vt.process_bytes(format!("alt_{i:03}\r\n").as_bytes());
+        }
+        assert_eq!(vt.history_size(), 0);
+        vt.process_bytes(b"\x1b[?1049l");
+
+        assert_eq!(vt.history_size(), h_prim);
+        assert_eq!(vt.term.grid().history_size(), 0);
+        assert!(vt.search_scrollback("alt_005").is_empty());
+        assert_eq!(vt.search_scrollback("prim_010").len(), 1);
+        assert_eq!(vt.term.grid().history_size(), 0);
+    }
+
+    #[test]
+    fn search_visible_screen_is_viewport_only_and_windows_far_right_matches() {
+        let mut vt = VtSplit::new(320, 6, 500);
+        // Push scrolled-off line containing needle
+        for i in 0..20 {
+            vt.process_bytes(format!("OLD_NEEDLE_{i:02}\r\n").as_bytes());
+        }
+        vt.process_bytes(b"\x1b[2J\x1b[H");
+        vt.process_bytes(b"first row hello world\r\n");
+        let padding = "x".repeat(260);
+        vt.process_bytes(format!("{padding}FAR_NEEDLE_OK\r\n").as_bytes());
+        vt.process_bytes(b"third row Needle case\r\n");
+
+        // At display_offset == 0, history must NOT be searched or cached
+        assert_eq!(vt.term.grid().history_size(), 0);
+        let hits = vt.search_visible_screen("needle", 10);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0, 1);
+        assert_eq!(hits[0].4, "FAR_NEEDLE_OK"[4..10]);
+        assert!(hits[0].3.starts_with('…'));
+        assert!(hits[0].3.contains("FAR_NEEDLE_OK"));
+        assert_eq!(hits[1].0, 2);
+        assert_eq!(hits[1].4, "Needle");
+    }
+
+    #[test]
+    fn scroll_viewport_lines_clamps_vi_cursor_into_visible_viewport() {
+        let mut vt = VtSplit::new(40, 5, 500);
+        for i in 0..40 {
+            vt.process_bytes(format!("line_{i:03}\r\n").as_bytes());
+        }
+        vt.apply_scrollback_action(ScrollbackAction::Enter {
+            scroll_page_up: false,
+        });
+        // Start at bottom, scroll up 20 lines -> cursor must stay inside viewport
+        vt.apply_scrollback_action(ScrollbackAction::ScrollViewportLines(20));
+        let disp = vt.term.grid().display_offset() as i32;
+        let vp_top = -disp;
+        let vp_bot = vp_top + vt.term.bottommost_line().0;
+        let cur = vt.term.vi_mode_cursor.point.line.0;
+        assert!(
+            cur >= vp_top && cur <= vp_bot,
+            "cursor {cur} outside viewport [{vp_top}, {vp_bot}]"
+        );
+        // Scroll back down to bottom -> cursor must stay inside bottom viewport
+        vt.apply_scrollback_action(ScrollbackAction::ScrollViewportLines(-20));
+        let disp2 = vt.term.grid().display_offset() as i32;
+        let vp_top2 = -disp2;
+        let vp_bot2 = vp_top2 + vt.term.bottommost_line().0;
+        let cur2 = vt.term.vi_mode_cursor.point.line.0;
+        assert!(cur2 >= vp_top2 && cur2 <= vp_bot2);
     }
 }

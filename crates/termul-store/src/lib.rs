@@ -140,6 +140,8 @@ impl Store {
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
             PRAGMA synchronous = NORMAL;
+            PRAGMA cache_size = -256;
+            PRAGMA wal_autocheckpoint = 100;
             "#,
         )?;
 

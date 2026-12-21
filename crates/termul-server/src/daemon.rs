@@ -14,12 +14,12 @@ use termul_core::{
     config_path, db_path, now_unix_secs, pid_path_for_socket, socket_path,
     socket_path_within_limit, Config,
 };
-use termul_proto::framing::{read_frame, write_frame};
+use termul_proto::framing::{read_frame_buf, write_frame_buf};
 use termul_proto::{ClientMsg, ServerMsg};
 use termul_store::Store;
 use tokio::net::UnixListener;
 use tokio::signal::unix::{signal, SignalKind};
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, Notify};
 use tracing::{debug, info, warn};
 
 fn lock_path_for_socket(sock: &Path) -> PathBuf {
@@ -125,102 +125,6 @@ pub async fn run_daemon() -> Result<()> {
     // Debounced config hot-reload watcher (watches parent dir + symlink target if applicable).
     let _watcher = start_config_watcher(&cfg_path, event_tx.clone());
 
-    // Background timers
-    let damage_tx = event_tx.clone();
-    tokio::spawn(async move {
-        let mut iv = tokio::time::interval(Duration::from_millis(8));
-        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            iv.tick().await;
-            if damage_tx.send(DaemonEvent::DamageTick).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let focused_tx = event_tx.clone();
-    tokio::spawn(async move {
-        let period = Duration::from_millis(500);
-        let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            iv.tick().await;
-            if focused_tx.send(DaemonEvent::InspectFocusedTick).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let bg_tx = event_tx.clone();
-    tokio::spawn(async move {
-        let period = Duration::from_secs(5);
-        let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            iv.tick().await;
-            if bg_tx.send(DaemonEvent::InspectBackgroundTick).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // Dynamic auto-archive timer: skips t=0 immediate tick and re-syncs on config hot-reload.
-    let initial_archive_dur =
-        Duration::from_secs(state.config.archive.idle_timeout_secs().clamp(1, 60));
-    let (archive_dur_tx, mut archive_dur_rx) = watch::channel(initial_archive_dur);
-    let archive_tx = event_tx.clone();
-    tokio::spawn(async move {
-        let mut period = *archive_dur_rx.borrow();
-        let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = iv.tick() => {
-                    if archive_tx.send(DaemonEvent::AutoArchiveTick).await.is_err() {
-                        break;
-                    }
-                }
-                changed = archive_dur_rx.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    let new_period = *archive_dur_rx.borrow();
-                    if new_period != period {
-                        period = new_period;
-                        iv = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-                        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    }
-                }
-            }
-        }
-    });
-
-    let ckpt_tx = event_tx.clone();
-    tokio::spawn(async move {
-        let period = Duration::from_secs(300);
-        let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            iv.tick().await;
-            if ckpt_tx.send(DaemonEvent::CheckpointTick).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let ttl_tx = event_tx.clone();
-    tokio::spawn(async move {
-        let period = Duration::from_secs(3600);
-        let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            iv.tick().await;
-            if ttl_tx.send(DaemonEvent::RetentionSweepTick).await.is_err() {
-                break;
-            }
-        }
-    });
-
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
     // Ignore SIGHUP so closing the launching terminal does not kill the background daemon.
@@ -231,8 +135,116 @@ pub async fn run_daemon() -> Result<()> {
 
     info!(socket = %sock.display(), db = %db.display(), "termul daemon listening");
 
+    let start = tokio::time::Instant::now();
+    let mut flush_at: Option<tokio::time::Instant> = None;
+    let mut last_flush = start;
+    let mut next_focus_inspect: Option<tokio::time::Instant> = None;
+    let mut next_bg_inspect: Option<tokio::time::Instant> =
+        (!state.live_splits.is_empty()).then_some(start + Duration::from_secs(5));
+    let mut archive_period =
+        Duration::from_secs(state.config.archive.idle_timeout_secs().clamp(1, 60));
+    let mut next_archive = start + archive_period;
+    let mut next_checkpoint = start + Duration::from_secs(300);
+    let mut next_retention = start + Duration::from_secs(3600);
+
     loop {
+        let sync_inspect_timers = |state: &ServerState,
+                                   focus_t: &mut Option<tokio::time::Instant>,
+                                   bg_t: &mut Option<tokio::time::Instant>| {
+            if state.clients.is_empty() {
+                *focus_t = None;
+            } else if focus_t.is_none() {
+                *focus_t = Some(tokio::time::Instant::now() + Duration::from_millis(500));
+            }
+            if state.live_splits.is_empty() {
+                *bg_t = None;
+            } else if bg_t.is_none() {
+                *bg_t = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+            }
+        };
+
         tokio::select! {
+            _ = async {
+                match flush_at {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                flush_at = None;
+                state.flush_dirty_grids().await;
+                last_flush = tokio::time::Instant::now();
+                if state.has_pending_client_sync() {
+                    flush_at = Some(last_flush + Duration::from_millis(8));
+                }
+            }
+            _ = async {
+                match next_focus_inspect {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let targets = state.focused_split_inspect_targets();
+                spawn_inspection_batch(
+                    targets,
+                    event_tx.clone(),
+                    Arc::clone(&focused_inspect_in_flight),
+                );
+                let period = if state.has_recent_activity(Duration::from_secs(5)) {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_millis(2000)
+                };
+                next_focus_inspect = (!state.clients.is_empty())
+                    .then_some(tokio::time::Instant::now() + period);
+            }
+            _ = async {
+                match next_bg_inspect {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let targets = state.background_split_inspect_targets();
+                spawn_inspection_batch(
+                    targets,
+                    event_tx.clone(),
+                    Arc::clone(&bg_inspect_in_flight),
+                );
+                next_bg_inspect = (!state.live_splits.is_empty())
+                    .then_some(tokio::time::Instant::now() + Duration::from_secs(5));
+            }
+            _ = tokio::time::sleep_until(next_archive) => {
+                let changed = state.run_auto_archive_sweep(now_unix_secs());
+                if !changed.is_empty() {
+                    for wid in &changed {
+                        state.activate_and_hydrate_window_tab(wid);
+                    }
+                    state.broadcast_all_windows().await;
+                    if flush_at.is_none() {
+                        flush_at = Some(
+                            tokio::time::Instant::now()
+                                .max(last_flush + Duration::from_millis(8)),
+                        );
+                    }
+                }
+                next_archive = tokio::time::Instant::now() + archive_period;
+                sync_inspect_timers(&state, &mut next_focus_inspect, &mut next_bg_inspect);
+            }
+            _ = tokio::time::sleep_until(next_checkpoint) => {
+                state.checkpoint_all_scrollbacks();
+                next_checkpoint = tokio::time::Instant::now() + Duration::from_secs(300);
+            }
+            _ = tokio::time::sleep_until(next_retention) => {
+                if state.run_retention_sweep() > 0 {
+                    state.broadcast_all_windows().await;
+                    if flush_at.is_none() {
+                        flush_at = Some(
+                            tokio::time::Instant::now()
+                                .max(last_flush + Duration::from_millis(8)),
+                        );
+                    }
+                }
+                next_retention = tokio::time::Instant::now() + Duration::from_secs(3600);
+            }
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
@@ -254,8 +266,9 @@ pub async fn run_daemon() -> Result<()> {
 
                         let (mut reader, mut writer) = stream.into_split();
                         tokio::spawn(async move {
+                            let mut wbuf = Vec::new();
                             while let Some(msg) = rx.recv().await {
-                                if write_frame(&mut writer, &msg).await.is_err() {
+                                if write_frame_buf(&mut writer, &msg, &mut wbuf).await.is_err() {
                                     break;
                                 }
                             }
@@ -263,7 +276,9 @@ pub async fn run_daemon() -> Result<()> {
 
                         let ev_tx = event_tx.clone();
                         tokio::spawn(async move {
-                            while let Ok(Some(msg)) = read_frame::<_, ClientMsg>(&mut reader).await
+                            let mut rbuf = Vec::new();
+                            while let Ok(Some(msg)) =
+                                read_frame_buf::<_, ClientMsg>(&mut reader, &mut rbuf).await
                             {
                                 if ev_tx
                                     .send(DaemonEvent::ClientMsg { client_id, msg })
@@ -275,6 +290,7 @@ pub async fn run_daemon() -> Result<()> {
                             }
                             let _ = ev_tx.send(DaemonEvent::ClientDisconnected { client_id }).await;
                         });
+                        sync_inspect_timers(&state, &mut next_focus_inspect, &mut next_bg_inspect);
                     }
                     Err(err) => {
                         warn!("accept error: {err}");
@@ -284,22 +300,26 @@ pub async fn run_daemon() -> Result<()> {
                 }
             }
             Some(ev) = event_rx.recv() => {
+                let mut should_flush = false;
                 match ev {
                     DaemonEvent::ClientMsg { client_id, msg } => {
                         state.handle_client_msg(client_id, msg).await;
                         if let Some(secs) = state.pending_archive_secs.take() {
-                            let _ = archive_dur_tx.send(Duration::from_secs(secs));
+                            archive_period = Duration::from_secs(secs);
+                            next_archive = tokio::time::Instant::now() + archive_period;
                         }
                         if state.shutdown_requested {
                             info!("shutdown requested; checkpointing state");
                             break;
                         }
+                        should_flush = true;
                     }
                     DaemonEvent::ClientDisconnected { client_id } => {
                         state.handle_client_disconnected(client_id);
                     }
                     DaemonEvent::PtyOutput { split_id, pty_id, bytes } => {
                         state.handle_pty_output(&split_id, pty_id, &bytes);
+                        should_flush = true;
                     }
                     DaemonEvent::PtyExited { split_id, pty_id } => {
                         state.handle_pty_exited(&split_id, pty_id).await;
@@ -307,57 +327,33 @@ pub async fn run_daemon() -> Result<()> {
                             info!("last window closed; shutting down daemon");
                             break;
                         }
+                        should_flush = true;
                     }
                     DaemonEvent::InspectionResult { split_id, pty_id, inspection } => {
-                        state.apply_inspection_result(&split_id, pty_id, inspection).await;
-                    }
-                    DaemonEvent::DamageTick => {
-                        state.flush_dirty_grids().await;
-                    }
-                    DaemonEvent::InspectFocusedTick => {
-                        let targets = state.focused_split_inspect_targets();
-                        spawn_inspection_batch(
-                            targets,
-                            event_tx.clone(),
-                            Arc::clone(&focused_inspect_in_flight),
-                        );
-                    }
-                    DaemonEvent::InspectBackgroundTick => {
-                        let targets = state.background_split_inspect_targets();
-                        spawn_inspection_batch(
-                            targets,
-                            event_tx.clone(),
-                            Arc::clone(&bg_inspect_in_flight),
-                        );
-                    }
-                    DaemonEvent::AutoArchiveTick => {
-                        let changed = state.run_auto_archive_sweep(now_unix_secs());
-                        if !changed.is_empty() {
-                            for wid in &changed {
-                                state.activate_and_hydrate_window_tab(wid);
-                            }
-                            state.broadcast_all_windows().await;
-                        }
-                    }
-                    DaemonEvent::CheckpointTick => {
-                        state.checkpoint_all_scrollbacks();
-                    }
-                    DaemonEvent::RetentionSweepTick => {
-                        if state.run_retention_sweep() > 0 {
-                            state.broadcast_all_windows().await;
-                        }
+                        should_flush = state
+                            .apply_inspection_result(&split_id, pty_id, inspection)
+                            .await;
                     }
                     DaemonEvent::ConfigReloaded => {
                         debug!("reloading config after file change");
                         let _ = state.reload_config().await;
                         if let Some(secs) = state.pending_archive_secs.take() {
-                            let _ = archive_dur_tx.send(Duration::from_secs(secs));
+                            archive_period = Duration::from_secs(secs);
+                            next_archive = tokio::time::Instant::now() + archive_period;
                         }
+                        should_flush = true;
                     }
                     DaemonEvent::ShutdownRequested => {
                         info!("shutdown requested; checkpointing state");
                         break;
                     }
+                }
+                sync_inspect_timers(&state, &mut next_focus_inspect, &mut next_bg_inspect);
+                if should_flush && flush_at.is_none() {
+                    flush_at = Some(
+                        tokio::time::Instant::now()
+                            .max(last_flush + Duration::from_millis(8)),
+                    );
                 }
             }
             _ = sighup.recv() => {

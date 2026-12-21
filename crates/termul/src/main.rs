@@ -257,6 +257,9 @@ enum PaneCmd {
     },
     /// Break the focused pane out into a new tab
     Break,
+    /// Toggle synchronized typing across all panes in the active tab
+    #[command(alias = "sync-typing")]
+    Sync,
 }
 
 #[derive(Debug, Args)]
@@ -282,10 +285,33 @@ enum FavoriteCmd {
     Delete { name: String },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    // Pure-sync commands exit immediately without constructing a Tokio runtime.
+    match cli.command {
+        Some(Commands::SetupKeys { terminal, apply }) => return run_setup_keys(terminal, apply),
+        Some(Commands::Keys) => {
+            let cfg = Config::load_from_path(&config_path());
+            print!("{}", format_key_bindings_plain(&cfg));
+            return Ok(());
+        }
+        Some(Commands::Man) => {
+            print!("{}", manpage::render_man_page());
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(2)
+        .thread_keep_alive(std::time::Duration::from_secs(10))
+        .build()?;
+    rt.block_on(async_main(cli))
+}
+
+async fn async_main(cli: Cli) -> Result<()> {
     if matches!(cli.command, Some(Commands::Daemon)) {
         tracing_subscriber::fmt()
             .with_env_filter(
@@ -360,7 +386,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Some(Commands::SetupKeys { terminal, apply }) => run_setup_keys(terminal, apply),
+        Some(Commands::SetupKeys { .. } | Commands::Keys | Commands::Man) => unreachable!(),
         Some(Commands::Tab(TabArgs { cmd })) => match cmd {
             TabCmd::New { title, cmd } => {
                 send_action(CommandAction::NewTab { title, cmd }).await
@@ -500,6 +526,7 @@ async fn main() -> Result<()> {
                 send_action(CommandAction::SendPane { target_tab, axis }).await
             }
             PaneCmd::Break => send_action(CommandAction::BreakPane).await,
+            PaneCmd::Sync => send_action(CommandAction::ToggleSyncTyping).await,
         },
         Some(Commands::Archive) => send_action(CommandAction::ArchiveTab(None)).await,
         Some(Commands::Favorite(FavoriteArgs { cmd })) => match cmd {
@@ -542,15 +569,6 @@ async fn main() -> Result<()> {
         }
         Some(Commands::StatusBar { position }) => {
             send_action(CommandAction::SetTabBarPosition(position.into())).await
-        }
-        Some(Commands::Keys) => {
-            let cfg = Config::load_from_path(&config_path());
-            print!("{}", format_key_bindings_plain(&cfg));
-            Ok(())
-        }
-        Some(Commands::Man) => {
-            print!("{}", manpage::render_man_page());
-            Ok(())
         }
     }
 }

@@ -1,6 +1,6 @@
 use crate::inspector::{InspectTarget, ProcessInspection};
-use crate::pty::{spawn_pty, PtyHandle};
-use crate::vt::VtSplit;
+use crate::pty::{spawn_pty_for_daemon, PtyHandle};
+use crate::vt::{maybe_malloc_trim, VtSplit};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use termul_core::{
     SplitNode, Tab, TabId, TabLifecycle, Window, WindowId,
 };
 use termul_proto::{
-    ArchivedTabSummary, CommandAction, FavoriteSummary, NoticeLevel, PreviewNode,
+    ArchivedTabSummary, CommandAction, FavoriteSummary, GlobalSearchHit, NoticeLevel, PreviewNode,
     ServerMsg, SplitLayoutInfo, TabSummary, UiSnapshot, WindowSummary, PROTOCOL_VERSION,
 };
 use termul_store::Store;
@@ -41,12 +41,6 @@ pub enum DaemonEvent {
         pty_id: PtyId,
         inspection: ProcessInspection,
     },
-    DamageTick,
-    InspectFocusedTick,
-    InspectBackgroundTick,
-    AutoArchiveTick,
-    CheckpointTick,
-    RetentionSweepTick,
     ConfigReloaded,
     ShutdownRequested,
 }
@@ -58,6 +52,11 @@ pub struct LiveSplit {
     pub dirty: bool,
     pub force_full: bool,
     pub has_fg_process: bool,
+    pub last_output: std::time::Instant,
+    pub last_inspected_fg_pgid: Option<i32>,
+    pub last_inspected_at: Option<std::time::Instant>,
+    pub inspect_dirty: bool,
+    pub checkpoint_dirty: bool,
 }
 
 pub struct ClientSession {
@@ -89,10 +88,13 @@ pub struct ServerState {
     previous_tab: HashMap<WindowId, TabId>,
     previous_split: HashMap<TabId, SplitId>,
     tab_layout_preset: HashMap<TabId, LayoutPreset>,
+    sync_typing_tabs: HashSet<TabId>,
     tab_focus_seq: HashMap<TabId, u64>,
     focus_seq_counter: u64,
     previous_window: HashMap<u64, WindowId>,
     last_window: Option<WindowId>,
+    split_tab: HashMap<SplitId, TabId>,
+    last_activity: std::time::Instant,
     next_pty_id: u64,
     next_client_id: u64,
 }
@@ -131,10 +133,13 @@ impl ServerState {
             previous_tab: HashMap::new(),
             previous_split: HashMap::new(),
             tab_layout_preset: HashMap::new(),
+            sync_typing_tabs: HashSet::new(),
             tab_focus_seq: HashMap::new(),
             focus_seq_counter: 0,
             previous_window: HashMap::new(),
             last_window: None,
+            split_tab: HashMap::new(),
+            last_activity: std::time::Instant::now(),
             next_pty_id: 1,
             next_client_id: 1,
         };
@@ -382,40 +387,19 @@ impl ServerState {
         }
 
         let pty_id = self.alloc_pty_id();
-        match spawn_pty(
+        let now = std::time::Instant::now();
+        match spawn_pty_for_daemon(
             cwd,
             command,
             self.config.default_shell.as_deref(),
             cols,
             rows,
             split_id,
+            pty_id,
+            self.event_tx.clone(),
         ) {
-            Ok((pty, mut rx)) => {
-                let tx = self.event_tx.clone();
-                let sid = split_id.clone();
-                tokio::spawn(async move {
-                    while let Some(bytes) = rx.recv().await {
-                        if tx
-                            .send(DaemonEvent::PtyOutput {
-                                split_id: sid.clone(),
-                                pty_id,
-                                bytes,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    let _ = tx
-                        .send(DaemonEvent::PtyExited {
-                            split_id: sid,
-                            pty_id,
-                        })
-                        .await;
-                });
-
-                if let Some(tab_id) = self.find_tab_by_split(split_id) {
+            Ok(pty) => {
+                if let Some(tab_id) = self.find_tab_by_split_cached(split_id) {
                     if let Some(tab) = self.tabs.get_mut(&tab_id) {
                         if let Some(leaf) = tab.root.leaf_mut(split_id) {
                             leaf.pty_id = Some(pty_id);
@@ -432,6 +416,11 @@ impl ServerState {
                         dirty: true,
                         force_full: true,
                         has_fg_process: false,
+                        last_output: now,
+                        last_inspected_fg_pgid: None,
+                        last_inspected_at: None,
+                        inspect_dirty: true,
+                        checkpoint_dirty: true,
                     },
                 );
             }
@@ -446,6 +435,11 @@ impl ServerState {
                         dirty: true,
                         force_full: true,
                         has_fg_process: false,
+                        last_output: now,
+                        last_inspected_fg_pgid: None,
+                        last_inspected_at: None,
+                        inspect_dirty: false,
+                        checkpoint_dirty: true,
                     },
                 );
             }
@@ -470,10 +464,45 @@ impl ServerState {
     }
 
     fn find_tab_by_split(&self, split_id: &SplitId) -> Option<TabId> {
+        if let Some(tid) = self.split_tab.get(split_id) {
+            if self
+                .tabs
+                .get(tid)
+                .is_some_and(|t| t.root.contains_leaf(split_id))
+            {
+                return Some(tid.clone());
+            }
+        }
         self.tabs
             .values()
             .find(|t| t.root.contains_leaf(split_id))
             .map(|t| t.id.clone())
+    }
+
+    fn find_tab_by_split_cached(&mut self, split_id: &SplitId) -> Option<TabId> {
+        if let Some(tid) = self.split_tab.get(split_id) {
+            if self
+                .tabs
+                .get(tid)
+                .is_some_and(|t| t.root.contains_leaf(split_id))
+            {
+                return Some(tid.clone());
+            }
+            self.split_tab.remove(split_id);
+        }
+        let found = self
+            .tabs
+            .values()
+            .find(|t| t.root.contains_leaf(split_id))
+            .map(|t| t.id.clone());
+        if let Some(ref tid) = found {
+            self.split_tab.insert(split_id.clone(), tid.clone());
+        }
+        found
+    }
+
+    pub fn has_recent_activity(&self, window: std::time::Duration) -> bool {
+        self.last_activity.elapsed() < window
     }
 
     fn resolve_window_id(
@@ -664,6 +693,7 @@ impl ServerState {
         for tid in window_tabs {
             self.tab_window.remove(&tid);
             self.tab_focus_seq.remove(&tid);
+            self.sync_typing_tabs.remove(&tid);
             if let Some(tab) = self.tabs.remove(&tid) {
                 for leaf in tab.root.leaves() {
                     if let Some(ls) = self.live_splits.remove(&leaf.id) {
@@ -756,6 +786,107 @@ impl ServerState {
             self.resize_tab_splits(&active_tab, cols, rows);
             self.mark_tab_full_redraw(&active_tab);
         }
+    }
+
+    fn input_target_splits(&self, split_id: &SplitId) -> (Option<TabId>, Vec<SplitId>) {
+        let tab_id = self.find_tab_by_split(split_id);
+        if let Some(ref tid) = tab_id {
+            if self.sync_typing_tabs.contains(tid) {
+                if let Some(tab) = self.tabs.get(tid) {
+                    let ids: Vec<SplitId> = tab.root.leaves().into_iter().map(|l| l.id.clone()).collect();
+                    if !ids.is_empty() {
+                        return (tab_id, ids);
+                    }
+                }
+            }
+        }
+        (tab_id, vec![split_id.clone()])
+    }
+
+    fn run_global_search(&mut self, client_id: u64, query: &str) -> Vec<GlobalSearchHit> {
+        const MAX_GLOBAL_HITS: usize = 200;
+        const MAX_HITS_PER_SPLIT: usize = 15;
+
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let cur_win_id = self
+            .clients
+            .get(&client_id)
+            .and_then(|c| c.window_id.clone())
+            .filter(|wid| self.windows.contains_key(wid))
+            .unwrap_or_else(|| self.preferred_oneshot_target().0);
+
+        let mut ordered_wins: Vec<WindowId> = Vec::with_capacity(self.window_order.len());
+        ordered_wins.push(cur_win_id.clone());
+        for wid in &self.window_order {
+            if wid != &cur_win_id {
+                ordered_wins.push(wid.clone());
+            }
+        }
+
+        let mut hits = Vec::new();
+        let use_pane_title = self.config.use_pane_title;
+
+        'wins: for wid in ordered_wins {
+            let Some(win) = self.windows.get(&wid) else {
+                continue;
+            };
+            let is_current_window = wid == cur_win_id;
+            let window_name = win.name.clone();
+            let tab_ids: Vec<TabId> = win.tabs.clone();
+            for (t_idx, tid) in tab_ids.into_iter().enumerate() {
+                let Some(tab) = self.tabs.get(&tid) else {
+                    continue;
+                };
+                if tab.is_archived() {
+                    continue;
+                }
+                let leaves = tab.root.leaves();
+                let split_count = leaves.len();
+                let focused_leaf = tab
+                    .root
+                    .leaf(&tab.focused_split)
+                    .or_else(|| leaves.first().copied());
+                let tab_title = focused_leaf
+                    .map(|l| compute_tab_title_with_options(tab, l, use_pane_title))
+                    .unwrap_or_else(|| "tab".to_string());
+                let leaf_ids: Vec<SplitId> = leaves.into_iter().map(|l| l.id.clone()).collect();
+                for (s_idx, sid) in leaf_ids.into_iter().enumerate() {
+                    let remaining = MAX_GLOBAL_HITS.saturating_sub(hits.len());
+                    if remaining == 0 {
+                        break 'wins;
+                    }
+                    let cap = MAX_HITS_PER_SPLIT.min(remaining);
+                    if let Some(live) = self.live_splits.get_mut(&sid) {
+                        for (row, start_col, end_col, preview, matched_text) in
+                            live.vt.search_visible_screen(query, cap)
+                        {
+                            hits.push(GlobalSearchHit {
+                                window_id: wid.clone(),
+                                window_name: window_name.clone(),
+                                tab_id: tid.clone(),
+                                tab_index: t_idx + 1,
+                                tab_title: tab_title.clone(),
+                                split_id: sid.clone(),
+                                split_index: s_idx + 1,
+                                split_count,
+                                is_current_window,
+                                row,
+                                start_col,
+                                end_col,
+                                preview,
+                                matched_text,
+                            });
+                        }
+                    }
+                    if hits.len() >= MAX_GLOBAL_HITS {
+                        break 'wins;
+                    }
+                }
+            }
+        }
+        hits
     }
 
     fn build_tab_summaries(&self, win: &Window) -> Vec<TabSummary> {
@@ -940,6 +1071,7 @@ impl ServerState {
             tabs,
             focused_split,
             zoomed,
+            sync_typing: self.sync_typing_tabs.contains(&win.active_tab),
             splits,
             borders,
             focused_ssh,
@@ -1057,26 +1189,35 @@ impl ServerState {
                 self.broadcast_window_state(&win_id).await;
             }
             ClientMsg::InputBytes { split_id, bytes } => {
+                let (tab_id, targets) = self.input_target_splits(&split_id);
                 let mut cleared_reconnect_win = None;
                 if !bytes.is_empty() {
-                    if let Some(tab_id) = self.find_tab_by_split(&split_id) {
-                        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                    if let Some(ref tid) = tab_id {
+                        if let Some(tab) = self.tabs.get_mut(tid) {
                             tab.last_focused_at = now_unix_secs();
-                            if let Some(leaf) = tab.root.leaf_mut(&split_id) {
-                                if leaf.pending_reconnect_cmd.take().is_some() {
-                                    cleared_reconnect_win = self.tab_window.get(&tab_id).cloned();
+                            for target in &targets {
+                                if let Some(leaf) = tab.root.leaf_mut(target) {
+                                    if leaf.pending_reconnect_cmd.take().is_some() {
+                                        cleared_reconnect_win = self.tab_window.get(tid).cloned();
+                                    }
                                 }
                             }
                         }
                     }
+                    self.last_activity = std::time::Instant::now();
                 }
-                if let Some(live) = self.live_splits.get_mut(&split_id) {
-                    if !bytes.is_empty() && live.vt.exit_scrollback_mode() {
-                        live.dirty = true;
-                        live.force_full = true;
-                    }
-                    if let Some(ref pty) = live.pty {
-                        let _ = pty.write(&bytes);
+                for target in &targets {
+                    if let Some(live) = self.live_splits.get_mut(target) {
+                        if !bytes.is_empty() {
+                            live.inspect_dirty = true;
+                            if live.vt.exit_scrollback_mode() {
+                                live.dirty = true;
+                                live.force_full = true;
+                            }
+                        }
+                        if let Some(ref pty) = live.pty {
+                            let _ = pty.write(&bytes);
+                        }
                     }
                 }
                 if let Some(wid) = cleared_reconnect_win {
@@ -1084,34 +1225,43 @@ impl ServerState {
                 }
             }
             ClientMsg::Paste { split_id, text } => {
+                let (tab_id, targets) = self.input_target_splits(&split_id);
                 let mut cleared_reconnect_win = None;
                 if !text.is_empty() {
-                    if let Some(tab_id) = self.find_tab_by_split(&split_id) {
-                        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                    if let Some(ref tid) = tab_id {
+                        if let Some(tab) = self.tabs.get_mut(tid) {
                             tab.last_focused_at = now_unix_secs();
-                            if let Some(leaf) = tab.root.leaf_mut(&split_id) {
-                                if leaf.pending_reconnect_cmd.take().is_some() {
-                                    cleared_reconnect_win = self.tab_window.get(&tab_id).cloned();
+                            for target in &targets {
+                                if let Some(leaf) = tab.root.leaf_mut(target) {
+                                    if leaf.pending_reconnect_cmd.take().is_some() {
+                                        cleared_reconnect_win = self.tab_window.get(tid).cloned();
+                                    }
                                 }
                             }
                         }
                     }
+                    self.last_activity = std::time::Instant::now();
                 }
-                if let Some(live) = self.live_splits.get_mut(&split_id) {
-                    if !text.is_empty() && live.vt.exit_scrollback_mode() {
-                        live.dirty = true;
-                        live.force_full = true;
-                    }
-                    let bracketed = live.vt.bracketed_paste_enabled();
-                    if let Some(ref pty) = live.pty {
-                        if bracketed {
-                            let mut payload = Vec::with_capacity(text.len() + 12);
-                            payload.extend_from_slice(b"\x1b[200~");
-                            payload.extend_from_slice(text.as_bytes());
-                            payload.extend_from_slice(b"\x1b[201~");
-                            let _ = pty.write(&payload);
-                        } else {
-                            let _ = pty.write(text.as_bytes());
+                for target in &targets {
+                    if let Some(live) = self.live_splits.get_mut(target) {
+                        if !text.is_empty() {
+                            live.inspect_dirty = true;
+                            if live.vt.exit_scrollback_mode() {
+                                live.dirty = true;
+                                live.force_full = true;
+                            }
+                        }
+                        let bracketed = live.vt.bracketed_paste_enabled();
+                        if let Some(ref pty) = live.pty {
+                            if bracketed {
+                                let mut payload = Vec::with_capacity(text.len() + 12);
+                                payload.extend_from_slice(b"\x1b[200~");
+                                payload.extend_from_slice(text.as_bytes());
+                                payload.extend_from_slice(b"\x1b[201~");
+                                let _ = pty.write(&payload);
+                            } else {
+                                let _ = pty.write(text.as_bytes());
+                            }
                         }
                     }
                 }
@@ -1127,7 +1277,7 @@ impl ServerState {
                 query,
                 mode,
             } => {
-                let (matches, error) = match self.live_splits.get(&split_id) {
+                let (matches, error) = match self.live_splits.get_mut(&split_id) {
                     Some(ls) => match ls.vt.search_scrollback_with_mode(&query, mode) {
                         Ok(hits) => (hits, None),
                         Err(err) => (Vec::new(), Some(err)),
@@ -1152,6 +1302,13 @@ impl ServerState {
                     },
                 );
             }
+            ClientMsg::GlobalSearch { query } => {
+                let hits = self.run_global_search(client_id, &query);
+                self.try_send_to_client(
+                    client_id,
+                    ServerMsg::GlobalSearchResults { query, hits },
+                );
+            }
             ClientMsg::ExtractPaneItems { split_id } => {
                 let cwd = self
                     .find_tab_by_split(&split_id)
@@ -1161,7 +1318,7 @@ impl ServerState {
                     .unwrap_or_else(Self::default_cwd);
                 let items = self
                     .live_splits
-                    .get(&split_id)
+                    .get_mut(&split_id)
                     .map(|ls| ls.vt.extract_pane_items(&cwd, 500))
                     .unwrap_or_default();
                 self.try_send_to_client(
@@ -1196,7 +1353,7 @@ impl ServerState {
                 end_col,
                 end_row,
             } => {
-                if let Some(ls) = self.live_splits.get(&split_id) {
+                if let Some(ls) = self.live_splits.get_mut(&split_id) {
                     let text = ls.vt.extract_selection(start_col, start_row, end_col, end_row);
                     if !text.is_empty() {
                         self.try_send_to_client(client_id, ServerMsg::ClipboardText { text });
@@ -1420,6 +1577,7 @@ impl ServerState {
                 self.tabs.remove(&active_tab_id);
                 self.tab_window.remove(&active_tab_id);
                 self.tab_layout_preset.remove(&active_tab_id);
+                self.sync_typing_tabs.remove(&active_tab_id);
                 self.previous_split.remove(&active_tab_id);
                 self.tab_focus_seq.remove(&active_tab_id);
                 let _ = self.store.delete_tab(&active_tab_id);
@@ -1588,6 +1746,7 @@ impl ServerState {
                 else {
                     return Ok(());
                 };
+                let mut unzoomed = false;
                 if self
                     .tabs
                     .get(&active_tab_id)
@@ -1595,9 +1754,17 @@ impl ServerState {
                 {
                     self.record_split_focus_change(&active_tab_id, &split_id);
                     if let Some(tab) = self.tabs.get_mut(&active_tab_id) {
+                        if tab.zoomed_split.as_ref().is_some_and(|z| z != &split_id) {
+                            tab.zoomed_split = None;
+                            unzoomed = true;
+                        }
                         tab.focused_split = split_id;
                         tab.last_focused_at = now_unix_secs();
                     }
+                }
+                if unzoomed {
+                    self.resize_tab_splits(&active_tab_id, cols, rows);
+                    self.mark_tab_full_redraw(&active_tab_id);
                 }
                 self.persist_window_and_tabs(&win_id);
                 self.broadcast_window_state(&win_id).await;
@@ -1862,6 +2029,36 @@ impl ServerState {
                 self.resize_tab_splits(&active_tab_id, cols, rows);
                 self.mark_tab_full_redraw(&active_tab_id);
                 self.broadcast_window_state(&win_id).await;
+            }
+            CommandAction::ToggleSyncTyping => {
+                let Some(active_tab_id) = self.windows.get(&win_id).map(|w| w.active_tab.clone())
+                else {
+                    return Ok(());
+                };
+                let Some(leaf_count) = self.tabs.get(&active_tab_id).map(|t| t.root.leaf_count())
+                else {
+                    return Ok(());
+                };
+                let enabled = if self.sync_typing_tabs.contains(&active_tab_id) {
+                    self.sync_typing_tabs.remove(&active_tab_id);
+                    false
+                } else {
+                    self.sync_typing_tabs.insert(active_tab_id);
+                    true
+                };
+                self.broadcast_window_state(&win_id).await;
+                if let Some(cid) = client_id.filter(|_| !is_oneshot) {
+                    let msg = if enabled {
+                        if leaf_count == 1 {
+                            "Sync typing ON (1 pane)".to_string()
+                        } else {
+                            format!("Sync typing ON ({leaf_count} panes)")
+                        }
+                    } else {
+                        "Sync typing OFF".to_string()
+                    };
+                    self.notify_client(cid, NoticeLevel::Info, &msg).await;
+                }
             }
             CommandAction::TogglePin(opt_tid) => {
                 let tid = opt_tid
@@ -2171,6 +2368,7 @@ impl ServerState {
                     }
                 }
                 self.tab_window.remove(&tid);
+                self.sync_typing_tabs.remove(&tid);
                 let _ = self.store.delete_tab(&tid);
                 self.broadcast_all_windows().await;
             }
@@ -2758,6 +2956,7 @@ impl ServerState {
         if src_emptied {
             self.tabs.remove(&src_tab_id);
             self.tab_window.remove(&src_tab_id);
+            self.sync_typing_tabs.remove(&src_tab_id);
             self.previous_split.remove(&src_tab_id);
             self.tab_focus_seq.remove(&src_tab_id);
             if self.previous_tab.get(&src_win) == Some(&src_tab_id) {
@@ -2898,7 +3097,22 @@ impl ServerState {
         }
     }
 
+    fn persist_single_tab(&mut self, win_id: &WindowId, tab_id: &TabId) {
+        let Some(tab) = self.tabs.get(tab_id) else {
+            return;
+        };
+        let pos = self
+            .windows
+            .get(win_id)
+            .and_then(|w| w.tabs.iter().position(|t| t == tab_id))
+            .unwrap_or(0);
+        if let Err(err) = self.store.upsert_tab_and_splits(win_id, tab, pos) {
+            warn!("failed to upsert tab {}: {err}", tab_id);
+        }
+    }
+
     pub fn handle_pty_output(&mut self, split_id: &SplitId, pty_id: PtyId, bytes: &[u8]) {
+        let now_inst = std::time::Instant::now();
         let Some(ls) = self.live_splits.get_mut(split_id) else {
             return;
         };
@@ -2912,6 +3126,10 @@ impl ServerState {
         let mouse_mode_changed = events.mouse_mode_changed;
         if events.dirty {
             ls.dirty = true;
+            ls.last_output = now_inst;
+            ls.inspect_dirty = true;
+            ls.checkpoint_dirty = true;
+            self.last_activity = now_inst;
         }
         if !events.pty_replies.is_empty() {
             if let Some(ref pty) = ls.pty {
@@ -2922,14 +3140,16 @@ impl ServerState {
         }
 
         let now = now_unix_secs();
-        let mut persist_window: Option<WindowId> = None;
+        let mut persist_tab: Option<(WindowId, TabId)> = None;
         let mut notify_window: Option<WindowId> = None;
         let mut owner_tab_and_win: Option<(TabId, WindowId)> = None;
 
-        if let Some(tab_id) = self.find_tab_by_split(split_id) {
+        if let Some(tab_id) = self.find_tab_by_split_cached(split_id) {
             let wid = self.tab_window.get(&tab_id).cloned();
-            if let Some(ref w) = wid {
-                owner_tab_and_win = Some((tab_id.clone(), w.clone()));
+            if clipboard_text.is_some() {
+                if let Some(ref w) = wid {
+                    owner_tab_and_win = Some((tab_id.clone(), w.clone()));
+                }
             }
             if let Some(tab) = self.tabs.get_mut(&tab_id) {
                 tab.last_output_at = now;
@@ -2938,7 +3158,9 @@ impl ServerState {
                     if let Some(leaf) = tab.root.leaf_mut(split_id) {
                         if leaf.ssh.is_none() && leaf.cwd != new_cwd {
                             leaf.cwd = new_cwd;
-                            persist_window = wid.clone();
+                            if let Some(ref w) = wid {
+                                persist_tab = Some((w.clone(), tab_id.clone()));
+                            }
                             notify_window = wid.clone();
                         }
                     }
@@ -2957,8 +3179,8 @@ impl ServerState {
             }
         }
 
-        if let Some(wid) = persist_window {
-            self.persist_window_and_tabs(&wid);
+        if let Some((wid, tid)) = persist_tab {
+            self.persist_single_tab(&wid, &tid);
         }
 
         if let Some(wid) = notify_window {
@@ -3011,8 +3233,10 @@ impl ServerState {
         self.live_splits.remove(split_id);
 
         let Some(tab_id) = self.find_tab_by_split(split_id) else {
+            self.split_tab.remove(split_id);
             return;
         };
+        self.split_tab.remove(split_id);
         let Some(win_id) = self.tab_window.get(&tab_id).cloned() else {
             return;
         };
@@ -3057,6 +3281,7 @@ impl ServerState {
         self.tabs.remove(&tab_id);
         self.tab_window.remove(&tab_id);
         self.tab_focus_seq.remove(&tab_id);
+        self.sync_typing_tabs.remove(&tab_id);
         let _ = self.store.delete_tab(&tab_id);
 
         let mut became_empty = false;
@@ -3100,31 +3325,31 @@ impl ServerState {
         split_id: &SplitId,
         pty_id: PtyId,
         inspection: ProcessInspection,
-    ) {
+    ) -> bool {
         // Ignore stale inspection results from closed/cold-archived/replaced PTYs.
         let Some(ls) = self.live_splits.get_mut(split_id) else {
-            return;
+            return false;
         };
         if ls.pty_id != pty_id || ls.pty.is_none() {
-            return;
+            return false;
         }
         ls.has_fg_process = !inspection.is_idle || inspection.ssh.is_some();
 
-        let Some(tab_id) = self.find_tab_by_split(split_id) else {
-            return;
+        let Some(tab_id) = self.find_tab_by_split_cached(split_id) else {
+            return false;
         };
         let Some(win_id) = self.tab_window.get(&tab_id).cloned() else {
-            return;
+            return false;
         };
         let Some(tab) = self.tabs.get_mut(&tab_id) else {
-            return;
+            return false;
         };
         if matches!(tab.lifecycle, TabLifecycle::ColdArchived { .. }) {
-            return;
+            return false;
         }
         let is_archived = tab.is_archived();
         let Some(leaf) = tab.root.leaf_mut(split_id) else {
-            return;
+            return false;
         };
 
         let mut changed = false;
@@ -3152,10 +3377,11 @@ impl ServerState {
                 }
                 self.broadcast_all_windows().await;
             } else {
-                self.persist_window_and_tabs(&win_id);
+                self.persist_single_tab(&win_id, &tab_id);
                 self.broadcast_window_state(&win_id).await;
             }
         }
+        changed
     }
 
     pub async fn flush_dirty_grids(&mut self) {
@@ -3236,14 +3462,20 @@ impl ServerState {
             return;
         }
 
+        let single_client = client_visible.len() == 1;
         let mut dead_clients = Vec::new();
         for (cid, visible_splits, had_full_sync) in client_visible {
             let mut hit_full = false;
             let mut closed = false;
             if let Some(client) = self.clients.get(&cid) {
                 for sid in &visible_splits {
-                    if let Some(msg) = split_msgs.get(sid) {
-                        match client.tx.try_send(msg.clone()) {
+                    let msg_opt = if single_client {
+                        split_msgs.remove(sid)
+                    } else {
+                        split_msgs.get(sid).cloned()
+                    };
+                    if let Some(msg) = msg_opt {
+                        match client.tx.try_send(msg) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
                                 // Mark client for full resync on a future tick so incremental
@@ -3366,6 +3598,7 @@ impl ServerState {
         if self.previous_tab.get(&win_id) == Some(tid) {
             self.previous_tab.remove(&win_id);
         }
+        self.sync_typing_tabs.remove(tid);
 
         let any_busy = self.tab_has_live_busy_split(&tab);
 
@@ -3419,6 +3652,7 @@ impl ServerState {
         if self.previous_tab.get(&win_id) == Some(tid) {
             self.previous_tab.remove(&win_id);
         }
+        self.sync_typing_tabs.remove(tid);
 
         // Update lifecycle and upsert splits first so split rows exist before scrollback updates.
         if let Some(t) = self.tabs.get_mut(tid) {
@@ -3434,8 +3668,11 @@ impl ServerState {
         // Save primary scrollback (never overwrite with an empty alt-screen grid) and reap PTYs.
         let tab_clone = self.tabs.get(tid)?.clone();
         let max_lines = self.config.archive.scrollback_lines;
+        let mut freed_any = false;
         for leaf in tab_clone.root.leaves() {
+            self.split_tab.remove(&leaf.id);
             if let Some(ls) = self.live_splits.remove(&leaf.id) {
+                freed_any = true;
                 if !ls.vt.in_alt_screen() {
                     let snap = ls.vt.snapshot_scrollback(max_lines);
                     let _ = self.store.save_split_scrollback(&leaf.id, &snap);
@@ -3444,6 +3681,9 @@ impl ServerState {
                     pty.send_sighup();
                 }
             }
+        }
+        if freed_any {
+            maybe_malloc_trim();
         }
 
         if let Some(w) = self.windows.get(&win_id) {
@@ -3457,19 +3697,36 @@ impl ServerState {
         Some(win_id)
     }
 
+    pub fn has_pending_client_sync(&self) -> bool {
+        self.clients.values().any(|c| {
+            c.needs_state_delta
+                || (c.needs_full_sync
+                    && c.window_id
+                        .as_ref()
+                        .and_then(|wid| self.windows.get(wid))
+                        .is_some_and(|w| self.tabs.contains_key(&w.active_tab)))
+        })
+    }
+
     pub fn checkpoint_all_scrollbacks(&mut self) {
         let max_lines = self.config.archive.scrollback_lines;
         let window_ids: Vec<WindowId> = self.window_order.clone();
         for wid in window_ids {
             self.persist_window_and_tabs(&wid);
         }
-        for (sid, ls) in &self.live_splits {
-            if ls.vt.in_alt_screen() {
+        for (sid, ls) in &mut self.live_splits {
+            if !ls.checkpoint_dirty || ls.vt.in_alt_screen() {
                 continue;
             }
             let snap = ls.vt.snapshot_scrollback(max_lines);
-            if let Err(err) = self.store.save_split_scrollback(sid, &snap) {
-                warn!(split = %sid, "failed to checkpoint scrollback: {err}");
+            match self.store.save_split_scrollback(sid, &snap) {
+                Ok(true) => {
+                    ls.checkpoint_dirty = false;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    warn!(split = %sid, "failed to checkpoint scrollback: {err}");
+                }
             }
         }
     }
@@ -3505,6 +3762,7 @@ impl ServerState {
                     for tid in expired_ids {
                         self.tabs.remove(&tid);
                         self.tab_window.remove(&tid);
+                        self.sync_typing_tabs.remove(&tid);
                     }
                     return n;
                 }
@@ -3639,7 +3897,7 @@ impl ServerState {
         );
     }
 
-    pub fn focused_split_inspect_targets(&self) -> Vec<InspectTarget> {
+    pub fn focused_split_inspect_targets(&mut self) -> Vec<InspectTarget> {
         let mut focused_ids = HashSet::new();
         for client in self.clients.values() {
             if let Some(ref wid) = client.window_id {
@@ -3650,11 +3908,25 @@ impl ServerState {
                 }
             }
         }
+        let now = std::time::Instant::now();
+        let refresh_interval = std::time::Duration::from_secs(5);
         focused_ids
             .into_iter()
             .filter_map(|sid| {
-                let ls = self.live_splits.get(&sid)?;
+                let ls = self.live_splits.get_mut(&sid)?;
                 let pty = ls.pty.as_ref()?;
+                let fg_pgid = unsafe { libc::tcgetpgrp(pty.master_raw_fd()) };
+                let unchanged = ls.last_inspected_fg_pgid == Some(fg_pgid)
+                    && !ls.inspect_dirty
+                    && ls
+                        .last_inspected_at
+                        .is_some_and(|t| now.saturating_duration_since(t) < refresh_interval);
+                if unchanged {
+                    return None;
+                }
+                ls.last_inspected_fg_pgid = Some(fg_pgid);
+                ls.last_inspected_at = Some(now);
+                ls.inspect_dirty = false;
                 Some((
                     sid,
                     ls.pty_id,
@@ -3666,17 +3938,38 @@ impl ServerState {
             .collect()
     }
 
-    pub fn background_split_inspect_targets(&self) -> Vec<InspectTarget> {
-        let focused: HashSet<SplitId> = self
-            .focused_split_inspect_targets()
-            .into_iter()
-            .map(|(sid, _, _, _, _)| sid)
-            .collect();
+    pub fn background_split_inspect_targets(&mut self) -> Vec<InspectTarget> {
+        let mut focused = HashSet::new();
+        for client in self.clients.values() {
+            if let Some(ref wid) = client.window_id {
+                if let Some(win) = self.windows.get(wid) {
+                    if let Some(tab) = self.tabs.get(&win.active_tab) {
+                        focused.insert(tab.focused_split.clone());
+                    }
+                }
+            }
+        }
+        let now = std::time::Instant::now();
+        let busy_refresh = std::time::Duration::from_secs(15);
         self.live_splits
-            .iter()
+            .iter_mut()
             .filter(|(sid, _)| !focused.contains(*sid))
             .filter_map(|(sid, ls)| {
                 let pty = ls.pty.as_ref()?;
+                let fg_pgid = unsafe { libc::tcgetpgrp(pty.master_raw_fd()) };
+                let is_idle_shell = fg_pgid == pty.shell_pgid;
+                let unchanged = ls.last_inspected_fg_pgid == Some(fg_pgid)
+                    && !ls.inspect_dirty
+                    && (is_idle_shell
+                        || ls
+                            .last_inspected_at
+                            .is_some_and(|t| now.saturating_duration_since(t) < busy_refresh));
+                if unchanged {
+                    return None;
+                }
+                ls.last_inspected_fg_pgid = Some(fg_pgid);
+                ls.last_inspected_at = Some(now);
+                ls.inspect_dirty = false;
                 Some((
                     sid.clone(),
                     ls.pty_id,
@@ -5110,5 +5403,158 @@ mod tests {
 
         state.sighup_all_ptys();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn split_tab_index_and_smart_inspector_skip_unchanged_idle_splits() {
+        let store = Store::open_in_memory().unwrap();
+        let mut state = make_test_state(store, Config::default());
+        let (cid, _rx) = register_client(&mut state, 64);
+
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    cols: 80,
+                    rows: 10,
+                    window: Some("main".into()),
+                    create_if_missing: true,
+                },
+            )
+            .await;
+        let win_id = state.window_order[0].clone();
+        let tab1_id = state.windows[&win_id].active_tab.clone();
+        let sid1 = state.tabs[&tab1_id].focused_split.clone();
+
+        // Populate & verify O(1) index matches tab1.
+        assert_eq!(state.find_tab_by_split_cached(&sid1), Some(tab1_id.clone()));
+        assert_eq!(state.split_tab.get(&sid1), Some(&tab1_id));
+
+        // First focused inspect returns sid1; immediate second call skips it while unchanged.
+        let batch1 = state.focused_split_inspect_targets();
+        assert_eq!(batch1.len(), 1);
+        assert_eq!(batch1[0].0, sid1);
+        let batch2 = state.focused_split_inspect_targets();
+        assert!(batch2.is_empty());
+
+        // Marking inspect_dirty re-schedules inspection immediately.
+        state.live_splits.get_mut(&sid1).unwrap().inspect_dirty = true;
+        let batch3 = state.focused_split_inspect_targets();
+        assert_eq!(batch3.len(), 1);
+
+        state.sighup_all_ptys();
+    }
+
+    #[tokio::test]
+    async fn global_search_finds_screen_text_across_tabs_and_sync_typing_toggles() {
+        let store = Store::open_in_memory().unwrap();
+        let mut state = make_test_state(store, Config::default());
+        let (cid, mut client_rx) = register_client(&mut state, 64);
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    cols: 80,
+                    rows: 20,
+                    window: Some("main".into()),
+                    create_if_missing: true,
+                },
+            )
+            .await;
+
+        let win_id = state.window_order[0].clone();
+        let tab1_id = state.windows[&win_id].active_tab.clone();
+        let s1 = state.tabs[&tab1_id].focused_split.clone();
+        state
+            .live_splits
+            .get_mut(&s1)
+            .unwrap()
+            .vt
+            .process_bytes(b"alpha SPECIAL_TOKEN one\r\n");
+
+        // Create second tab and write another match to its visible screen
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::NewTab {
+                    title: Some("logs".into()),
+                    cmd: None,
+                }),
+            )
+            .await;
+        let tab2_id = state.windows[&win_id].active_tab.clone();
+        let s2 = state.tabs[&tab2_id].focused_split.clone();
+        state
+            .live_splits
+            .get_mut(&s2)
+            .unwrap()
+            .vt
+            .process_bytes(b"beta special_token two\r\n");
+
+        while client_rx.try_recv().is_ok() {}
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::GlobalSearch {
+                    query: "special_token".into(),
+                },
+            )
+            .await;
+        let reply = client_rx.try_recv().expect("global search reply");
+        match reply {
+            ServerMsg::GlobalSearchResults { query, hits } => {
+                assert_eq!(query, "special_token");
+                assert_eq!(hits.len(), 2);
+                assert_eq!(hits[0].tab_id, tab1_id);
+                assert_eq!(hits[1].tab_id, tab2_id);
+                assert_eq!(hits[1].tab_title, "logs");
+            }
+            other => panic!("unexpected msg: {other:?}"),
+        }
+
+        // Split tab2 and test ToggleSyncTyping state + input target fan-out
+        state
+            .handle_client_msg(cid, ClientMsg::Action(CommandAction::Split(Axis::Horizontal)))
+            .await;
+        assert_eq!(state.tabs[&tab2_id].root.leaf_count(), 2);
+        assert!(!state.build_ui_snapshot(&win_id, 80, 20).sync_typing);
+
+        state
+            .handle_client_msg(cid, ClientMsg::Action(CommandAction::ToggleSyncTyping))
+            .await;
+        assert!(state.build_ui_snapshot(&win_id, 80, 20).sync_typing);
+        let (_, targets) = state.input_target_splits(&s2);
+        assert_eq!(targets.len(), 2);
+
+        // Toggle back off
+        state
+            .handle_client_msg(cid, ClientMsg::Action(CommandAction::ToggleSyncTyping))
+            .await;
+        assert!(!state.build_ui_snapshot(&win_id, 80, 20).sync_typing);
+        let (_, targets_off) = state.input_target_splits(&s2);
+        assert_eq!(targets_off, vec![s2.clone()]);
+
+        // Re-enable and verify cleanup on tab close
+        state
+            .handle_client_msg(cid, ClientMsg::Action(CommandAction::ToggleSyncTyping))
+            .await;
+        assert!(state.sync_typing_tabs.contains(&tab2_id));
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::CloseSplitOrTab { force: true }),
+            )
+            .await;
+        state
+            .handle_client_msg(
+                cid,
+                ClientMsg::Action(CommandAction::CloseSplitOrTab { force: true }),
+            )
+            .await;
+        assert!(!state.sync_typing_tabs.contains(&tab2_id));
+
+        state.sighup_all_ptys();
     }
 }

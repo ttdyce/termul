@@ -1426,6 +1426,8 @@ dependencies = [
  "termul-store",
  "tokio",
  "tracing",
+ "unicode-width 0.2.0",
+ "zstd",
 ]
 
 [[package]]
@@ -1482,7 +1484,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",

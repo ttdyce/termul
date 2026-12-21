@@ -91,6 +91,9 @@ Send the active pane into another tab.
 .B pane break
 Break the focused pane out of a multi-split tab into its own new tab.
 .TP
+.BR "pane sync" " (alias: " "pane sync\-typing" ")"
+Toggle synchronized typing across all panes in the active tab. Also available from the Command Palette (\fBToggle Sync Typing\fR). A \fBSYNC\fR badge is displayed in the status bar while enabled.
+.TP
 .B archive
 Archive the currently active tab.
 .TP
@@ -137,6 +140,9 @@ immediately pre-selects the previous tab and switches on Ctrl release.
 .TP
 .B Cmd+F
 Search scrollback (bottom-up by default).
+.TP
+.B Shift+Cmd+F
+Open Global Search to search visible screen text across all open tabs and jump straight to any match.
 .TP
 .B Cmd+T
 Create a new tab.
@@ -192,8 +198,11 @@ Enter Scrollback Mode at viewport / enter Scrollback Mode and page up / search s
 .SS Scrollback Mode
 Enter with
 .B Ctrl+Space [
-or
-.BR "Ctrl+Space PageUp" .
+,
+.B Ctrl+Space PageUp
+, or by scrolling up with the mouse wheel (when the active pane does not capture mouse events, or with
+.B Shift
+held). Mouse-entered scrollback mode exits automatically when scrolled back to the bottom.
 Supports vi navigation and optional numeric counts:
 .TP
 .BR "h j k l" " / Arrows / " "w b e W B E"
@@ -255,7 +264,7 @@ All text inputs and forwarded shell prompts support cursor movement and editing 
 .BR Opt+Backspace / Delete ,
 and
 .BR Cmd+Backspace / Delete .
-Pasting text that contains newlines prompts for confirmation before sending to the active pane (configurable via \fBconfirm_paste_newlines = true\fR).
+Pasting text that contains newlines prompts for confirmation before sending to the active pane (configurable via \fBconfirm_paste_newlines = true\fR). The confirmation preview is scrollable with both keyboard (\fBUp\fR/\fBDown\fR, \fBj\fR/\fBk\fR, \fBPageUp\fR/\fBPageDown\fR, \fBCtrl+u\fR/\fBCtrl+d\fR, \fBCtrl+b\fR/\fBCtrl+f\fR, \fBSpace\fR, \fBHome\fR/\fBEnd\fR, \fBg\fR/\fBG\fR) and mouse wheel.
 .SH FILES
 .TP
 .I ~/.config/termul/config.toml

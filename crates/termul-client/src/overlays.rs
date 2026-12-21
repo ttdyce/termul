@@ -6,8 +6,8 @@ use termul_core::{
     TabId, WindowId,
 };
 use termul_proto::{
-    CharFindKind, CommandAction, ExtractedItem, ScrollbackSelectionKind, SearchHit, SearchMode,
-    SearchPreset, TabSummary, UiSnapshot,
+    CharFindKind, CommandAction, ExtractedItem, GlobalSearchHit, ScrollbackSelectionKind,
+    SearchHit, SearchMode, SearchPreset, TabSummary, UiSnapshot,
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -519,6 +519,7 @@ pub enum OverlayTrigger {
     ScrollbackSearch,
     ScrollbackSearchRegex,
     ScrollbackSearchPreset(SearchPreset),
+    GlobalSearch,
     ScrollbackMode,
     WindowSwitcher,
     MoveTabToWindow,
@@ -557,6 +558,10 @@ pub struct ScrollbackState {
     pub search_matches: Vec<SearchHit>,
     pub search_selected: Option<usize>,
     pub search_origin: Option<(i32, u16)>,
+    pub exit_at_bottom: bool,
+    pub awaiting_focus: bool,
+    pub saw_nonzero_offset: bool,
+    pub exit_on_bottom_damage: bool,
 }
 
 impl ScrollbackState {
@@ -598,6 +603,12 @@ pub enum OverlayState {
         selected: usize,
         error: Option<String>,
     },
+    GlobalSearch {
+        query: TextInput,
+        hits: Vec<GlobalSearchHit>,
+        selected: usize,
+        loading: bool,
+    },
     Scrollback(Box<ScrollbackState>),
     ArchiveDrawer {
         query: TextInput,
@@ -636,6 +647,7 @@ pub enum OverlayState {
     PasteConfirm {
         split_id: SplitId,
         text: String,
+        scroll: usize,
     },
     DeleteWindowConfirm {
         window_id: WindowId,
@@ -713,6 +725,12 @@ pub fn all_palette_entries() -> Vec<PaletteEntry> {
             description: "",
             shortcut: "Ctrl+Space z",
             action: PaletteAction::Command(CommandAction::ToggleZoom),
+        },
+        PaletteEntry {
+            name: "Toggle Sync Typing",
+            description: "Broadcast keyboard input to all panes in the active tab",
+            shortcut: "",
+            action: PaletteAction::Command(CommandAction::ToggleSyncTyping),
         },
         PaletteEntry {
             name: "Next Layout",
@@ -851,6 +869,12 @@ pub fn all_palette_entries() -> Vec<PaletteEntry> {
             description: "",
             shortcut: "Cmd+F / Ctrl+Space /",
             action: PaletteAction::OpenOverlay(OverlayTrigger::ScrollbackSearch),
+        },
+        PaletteEntry {
+            name: "Global Search (All Tabs)",
+            description: "Search visible screen text across open tabs",
+            shortcut: "Shift+Cmd+F",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::GlobalSearch),
         },
         PaletteEntry {
             name: "Search Scrollback (Regex)",
@@ -1169,6 +1193,127 @@ pub struct PastePreview {
     pub extra_lines: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasteWindowPreview {
+    pub newline_count: usize,
+    pub char_count: usize,
+    pub total_lines: usize,
+    pub scroll: usize,
+    pub lines: Vec<(usize, String, bool)>,
+}
+
+/// Counts total display lines in `text` (matching `summarize_paste_for_confirm` semantics)
+/// without allocating line buffers.
+pub fn paste_confirm_line_count(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut line_start = 0usize;
+    let mut lines = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                lines += 1;
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                line_start = i;
+            }
+            b'\n' => {
+                lines += 1;
+                i += 1;
+                line_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if line_start < bytes.len() {
+        lines += 1;
+    }
+    lines
+}
+
+/// Returns a clamped, zero-waste windowed slice of lines from `text` for the paste confirmation
+/// modal: scans line boundaries in one pass and only sanitizes lines inside `[scroll .. scroll + visible_rows]`.
+pub fn summarize_paste_window(text: &str, scroll: usize, visible_rows: usize) -> PasteWindowPreview {
+    let bytes = text.as_bytes();
+    let mut total_lines = 0usize;
+    let mut newline_count = 0usize;
+    let mut line_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                total_lines += 1;
+                newline_count += 1;
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                line_start = i;
+            }
+            b'\n' => {
+                total_lines += 1;
+                newline_count += 1;
+                i += 1;
+                line_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if line_start < bytes.len() {
+        total_lines += 1;
+    }
+
+    let vis = visible_rows.max(1);
+    let max_scroll = total_lines.saturating_sub(vis);
+    let clamped_scroll = scroll.min(max_scroll);
+    let end_line = clamped_scroll.saturating_add(vis);
+
+    let mut lines = Vec::with_capacity(vis.min(total_lines));
+    let mut idx = 0usize;
+    line_start = 0usize;
+    i = 0usize;
+    while i < bytes.len() && idx < end_line {
+        match bytes[i] {
+            b'\r' => {
+                if idx >= clamped_scroll {
+                    lines.push((idx + 1, sanitize_paste_line(&text[line_start..i]), true));
+                }
+                idx += 1;
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                line_start = i;
+            }
+            b'\n' => {
+                if idx >= clamped_scroll {
+                    lines.push((idx + 1, sanitize_paste_line(&text[line_start..i]), true));
+                }
+                idx += 1;
+                i += 1;
+                line_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if idx < end_line && idx >= clamped_scroll && line_start < bytes.len() {
+        lines.push((idx + 1, sanitize_paste_line(&text[line_start..]), false));
+    }
+
+    PasteWindowPreview {
+        newline_count,
+        char_count: text.chars().count(),
+        total_lines,
+        scroll: clamped_scroll,
+        lines,
+    }
+}
+
 fn sanitize_paste_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     for ch in line.chars() {
@@ -1303,7 +1448,7 @@ pub fn filter_window_switcher<'a>(
         }
     }
 
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
     scored.into_iter().map(|(_, entry)| entry).collect()
 }
 
@@ -1475,6 +1620,7 @@ pub fn build_key_bindings(config: &Config) -> Vec<KeyBindingItem> {
     let qs = format_key_list_display(&config.keys.quick_switcher);
     let cp = format_key_list_display(&config.keys.command_palette);
     let sr = format_key_list_display(&config.keys.search);
+    let gsr = format_key_list_display(&config.keys.global_search);
     let nt = format_key_list_display(&config.keys.new_tab);
     let chords = &config.keys.prefix_chords;
 
@@ -1509,6 +1655,11 @@ pub fn build_key_bindings(config: &Config) -> Vec<KeyBindingItem> {
             "GENERAL & OVERLAYS",
             "Search Scrollback",
             join_shortcuts(vec![sr.clone(), format_prefix_chords_display(&p_primary, &chords.search)]),
+        ),
+        item(
+            "GENERAL & OVERLAYS",
+            "Global Search (All Open Tabs)",
+            join_shortcuts(vec![gsr]),
         ),
         item(
             "GENERAL & OVERLAYS",
@@ -1877,6 +2028,7 @@ mod tests {
             ],
             focused_split: SplitId::from("s1"),
             zoomed: false,
+            sync_typing: false,
             splits: vec![],
             borders: vec![],
             focused_ssh: None,
@@ -2122,6 +2274,7 @@ mod tests {
             tabs: vec![],
             focused_split: SplitId::from("s1"),
             zoomed: false,
+            sync_typing: false,
             splits: vec![],
             borders: vec![],
             focused_ssh: None,
@@ -2152,5 +2305,40 @@ mod tests {
         assert!(win_hits
             .iter()
             .any(|e| matches!(e, WindowSwitcherEntry::Window(w) if w.name == "work")));
+    }
+
+    #[test]
+    fn summarize_paste_window_slices_and_clamps_and_palette_has_new_entries() {
+        let text: String = (1..=12).map(|i| format!("line-{i:02}\n")).collect();
+        assert_eq!(paste_confirm_line_count(&text), 12);
+
+        let w0 = summarize_paste_window(&text, 0, 4);
+        assert_eq!(w0.total_lines, 12);
+        assert_eq!(w0.newline_count, 12);
+        assert_eq!(w0.scroll, 0);
+        assert_eq!(w0.lines.len(), 4);
+        assert_eq!(w0.lines[0].0, 1);
+        assert_eq!(w0.lines[0].1, "line-01");
+        assert_eq!(w0.lines[3].0, 4);
+
+        let w_mid = summarize_paste_window(&text, 5, 4);
+        assert_eq!(w_mid.scroll, 5);
+        assert_eq!(w_mid.lines[0].0, 6);
+        assert_eq!(w_mid.lines[3].0, 9);
+
+        // Overshoot clamps cleanly to total_lines - visible_rows
+        let w_end = summarize_paste_window(&text, 999, 4);
+        assert_eq!(w_end.scroll, 8);
+        assert_eq!(w_end.lines[0].0, 9);
+        assert_eq!(w_end.lines[3].0, 12);
+
+        // Palette exposes both Global Search and Toggle Sync Typing
+        let entries = all_palette_entries();
+        assert!(entries
+            .iter()
+            .any(|e| matches!(e.action, PaletteAction::OpenOverlay(OverlayTrigger::GlobalSearch))));
+        assert!(entries
+            .iter()
+            .any(|e| matches!(e.action, PaletteAction::Command(CommandAction::ToggleSyncTyping))));
     }
 }
