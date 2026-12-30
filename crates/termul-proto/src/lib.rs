@@ -1,3 +1,9 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::disallowed_methods, clippy::disallowed_types)
+)]
+
 pub mod framing;
 
 use serde::{Deserialize, Serialize};
@@ -6,7 +12,7 @@ use termul_core::{
     TabBarPosition, TabId, WindowId,
 };
 
-pub const PROTOCOL_VERSION: u16 = 13;
+pub const PROTOCOL_VERSION: u16 = 15;
 
 pub const FLAG_BOLD: u16 = 1 << 0;
 pub const FLAG_ITALIC: u16 = 1 << 1;
@@ -130,6 +136,10 @@ pub enum ClientMsg {
     Action(CommandAction),
     SearchScrollback {
         split_id: SplitId,
+        query: String,
+        mode: SearchMode,
+    },
+    SearchVisibleSplits {
         query: String,
         mode: SearchMode,
     },
@@ -342,6 +352,12 @@ pub enum ServerMsg {
     SearchResults {
         split_id: SplitId,
         matches: Vec<SearchHit>,
+        error: Option<String>,
+    },
+    VisibleSplitsSearchResults {
+        query: String,
+        mode: SearchMode,
+        results: Vec<(SplitId, Vec<SearchHit>)>,
         error: Option<String>,
     },
     GlobalSearchResults {

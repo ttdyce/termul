@@ -1,0 +1,543 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1075" height="612" viewBox="0 0 1075.20 612.00">
+<defs><clipPath id="win"><rect width="1075.20" height="612.00" rx="8"/></clipPath></defs>
+<g clip-path="url(#win)">
+<rect x="0.00" y="0.00" width="1075.20" height="612.00" fill="#1a1b26"/>
+<rect x="0.00" y="0.00" width="210.35" height="18.35" fill="#0d0e14"/>
+<rect x="252.00" y="0.00" width="25.55" height="18.35" fill="#483922"/>
+<rect x="386.40" y="0.00" width="235.55" height="18.35" fill="#1c1f2e"/>
+<rect x="1066.80" y="0.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="18.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="18.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="18.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="18.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="36.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="36.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="36.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="36.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="54.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="54.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="54.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="54.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="72.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="72.00" width="185.15" height="18.35" fill="#1d2332"/>
+<rect x="201.60" y="72.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="72.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="90.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="90.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="90.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="252.00" y="90.00" width="25.55" height="18.35" fill="#483922"/>
+<rect x="1066.80" y="90.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="108.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="108.00" width="185.15" height="18.35" fill="#7aa2f7"/>
+<rect x="201.60" y="108.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="108.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="126.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="126.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="126.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="126.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="144.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="144.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="144.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="144.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="162.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="162.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="162.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="252.00" y="162.00" width="25.55" height="18.35" fill="#483922"/>
+<rect x="1066.80" y="162.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="180.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="180.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="180.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="180.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="198.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="198.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="198.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="252.00" y="198.00" width="25.55" height="18.35" fill="#483922"/>
+<rect x="1066.80" y="198.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="216.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="216.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="216.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="216.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="234.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="234.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="234.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="252.00" y="234.00" width="25.55" height="18.35" fill="#483922"/>
+<rect x="1066.80" y="234.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="252.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="252.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="252.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="252.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="270.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="270.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="270.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="252.00" y="270.00" width="25.55" height="18.35" fill="#483922"/>
+<rect x="411.60" y="270.00" width="25.55" height="18.35" fill="#483922"/>
+<rect x="1066.80" y="270.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="288.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="288.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="288.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="288.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="306.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="306.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="306.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="252.00" y="306.00" width="25.55" height="18.35" fill="#483922"/>
+<rect x="1066.80" y="306.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="324.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="324.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="324.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="252.00" y="324.00" width="25.55" height="18.35" fill="#483922"/>
+<rect x="470.40" y="324.00" width="25.55" height="18.35" fill="#483922"/>
+<rect x="1066.80" y="324.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="342.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="342.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="342.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="252.00" y="342.00" width="25.55" height="18.35" fill="#483922"/>
+<rect x="453.60" y="342.00" width="25.55" height="18.35" fill="#483922"/>
+<rect x="1066.80" y="342.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="360.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="360.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="360.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="252.00" y="360.00" width="25.55" height="18.35" fill="#483922"/>
+<rect x="403.20" y="360.00" width="25.55" height="18.35" fill="#7aa2f7"/>
+<rect x="1066.80" y="360.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="378.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="378.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="378.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="378.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="396.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="396.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="396.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="396.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="414.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="414.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="414.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="414.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="432.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="432.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="432.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="432.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="450.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="450.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="450.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="450.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="468.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="468.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="468.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="468.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="486.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="486.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="486.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="486.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="504.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="504.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="504.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="504.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="522.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="522.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="522.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="522.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="540.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="540.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="540.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="540.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="558.00" width="17.15" height="18.35" fill="#0d0e14"/>
+<rect x="16.80" y="558.00" width="185.15" height="18.35" fill="#16161e"/>
+<rect x="201.60" y="558.00" width="8.75" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="558.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="576.00" width="210.35" height="18.35" fill="#0d0e14"/>
+<rect x="1066.80" y="576.00" width="8.40" height="18.35" fill="#0d0e14"/>
+<rect x="0.00" y="594.00" width="1075.20" height="18.35" fill="#0d0e14"/>
+<path d="M12.60,18.00 V12.78 Q12.60,9.00 16.38,9.00 H16.80" fill="none" stroke="#292e42" stroke-width="1"/>
+<line x1="16.80" y1="9.00" x2="25.20" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="25.20" y1="9.00" x2="33.60" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="33.60" y1="9.00" x2="42.00" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="42.00" y1="9.00" x2="50.40" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="50.40" y1="9.00" x2="58.80" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="58.80" y1="9.00" x2="67.20" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="67.20" y1="9.00" x2="75.60" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="75.60" y1="9.00" x2="84.00" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="84.00" y1="9.00" x2="92.40" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="92.40" y1="9.00" x2="100.80" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="100.80" y1="9.00" x2="109.20" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="109.20" y1="9.00" x2="117.60" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="117.60" y1="9.00" x2="126.00" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="126.00" y1="9.00" x2="134.40" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="134.40" y1="9.00" x2="142.80" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="142.80" y1="9.00" x2="151.20" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="151.20" y1="9.00" x2="159.60" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="159.60" y1="9.00" x2="168.00" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="168.00" y1="9.00" x2="176.40" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="176.40" y1="9.00" x2="184.80" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="184.80" y1="9.00" x2="193.20" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<line x1="193.20" y1="9.00" x2="201.60" y2="9.00" stroke="#292e42" stroke-width="1"/>
+<path d="M201.60,9.00 H202.02 Q205.80,9.00 205.80,12.78 V18.00" fill="none" stroke="#292e42" stroke-width="1"/>
+<path d="M386.40,0.00 A7.73,9.00 0 0,0 386.40,18.00 Z" fill="#1c1f2e"/>
+<rect x="386.40" y="0.00" width="2.35" height="18.30" fill="#7aa2f7"/>
+<circle cx="406.73" cy="8.33" r="2.86" fill="none" stroke="#848eb8" stroke-width="1.4"/><line x1="408.67" y1="10.27" x2="411.26" y2="12.55" stroke="#848eb8" stroke-width="1.5" stroke-linecap="round"/>
+<path d="M621.60,0.00 A7.73,9.00 0 0,1 621.60,18.00 Z" fill="#1c1f2e"/>
+<line x1="642.60" y1="0.00" x2="642.60" y2="18.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="18.00" x2="12.60" y2="36.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="18.00" x2="205.80" y2="36.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="18.00" x2="642.60" y2="36.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="36.00" x2="12.60" y2="54.00" stroke="#292e42" stroke-width="1"/>
+<line x1="16.80" y1="45.00" x2="25.20" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="25.20" y1="45.00" x2="33.60" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="33.60" y1="45.00" x2="42.00" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="42.00" y1="45.00" x2="50.40" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="50.40" y1="45.00" x2="58.80" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="58.80" y1="45.00" x2="67.20" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="67.20" y1="45.00" x2="75.60" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="75.60" y1="45.00" x2="84.00" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="84.00" y1="45.00" x2="92.40" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="92.40" y1="45.00" x2="100.80" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="100.80" y1="45.00" x2="109.20" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="109.20" y1="45.00" x2="117.60" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="117.60" y1="45.00" x2="126.00" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="126.00" y1="45.00" x2="134.40" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="134.40" y1="45.00" x2="142.80" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="142.80" y1="45.00" x2="151.20" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="151.20" y1="45.00" x2="159.60" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="159.60" y1="45.00" x2="168.00" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="168.00" y1="45.00" x2="176.40" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="176.40" y1="45.00" x2="184.80" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="184.80" y1="45.00" x2="193.20" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="193.20" y1="45.00" x2="201.60" y2="45.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="36.00" x2="205.80" y2="54.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="36.00" x2="642.60" y2="54.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="54.00" x2="12.60" y2="72.00" stroke="#292e42" stroke-width="1"/>
+<line x1="100.80" y1="63.00" x2="109.20" y2="63.00" stroke="#292e42" stroke-width="1"/>
+<line x1="109.20" y1="63.00" x2="117.60" y2="63.00" stroke="#292e42" stroke-width="1"/>
+<line x1="117.60" y1="63.00" x2="126.00" y2="63.00" stroke="#292e42" stroke-width="1"/>
+<line x1="126.00" y1="63.00" x2="134.40" y2="63.00" stroke="#292e42" stroke-width="1"/>
+<line x1="134.40" y1="63.00" x2="142.80" y2="63.00" stroke="#292e42" stroke-width="1"/>
+<line x1="142.80" y1="63.00" x2="151.20" y2="63.00" stroke="#292e42" stroke-width="1"/>
+<line x1="151.20" y1="63.00" x2="159.60" y2="63.00" stroke="#292e42" stroke-width="1"/>
+<line x1="159.60" y1="63.00" x2="168.00" y2="63.00" stroke="#292e42" stroke-width="1"/>
+<line x1="168.00" y1="63.00" x2="176.40" y2="63.00" stroke="#292e42" stroke-width="1"/>
+<line x1="176.40" y1="63.00" x2="184.80" y2="63.00" stroke="#292e42" stroke-width="1"/>
+<line x1="184.80" y1="63.00" x2="193.20" y2="63.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="54.00" x2="205.80" y2="72.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="54.00" x2="642.60" y2="72.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="72.00" x2="12.60" y2="90.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="72.00" x2="205.80" y2="90.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="72.00" x2="642.60" y2="90.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="90.00" x2="12.60" y2="108.00" stroke="#292e42" stroke-width="1"/>
+<line x1="67.20" y1="99.00" x2="75.60" y2="99.00" stroke="#292e42" stroke-width="1"/>
+<line x1="75.60" y1="99.00" x2="84.00" y2="99.00" stroke="#292e42" stroke-width="1"/>
+<line x1="84.00" y1="99.00" x2="92.40" y2="99.00" stroke="#292e42" stroke-width="1"/>
+<line x1="92.40" y1="99.00" x2="100.80" y2="99.00" stroke="#292e42" stroke-width="1"/>
+<line x1="100.80" y1="99.00" x2="109.20" y2="99.00" stroke="#292e42" stroke-width="1"/>
+<line x1="109.20" y1="99.00" x2="117.60" y2="99.00" stroke="#292e42" stroke-width="1"/>
+<line x1="117.60" y1="99.00" x2="126.00" y2="99.00" stroke="#292e42" stroke-width="1"/>
+<line x1="126.00" y1="99.00" x2="134.40" y2="99.00" stroke="#292e42" stroke-width="1"/>
+<line x1="134.40" y1="99.00" x2="142.80" y2="99.00" stroke="#292e42" stroke-width="1"/>
+<line x1="142.80" y1="99.00" x2="151.20" y2="99.00" stroke="#292e42" stroke-width="1"/>
+<line x1="151.20" y1="99.00" x2="159.60" y2="99.00" stroke="#292e42" stroke-width="1"/>
+<line x1="159.60" y1="99.00" x2="168.00" y2="99.00" stroke="#292e42" stroke-width="1"/>
+<line x1="168.00" y1="99.00" x2="176.40" y2="99.00" stroke="#292e42" stroke-width="1"/>
+<line x1="176.40" y1="99.00" x2="184.80" y2="99.00" stroke="#292e42" stroke-width="1"/>
+<line x1="184.80" y1="99.00" x2="193.20" y2="99.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="90.00" x2="205.80" y2="108.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="90.00" x2="642.60" y2="108.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="108.00" x2="12.60" y2="126.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="108.00" x2="205.80" y2="126.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="108.00" x2="642.60" y2="126.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="126.00" x2="12.60" y2="144.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="126.00" x2="205.80" y2="144.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="126.00" x2="642.60" y2="144.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="144.00" x2="12.60" y2="162.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="144.00" x2="205.80" y2="162.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="144.00" x2="642.60" y2="162.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="162.00" x2="12.60" y2="180.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="162.00" x2="205.80" y2="180.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="162.00" x2="642.60" y2="180.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="180.00" x2="12.60" y2="198.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="180.00" x2="205.80" y2="198.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="180.00" x2="642.60" y2="198.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="198.00" x2="12.60" y2="216.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="198.00" x2="205.80" y2="216.00" stroke="#292e42" stroke-width="1"/>
+<line x1="12.60" y1="216.00" x2="12.60" y2="234.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="216.00" x2="205.80" y2="234.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="216.00" x2="642.60" y2="234.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="234.00" x2="12.60" y2="252.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="234.00" x2="205.80" y2="252.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="234.00" x2="642.60" y2="252.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="252.00" x2="12.60" y2="270.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="252.00" x2="205.80" y2="270.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="252.00" x2="642.60" y2="270.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="270.00" x2="12.60" y2="288.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="270.00" x2="205.80" y2="288.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="270.00" x2="642.60" y2="288.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="288.00" x2="12.60" y2="306.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="288.00" x2="205.80" y2="306.00" stroke="#292e42" stroke-width="1"/>
+<path d="M642.60,288.00 V306.00 M642.60,297.00 H646.80" fill="none" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="646.80" y1="297.00" x2="655.20" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="655.20" y1="297.00" x2="663.60" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="663.60" y1="297.00" x2="672.00" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="672.00" y1="297.00" x2="680.40" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="680.40" y1="297.00" x2="688.80" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="688.80" y1="297.00" x2="697.20" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="697.20" y1="297.00" x2="705.60" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="705.60" y1="297.00" x2="714.00" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="714.00" y1="297.00" x2="722.40" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="722.40" y1="297.00" x2="730.80" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="730.80" y1="297.00" x2="739.20" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="739.20" y1="297.00" x2="747.60" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="747.60" y1="297.00" x2="756.00" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="756.00" y1="297.00" x2="764.40" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="764.40" y1="297.00" x2="772.80" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="772.80" y1="297.00" x2="781.20" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="781.20" y1="297.00" x2="789.60" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="789.60" y1="297.00" x2="798.00" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="798.00" y1="297.00" x2="806.40" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="806.40" y1="297.00" x2="814.80" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="814.80" y1="297.00" x2="823.20" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="823.20" y1="297.00" x2="831.60" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="831.60" y1="297.00" x2="840.00" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="840.00" y1="297.00" x2="848.40" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="848.40" y1="297.00" x2="856.80" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="856.80" y1="297.00" x2="865.20" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="865.20" y1="297.00" x2="873.60" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="873.60" y1="297.00" x2="882.00" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="882.00" y1="297.00" x2="890.40" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="890.40" y1="297.00" x2="898.80" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="898.80" y1="297.00" x2="907.20" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="907.20" y1="297.00" x2="915.60" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="915.60" y1="297.00" x2="924.00" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="924.00" y1="297.00" x2="932.40" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="932.40" y1="297.00" x2="940.80" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="940.80" y1="297.00" x2="949.20" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="949.20" y1="297.00" x2="957.60" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="957.60" y1="297.00" x2="966.00" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="966.00" y1="297.00" x2="974.40" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="974.40" y1="297.00" x2="982.80" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="982.80" y1="297.00" x2="991.20" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="991.20" y1="297.00" x2="999.60" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="999.60" y1="297.00" x2="1008.00" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="1008.00" y1="297.00" x2="1016.40" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="1016.40" y1="297.00" x2="1024.80" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="1024.80" y1="297.00" x2="1033.20" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="1033.20" y1="297.00" x2="1041.60" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="1041.60" y1="297.00" x2="1050.00" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="1050.00" y1="297.00" x2="1058.40" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="1058.40" y1="297.00" x2="1066.80" y2="297.00" stroke="#292e42" stroke-width="1"/>
+<line x1="12.60" y1="306.00" x2="12.60" y2="324.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="306.00" x2="205.80" y2="324.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="306.00" x2="642.60" y2="324.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="324.00" x2="12.60" y2="342.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="324.00" x2="205.80" y2="342.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="324.00" x2="642.60" y2="342.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="342.00" x2="12.60" y2="360.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="342.00" x2="205.80" y2="360.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="342.00" x2="642.60" y2="360.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="360.00" x2="12.60" y2="378.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="360.00" x2="205.80" y2="378.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="360.00" x2="642.60" y2="378.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="378.00" x2="12.60" y2="396.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="378.00" x2="205.80" y2="396.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="378.00" x2="642.60" y2="396.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="396.00" x2="12.60" y2="414.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="396.00" x2="205.80" y2="414.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="396.00" x2="642.60" y2="414.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="414.00" x2="12.60" y2="432.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="414.00" x2="205.80" y2="432.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="414.00" x2="642.60" y2="432.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="432.00" x2="12.60" y2="450.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="432.00" x2="205.80" y2="450.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="432.00" x2="642.60" y2="450.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="450.00" x2="12.60" y2="468.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="450.00" x2="205.80" y2="468.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="450.00" x2="642.60" y2="468.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="468.00" x2="12.60" y2="486.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="468.00" x2="205.80" y2="486.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="468.00" x2="642.60" y2="486.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="486.00" x2="12.60" y2="504.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="486.00" x2="205.80" y2="504.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="486.00" x2="642.60" y2="504.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="504.00" x2="12.60" y2="522.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="504.00" x2="205.80" y2="522.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="504.00" x2="642.60" y2="522.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="522.00" x2="12.60" y2="540.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="522.00" x2="205.80" y2="540.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="522.00" x2="642.60" y2="540.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="540.00" x2="12.60" y2="558.00" stroke="#292e42" stroke-width="1"/>
+<line x1="16.80" y1="549.00" x2="25.20" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="25.20" y1="549.00" x2="33.60" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="33.60" y1="549.00" x2="42.00" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="42.00" y1="549.00" x2="50.40" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="50.40" y1="549.00" x2="58.80" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="58.80" y1="549.00" x2="67.20" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="67.20" y1="549.00" x2="75.60" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="75.60" y1="549.00" x2="84.00" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="84.00" y1="549.00" x2="92.40" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="92.40" y1="549.00" x2="100.80" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="100.80" y1="549.00" x2="109.20" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="109.20" y1="549.00" x2="117.60" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="117.60" y1="549.00" x2="126.00" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="126.00" y1="549.00" x2="134.40" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="134.40" y1="549.00" x2="142.80" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="142.80" y1="549.00" x2="151.20" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="151.20" y1="549.00" x2="159.60" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="159.60" y1="549.00" x2="168.00" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="168.00" y1="549.00" x2="176.40" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="176.40" y1="549.00" x2="184.80" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="184.80" y1="549.00" x2="193.20" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="193.20" y1="549.00" x2="201.60" y2="549.00" stroke="#292e42" stroke-width="1"/>
+<line x1="205.80" y1="540.00" x2="205.80" y2="558.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="540.00" x2="642.60" y2="558.00" stroke="#7aa2f7" stroke-width="1"/>
+<line x1="12.60" y1="558.00" x2="12.60" y2="576.00" stroke="#292e42" stroke-width="1"/>
+<rect x="168.50" y="563.30" width="7.39" height="2.35" rx="0.8" fill="#848eb8"/>
+<path d="M169.10,566.66 h6.19 v5.21 a1,1 0 0,1 -1,1 h-4.19 a1,1 0 0,1 -1,-1 z M170.87,568.22 v1.2 h2.66 v-1.2 z" fill="#848eb8" fill-rule="evenodd"/>
+<line x1="205.80" y1="558.00" x2="205.80" y2="576.00" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="558.00" x2="642.60" y2="576.00" stroke="#7aa2f7" stroke-width="1"/>
+<path d="M12.60,576.00 V581.22 Q12.60,585.00 16.38,585.00 H16.80" fill="none" stroke="#292e42" stroke-width="1"/>
+<line x1="16.80" y1="585.00" x2="25.20" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="25.20" y1="585.00" x2="33.60" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="33.60" y1="585.00" x2="42.00" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="42.00" y1="585.00" x2="50.40" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="50.40" y1="585.00" x2="58.80" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="58.80" y1="585.00" x2="67.20" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="67.20" y1="585.00" x2="75.60" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="75.60" y1="585.00" x2="84.00" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="84.00" y1="585.00" x2="92.40" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="92.40" y1="585.00" x2="100.80" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="100.80" y1="585.00" x2="109.20" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="109.20" y1="585.00" x2="117.60" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="117.60" y1="585.00" x2="126.00" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="126.00" y1="585.00" x2="134.40" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="134.40" y1="585.00" x2="142.80" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="142.80" y1="585.00" x2="151.20" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="151.20" y1="585.00" x2="159.60" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="159.60" y1="585.00" x2="168.00" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="168.00" y1="585.00" x2="176.40" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="176.40" y1="585.00" x2="184.80" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="184.80" y1="585.00" x2="193.20" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<line x1="193.20" y1="585.00" x2="201.60" y2="585.00" stroke="#292e42" stroke-width="1"/>
+<path d="M201.60,585.00 H202.02 Q205.80,585.00 205.80,581.22 V576.00" fill="none" stroke="#292e42" stroke-width="1"/>
+<line x1="642.60" y1="576.00" x2="642.60" y2="594.00" stroke="#7aa2f7" stroke-width="1"/>
+<text x="210.00" y="13.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">test</text>
+<text x="252.00" y="13.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ssh</text>
+<text x="277.20" y="13.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">::tests::glo</text>
+<text x="420.00" y="13.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ssh</text>
+<text x="571.20" y="13.50" fill="#848eb8" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" font-weight="700">14/14</text>
+<text x="646.80" y="13.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">ptimize resources usage, Implement global search f</text>
+<text x="25.20" y="31.50" fill="#848eb8" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" font-weight="700">◇ ops</text>
+<text x="210.00" y="31.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">test paths::tests::socket_path_within_limit_checks_</text>
+<text x="646.80" y="31.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">unctionality and synchronized typing in termul</text>
+<text x="210.00" y="49.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">limit ...</text>
+<text x="294.00" y="49.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ok</text>
+<text x="646.80" y="49.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">5bdfe26</text>
+<text x="714.00" y="49.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">feat: add confirmation for pasting newline</text>
+<text x="25.20" y="67.50" fill="#7dcfff" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" font-weight="700">◆ PINNED</text>
+<text x="210.00" y="67.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">test config::tests::defaults_and_duration_parsing .</text>
+<text x="646.80" y="67.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">s and enhance window/tab management</text>
+<text x="33.60" y="85.50" fill="#565f89" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">1</text>
+<text x="50.40" y="85.50" fill="#7dcfff" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">◆</text>
+<text x="67.20" y="85.50" fill="#848eb8" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">termul</text>
+<text x="126.00" y="85.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">★</text>
+<text x="210.00" y="85.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">..</text>
+<text x="235.20" y="85.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ok</text>
+<text x="646.80" y="85.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">6653227</text>
+<text x="714.00" y="85.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">Add tab movement and pane management featu</text>
+<text x="25.20" y="103.50" fill="#565f89" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" font-weight="700">TABS</text>
+<text x="210.00" y="103.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">test</text>
+<text x="252.00" y="103.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ssh</text>
+<text x="277.20" y="103.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">::tests::parses_attached_flag_values_and_us</text>
+<text x="646.80" y="103.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">res</text>
+<text x="16.80" y="121.50" fill="#16161e" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" font-weight="700">▸ 2 termul · dev</text>
+<text x="159.60" y="121.50" fill="#16161e" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">·3</text>
+<text x="210.00" y="121.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">er_at ...</text>
+<text x="294.00" y="121.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ok</text>
+<text x="646.80" y="121.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">c418d45</text>
+<text x="714.00" y="121.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">feat: add &#39;keys&#39; and &#39;man&#39; commands to CLI</text>
+<text x="210.00" y="139.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">test config::tests::nerd_fonts_accepts_booleans_and</text>
+<text x="646.80" y="139.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">; implement man page generation</text>
+<text x="210.00" y="157.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">_strings ...</text>
+<text x="319.20" y="157.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ok</text>
+<text x="646.80" y="157.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">f10da64</text>
+<text x="714.00" y="157.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">Enhance end-to-end tests for termul: impro</text>
+<text x="210.00" y="175.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">test</text>
+<text x="252.00" y="175.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ssh</text>
+<text x="277.20" y="175.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">::tests::parses_combined_flags_and_value_fl</text>
+<text x="646.80" y="175.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">ve temp directory handling, capture daemon logs, a</text>
+<text x="210.00" y="193.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ags ...</text>
+<text x="277.20" y="193.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ok</text>
+<text x="646.80" y="193.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">nd add favorite CRUD operations</text>
+<text x="210.00" y="211.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">test</text>
+<text x="252.00" y="211.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ssh</text>
+<text x="277.20" y="211.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">::tests::parses_ipv6_uris_multi_at_users_an</text>
+<text x="638.40" y="211.50" fill="#7aa2f7" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" font-weight="700">◂</text>
+<text x="646.80" y="211.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">546f58a</text>
+<text x="714.00" y="211.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">bump</text>
+<text x="210.00" y="229.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">d_edge_cases ...</text>
+<text x="352.80" y="229.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ok</text>
+<text x="646.80" y="229.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">c47a43f</text>
+<text x="714.00" y="229.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">init</text>
+<text x="210.00" y="247.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">test</text>
+<text x="252.00" y="247.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ssh</text>
+<text x="277.20" y="247.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">::tests::parses_end_of_options_marker ...</text>
+<text x="630.00" y="247.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">o</text>
+<text x="646.80" y="247.50" fill="#7dcfff" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" font-weight="700" opacity="0.62">termul</text>
+<text x="705.60" y="247.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" font-weight="700" opacity="0.62">❯</text>
+<text x="210.00" y="265.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">k</text>
+<text x="210.00" y="283.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">test</text>
+<text x="252.00" y="283.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ssh</text>
+<text x="277.20" y="283.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">::tests::parses_</text>
+<text x="411.60" y="283.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ssh</text>
+<text x="436.80" y="283.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">_config_hosts_ignoring_w</text>
+<text x="210.00" y="301.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ildcards_and_equals_variants ...</text>
+<text x="487.20" y="301.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ok</text>
+<text x="210.00" y="319.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">test</text>
+<text x="252.00" y="319.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ssh</text>
+<text x="277.20" y="319.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">::tests::parses_wrappers ...</text>
+<text x="520.80" y="319.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ok</text>
+<text x="646.80" y="319.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">Windows:</text>
+<text x="210.00" y="337.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">test</text>
+<text x="252.00" y="337.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ssh</text>
+<text x="277.20" y="337.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">::tests::parses_simple_</text>
+<text x="470.40" y="337.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ssh</text>
+<text x="504.00" y="337.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">...</text>
+<text x="537.60" y="337.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ok</text>
+<text x="680.40" y="337.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">main (1 active tab(s))</text>
+<text x="210.00" y="355.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">test</text>
+<text x="252.00" y="355.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ssh</text>
+<text x="277.20" y="355.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">::tests::ignores_non_</text>
+<text x="453.60" y="355.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ssh</text>
+<text x="478.80" y="355.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">_commands ...</text>
+<text x="596.40" y="355.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ok</text>
+<text x="663.60" y="355.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">* ops (2 active tab(s))</text>
+<text x="210.00" y="373.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">test</text>
+<text x="252.00" y="373.50" fill="#e0af68" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ssh</text>
+<text x="277.20" y="373.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">::tests::loads_</text>
+<text x="403.20" y="373.50" fill="#16161e" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" font-weight="700">ssh</text>
+<text x="428.40" y="373.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">_config_includes_with_cyc</text>
+<text x="210.00" y="391.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">le_guard ...</text>
+<text x="319.20" y="391.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ok</text>
+<text x="646.80" y="391.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">Active Tabs in &#39;ops&#39;:</text>
+<text x="210.00" y="409.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">test config::tests::padding_config_defaults_clampin</text>
+<text x="680.40" y="409.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">[pinned] termul [1 split(s)]</text>
+<text x="210.00" y="427.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">g_layout_and_toml_roundtrip ...</text>
+<text x="478.80" y="427.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ok</text>
+<text x="663.60" y="427.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">&gt; termul · dev [3 split(s)]</text>
+<text x="210.00" y="445.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">test config::tests::duration_trimming_clamping_and_</text>
+<text x="210.00" y="463.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">load_checked ...</text>
+<text x="352.80" y="463.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ok</text>
+<text x="646.80" y="463.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">Archived Tabs: 1</text>
+<text x="210.00" y="481.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">test config::tests::key_binding_list_and_new_tmux_c</text>
+<text x="663.60" y="481.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">○ cold notes (ops)</text>
+<text x="210.00" y="499.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">onfig_options ...</text>
+<text x="361.20" y="499.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ok</text>
+<text x="646.80" y="517.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">Favorites: 1</text>
+<text x="210.00" y="535.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">test result:</text>
+<text x="319.20" y="535.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">ok</text>
+<text x="336.00" y="535.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">. 25 passed; 0 failed; 0 ignored; 0</text>
+<text x="663.60" y="535.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" opacity="0.62">★ api (1 split(s))</text>
+<text x="210.00" y="553.50" fill="#c0caf5" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">measured; 0 filtered out; finished in 0.00s</text>
+<text x="646.80" y="553.50" fill="#7dcfff" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" font-weight="700" opacity="0.62">termul</text>
+<text x="705.60" y="553.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" font-weight="700" opacity="0.62">❯</text>
+<text x="25.20" y="571.50" fill="#565f89" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">★</text>
+<text x="184.80" y="571.50" fill="#848eb8" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve">1</text>
+<text x="210.00" y="589.50" fill="#7dcfff" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" font-weight="700">termul</text>
+<text x="268.80" y="589.50" fill="#9ece6a" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13.5" xml:space="preserve" font-weight="700">❯</text>
+<rect x="445.20" y="1.00" width="2" height="16.00" fill="#7aa2f7" opacity="0.9"/>
+</g>
+</svg>

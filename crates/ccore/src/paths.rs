@@ -1,27 +1,45 @@
+//! Local filesystem path resolution and private directory checks.
+//!
+//! What this module does:
+//! - Computes default XDG/temp paths for `termul`'s Unix socket, PID file, lock file,
+//!   SQLite database, `config.toml`, and `setup-keys-state.toml`.
+//! - Verifies that private directories are real directories (not symlinks), owned by
+//!   the current user, and locked to `0o700` (without modifying shared `/tmp`).
+//!
+//! What this module refuses to do:
+//! - Does not read or write user file contents.
+//! - Does not follow symlinks or accept directories owned by another user.
+
 use std::ffi::{OsStr, OsString};
 use std::fs::DirBuilder;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-/// Maximum usable Unix socket path length excluding trailing NUL (`sun_path` is 104 on macOS, 108 on Linux).
+/// Maximum usable Unix domain socket path length excluding the trailing NUL byte
+/// (`sun_path` is 104 bytes on macOS and 108 bytes on Linux).
 pub const MAX_SOCKET_PATH_BYTES: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
 
 fn current_uid() -> u32 {
+    // OS CALL: POSIX `geteuid(2)` returns the effective numeric user ID of this process.
+    // SAFETY: `geteuid` takes no pointers and cannot fail.
     unsafe { libc::geteuid() }
 }
 
-fn abs_env_path(var: &str) -> Option<PathBuf> {
-    std::env::var_os(var)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
+fn read_absolute_env_path(var_name: &str) -> Option<PathBuf> {
+    let raw = std::env::var_os(var_name)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        None
+    }
 }
 
-/// True when `path` is short enough to be bound as a Unix domain socket on this
-/// platform. Exposed so callers that choose a socket path (notably tests and
-/// anyone honoring a `TERMUL_SOCKET` override) can validate before `bind` fails
-/// with an opaque OS error.
+/// Returns `true` when `path` fits inside the platform's Unix socket `sun_path` limit.
 pub fn socket_path_within_limit(path: &Path) -> bool {
     path.as_os_str().as_encoded_bytes().len() <= MAX_SOCKET_PATH_BYTES
 }
@@ -39,35 +57,39 @@ fn is_known_shared_temp_dir(dir: &Path) -> bool {
         || cleaned == sys_tmp
 }
 
-/// Resolves the daemon Unix socket path following XDG conventions with `TERMUL_SOCKET` override.
-/// Does not create directories as a side effect; callers binding the socket should call
-/// `ensure_dir_mode(parent, 0o700)`.
+/// Resolves the daemon Unix socket path (`TERMUL_SOCKET` override, `XDG_RUNTIME_DIR`,
+/// `$TMPDIR/termul-<uid>/termul.sock`, or `/tmp/termul-<uid>/termul.sock`).
+/// Does not create directories.
 pub fn socket_path() -> PathBuf {
-    if let Some(over) = std::env::var_os("TERMUL_SOCKET").filter(|v| !v.is_empty()) {
-        return PathBuf::from(over);
+    if let Some(override_path) = std::env::var_os("TERMUL_SOCKET") {
+        if !override_path.is_empty() {
+            return PathBuf::from(override_path);
+        }
     }
 
-    if let Some(runtime) = abs_env_path("XDG_RUNTIME_DIR") {
-        let candidate = runtime.join("termul.sock");
+    if let Some(runtime_dir) = read_absolute_env_path("XDG_RUNTIME_DIR") {
+        let candidate = runtime_dir.join("termul.sock");
         if socket_path_within_limit(&candidate) {
             return candidate;
         }
     }
 
     let uid = current_uid();
-    let tmp = abs_env_path("TMPDIR").unwrap_or_else(std::env::temp_dir);
-    let candidate = tmp.join(format!("termul-{uid}")).join("termul.sock");
+    let tmp_dir = match read_absolute_env_path("TMPDIR") {
+        Some(dir) => dir,
+        None => std::env::temp_dir(),
+    };
+    let candidate = tmp_dir.join(format!("termul-{uid}")).join("termul.sock");
     if socket_path_within_limit(&candidate) {
         return candidate;
     }
 
-    // Fallback to short `/tmp/termul-{uid}/termul.sock` so macOS 104-byte `SUN_LEN` is respected.
     PathBuf::from("/tmp")
         .join(format!("termul-{uid}"))
         .join("termul.sock")
 }
 
-/// Computes the daemon PID file path corresponding to `sock` without clobbering `sock`.
+/// Computes the daemon PID file path corresponding to `sock` without overwriting `sock`.
 pub fn pid_path_for_socket(sock: &Path) -> PathBuf {
     if sock.extension() == Some(OsStr::new("sock")) {
         sock.with_extension("pid")
@@ -78,42 +100,74 @@ pub fn pid_path_for_socket(sock: &Path) -> PathBuf {
     }
 }
 
+/// Computes the daemon advisory lock file path corresponding to `sock`.
+pub fn lock_path_for_socket(sock: &Path) -> PathBuf {
+    if sock.extension() == Some(OsStr::new("sock")) {
+        sock.with_extension("lock")
+    } else {
+        let mut os = OsString::from(sock.as_os_str());
+        os.push(".lock");
+        PathBuf::from(os)
+    }
+}
+
 /// Resolves the daemon PID file path next to `socket_path()`.
 pub fn pid_path() -> PathBuf {
     pid_path_for_socket(&socket_path())
 }
 
-/// Resolves the SQLite database path (`~/.local/share/termul/state.db` or `TERMUL_DB`).
+/// Resolves the SQLite database path (`TERMUL_DB` override, `XDG_DATA_HOME`,
+/// or `~/.local/share/termul/state.db`).
 pub fn db_path() -> PathBuf {
-    if let Some(over) = std::env::var_os("TERMUL_DB").filter(|v| !v.is_empty()) {
-        return PathBuf::from(over);
+    if let Some(override_path) = std::env::var_os("TERMUL_DB") {
+        if !override_path.is_empty() {
+            return PathBuf::from(override_path);
+        }
     }
 
     let uid = current_uid();
-    let data_home = abs_env_path("XDG_DATA_HOME")
-        .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("share")))
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("termul-data-{uid}")));
-
+    let data_home = match read_absolute_env_path("XDG_DATA_HOME") {
+        Some(dir) => dir,
+        None => match dirs::home_dir() {
+            Some(home) => home.join(".local").join("share"),
+            None => std::env::temp_dir().join(format!("termul-data-{uid}")),
+        },
+    };
     data_home.join("termul").join("state.db")
 }
 
-/// Resolves the TOML config path (`~/.config/termul/config.toml` or `TERMUL_CONFIG`).
+/// Resolves the TOML config path (`TERMUL_CONFIG` override, `XDG_CONFIG_HOME`,
+/// or `~/.config/termul/config.toml`).
 pub fn config_path() -> PathBuf {
-    if let Some(over) = std::env::var_os("TERMUL_CONFIG").filter(|v| !v.is_empty()) {
-        return PathBuf::from(over);
+    if let Some(override_path) = std::env::var_os("TERMUL_CONFIG") {
+        if !override_path.is_empty() {
+            return PathBuf::from(override_path);
+        }
     }
 
     let uid = current_uid();
-    let config_home = abs_env_path("XDG_CONFIG_HOME")
-        .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("termul-config-{uid}")));
-
+    let config_home = match read_absolute_env_path("XDG_CONFIG_HOME") {
+        Some(dir) => dir,
+        None => match dirs::home_dir() {
+            Some(home) => home.join(".config"),
+            None => std::env::temp_dir().join(format!("termul-config-{uid}")),
+        },
+    };
     config_home.join("termul").join("config.toml")
 }
 
-/// Ensures `dir` exists, verifies it is not a symlink and is owned by the current user,
-/// and applies `mode`. Shared sticky temp roots (e.g. `/tmp`) are verified as directories
-/// without modifying their permissions.
+/// Resolves the `setup-keys-state.toml` path next to `config_path()`.
+pub fn setup_keys_state_path() -> PathBuf {
+    let cfg = config_path();
+    let parent = match cfg.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    parent.join("setup-keys-state.toml")
+}
+
+/// Ensures `dir` exists, is not a symlink, is owned by the current user, and has `mode`.
+/// Shared sticky temp roots (such as `/tmp`) are checked without changing their permissions.
 pub fn ensure_dir_mode(dir: &Path, mode: u32) -> io::Result<()> {
     if dir.as_os_str().is_empty() {
         return Ok(());
@@ -142,8 +196,8 @@ pub fn ensure_dir_mode(dir: &Path, mode: u32) -> io::Result<()> {
                     ),
                 ));
             }
+            // Sticky bit (0o1000) indicates a shared directory; leave permissions untouched.
             if (meta.mode() & 0o1000) != 0 {
-                // Sticky shared directory; do not chmod it.
                 return Ok(());
             }
             if meta.uid() != uid {
@@ -205,11 +259,10 @@ mod tests {
 
     #[test]
     fn ensure_dir_mode_rejects_symlinks_and_preserves_tmp() {
-        // `/tmp` must succeed without chmodding `/tmp`.
         ensure_dir_mode(Path::new("/tmp"), 0o700).unwrap();
         ensure_dir_mode(Path::new(""), 0o700).unwrap();
 
-        let base = std::env::temp_dir().join(format!("termul-paths-test-{}", uuid::Uuid::new_v4()));
+        let base = std::env::temp_dir().join(format!("ccore-paths-test-{}", uuid::Uuid::new_v4()));
         let priv_dir = base.join("priv");
         ensure_dir_mode(&priv_dir, 0o700).unwrap();
         let meta = std::fs::symlink_metadata(&priv_dir).unwrap();

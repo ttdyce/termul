@@ -1,8 +1,7 @@
 use anyhow::{anyhow, Result};
-use clap::ValueEnum;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalKind {
     Ghostty,
     Wezterm,
@@ -11,7 +10,81 @@ pub enum TerminalKind {
     Iterm2,
 }
 
+impl TerminalKind {
+    pub fn supports_auto_apply(self) -> bool {
+        matches!(self, Self::Ghostty | Self::Kitty | Self::Alacritty)
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Ghostty => "Ghostty",
+            Self::Wezterm => "WezTerm",
+            Self::Kitty => "Kitty",
+            Self::Alacritty => "Alacritty",
+            Self::Iterm2 => "iTerm2",
+        }
+    }
+
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            Self::Ghostty => "ghostty",
+            Self::Wezterm => "wezterm",
+            Self::Kitty => "kitty",
+            Self::Alacritty => "alacritty",
+            Self::Iterm2 => "iterm2",
+        }
+    }
+
+    pub fn as_managed(self) -> Option<ccore::terminal_config::ManagedTerminal> {
+        match self {
+            Self::Ghostty => Some(ccore::terminal_config::ManagedTerminal::Ghostty),
+            Self::Kitty => Some(ccore::terminal_config::ManagedTerminal::Kitty),
+            Self::Alacritty => Some(ccore::terminal_config::ManagedTerminal::Alacritty),
+            Self::Wezterm | Self::Iterm2 => None,
+        }
+    }
+}
+
+pub const SETUP_KEYS_VERSION: u32 = 2;
+
 const MARKER: &str = "termul Cmd shortcut passthrough";
+
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+/// Returns a deterministic version identifier covering `SETUP_KEYS_VERSION` and
+/// every binding definition in `BINDINGS`.
+pub fn setup_keys_version_id() -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for spec in &BINDINGS {
+        for field in [
+            spec.label,
+            spec.csi_suffix,
+            spec.alacritty_key,
+            spec.alacritty_mods,
+            spec.ghostty_line,
+            spec.kitty_line,
+        ] {
+            fnv1a_update(&mut hash, field.as_bytes());
+            fnv1a_update(&mut hash, &[0xff]);
+        }
+    }
+    format!("v{SETUP_KEYS_VERSION}-{hash:016x}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupKeysCheck {
+    pub terminal: TerminalKind,
+    pub config_path: PathBuf,
+    pub file_exists: bool,
+    pub missing: Vec<&'static str>,
+    pub already_present: Vec<&'static str>,
+    pub conflicts: Vec<String>,
+}
 
 struct KeyBindingSpec {
     label: &'static str,
@@ -22,7 +95,7 @@ struct KeyBindingSpec {
     kitty_line: &'static str,
 }
 
-const BINDINGS: [KeyBindingSpec; 9] = [
+const BINDINGS: [KeyBindingSpec; 10] = [
     KeyBindingSpec {
         label: "Cmd+P",
         csi_suffix: "[112;9u",
@@ -95,6 +168,14 @@ const BINDINGS: [KeyBindingSpec; 9] = [
         ghostty_line: r"keybind = ctrl+shift+tab=text:\x1b[9;6u",
         kitty_line: r"map ctrl+shift+tab send_text all \x1b[9;6u",
     },
+    KeyBindingSpec {
+        label: "Shift+Enter",
+        csi_suffix: "[13;2u",
+        alacritty_key: "Return",
+        alacritty_mods: "Shift",
+        ghostty_line: r"keybind = shift+enter=text:\x1b[13;2u",
+        kitty_line: r"map shift+enter send_text all \x1b[13;2u",
+    },
 ];
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -118,6 +199,7 @@ keybind = super+comma=text:\x1b[44;9u
 keybind = alt+tab=text:\x1b[9;3u
 keybind = ctrl+tab=text:\x1b[9;5u
 keybind = ctrl+shift+tab=text:\x1b[9;6u
+keybind = shift+enter=text:\x1b[13;2u
 "#
         }
         TerminalKind::Kitty => {
@@ -131,6 +213,7 @@ map cmd+comma send_text all \x1b[44;9u
 map opt+tab send_text all \x1b[9;3u
 map ctrl+tab send_text all \x1b[9;5u
 map ctrl+shift+tab send_text all \x1b[9;6u
+map shift+enter send_text all \x1b[13;2u
 "#
         }
         TerminalKind::Wezterm => {
@@ -144,6 +227,7 @@ map ctrl+shift+tab send_text all \x1b[9;6u
 { key = "Tab", mods = "ALT", action = wezterm.action.SendString("\x1b[9;3u") },
 { key = "Tab", mods = "CTRL", action = wezterm.action.SendString("\x1b[9;5u") },
 { key = "Tab", mods = "CTRL|SHIFT", action = wezterm.action.SendString("\x1b[9;6u") },
+{ key = "Enter", mods = "SHIFT", action = wezterm.action.SendString("\x1b[13;2u") },
 "#
         }
         TerminalKind::Alacritty => {
@@ -192,6 +276,11 @@ chars = "\u001b[9;5u"
 key = "Tab"
 mods = "Control|Shift"
 chars = "\u001b[9;6u"
+
+[[keyboard.bindings]]
+key = "Return"
+mods = "Shift"
+chars = "\u001b[13;2u"
 "#
         }
         TerminalKind::Iterm2 => {
@@ -206,76 +295,34 @@ chars = "\u001b[9;6u"
 #   Opt+Tab        -> [9;3u
 #   Ctrl+Tab       -> [9;5u
 #   Ctrl+Shift+Tab -> [9;6u
+#   Shift+Enter    -> [13;2u
 "#
         }
     }
 }
 
-fn xdg_config_base(home: &Path) -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        let p = PathBuf::from(xdg);
-        if p.is_absolute() {
-            return p;
-        }
-    }
-    home.join(".config")
-}
-
 pub fn default_config_path(terminal: TerminalKind) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let cfg_base = xdg_config_base(&home);
     match terminal {
-        TerminalKind::Ghostty => {
-            let xdg_path = cfg_base.join("ghostty").join("config");
-            #[cfg(target_os = "macos")]
-            {
-                let mac_path = home
-                    .join("Library")
-                    .join("Application Support")
-                    .join("com.mitchellh.ghostty")
-                    .join("config");
-                if mac_path.exists() || !xdg_path.exists() {
-                    return Some(mac_path);
-                }
-            }
-            Some(xdg_path)
-        }
-        TerminalKind::Kitty => Some(cfg_base.join("kitty").join("kitty.conf")),
-        TerminalKind::Wezterm => Some(cfg_base.join("wezterm").join("wezterm.lua")),
-        TerminalKind::Alacritty => Some(cfg_base.join("alacritty").join("alacritty.toml")),
+        TerminalKind::Ghostty => ccore::terminal_config::resolve_managed_config_path(
+            ccore::terminal_config::ManagedTerminal::Ghostty,
+        ),
+        TerminalKind::Kitty => ccore::terminal_config::resolve_managed_config_path(
+            ccore::terminal_config::ManagedTerminal::Kitty,
+        ),
+        TerminalKind::Alacritty => ccore::terminal_config::resolve_managed_config_path(
+            ccore::terminal_config::ManagedTerminal::Alacritty,
+        ),
+        TerminalKind::Wezterm => ccore::terminal_config::resolve_wezterm_config_path(),
         TerminalKind::Iterm2 => None,
-    }
-}
-
-fn ensure_parent_dir(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    Ok(())
-}
-
-enum ExistingFile {
-    Missing,
-    Present(String),
-}
-
-fn read_existing_config(path: &Path) -> Result<ExistingFile> {
-    match std::fs::read_to_string(path) {
-        Ok(s) => Ok(ExistingFile::Present(s)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ExistingFile::Missing),
-        Err(e) => Err(anyhow!(
-            "refusing to overwrite {}: failed to read existing config ({e})",
-            path.display()
-        )),
     }
 }
 
 fn normalize_alacritty_key(key: &str) -> String {
     let lower = key.trim().to_ascii_lowercase();
-    if lower == "comma" {
-        ",".to_string()
-    } else {
-        lower
+    match lower.as_str() {
+        "comma" => ",".to_string(),
+        "enter" => "return".to_string(),
+        _ => lower,
     }
 }
 
@@ -582,32 +629,11 @@ fn insert_into_inline_alacritty_bindings(
     Some(updated)
 }
 
-fn apply_alacritty_config(path: &Path) -> Result<ApplyOutcome> {
-    let existing = match read_existing_config(path)? {
-        ExistingFile::Missing => {
-            ensure_parent_dir(path)?;
-            std::fs::write(path, snippet_for(TerminalKind::Alacritty))?;
-            return Ok(ApplyOutcome {
-                created: true,
-                added: BINDINGS.iter().map(|b| b.label).collect(),
-                already_present: Vec::new(),
-                conflicts: Vec::new(),
-            });
-        }
-        ExistingFile::Present(s) => s,
-    };
-
-    if existing.trim().is_empty() {
-        std::fs::write(path, snippet_for(TerminalKind::Alacritty))?;
-        return Ok(ApplyOutcome {
-            created: false,
-            added: BINDINGS.iter().map(|b| b.label).collect(),
-            already_present: Vec::new(),
-            conflicts: Vec::new(),
-        });
-    }
-
-    let parsed = toml::from_str::<toml::Value>(&existing).map_err(|err| {
+fn inspect_alacritty_existing(
+    existing: &str,
+    path: &Path,
+) -> Result<(Vec<&'static KeyBindingSpec>, Vec<&'static str>, Vec<String>)> {
+    let parsed = toml::from_str::<toml::Value>(existing).map_err(|err| {
         anyhow!(
             "refusing to modify {}: existing file is not valid TOML ({err})",
             path.display()
@@ -621,8 +647,9 @@ fn apply_alacritty_config(path: &Path) -> Result<ApplyOutcome> {
         .map(|v| v.as_slice())
         .unwrap_or(&[]);
 
-    let mut outcome = ApplyOutcome::default();
     let mut missing = Vec::new();
+    let mut already_present = Vec::new();
+    let mut conflicts = Vec::new();
 
     for spec in &BINDINGS {
         let expected_chars = format!("\u{001b}{}", spec.csi_suffix);
@@ -633,7 +660,7 @@ fn apply_alacritty_config(path: &Path) -> Result<ApplyOutcome> {
                 .is_some_and(|c| c == expected_chars)
         });
         if has_exact_chars {
-            outcome.already_present.push(spec.label);
+            already_present.push(spec.label);
             continue;
         }
 
@@ -659,7 +686,7 @@ fn apply_alacritty_config(path: &Path) -> Result<ApplyOutcome> {
         });
 
         if has_conflict {
-            outcome.conflicts.push(format!(
+            conflicts.push(format!(
                 "{} ({} + {}) is already bound in {}; skipped",
                 spec.label,
                 spec.alacritty_key,
@@ -672,15 +699,141 @@ fn apply_alacritty_config(path: &Path) -> Result<ApplyOutcome> {
         missing.push(spec);
     }
 
+    Ok((missing, already_present, conflicts))
+}
+
+fn inspect_line_based_existing(
+    existing: &str,
+) -> (Vec<&'static KeyBindingSpec>, Vec<&'static str>) {
+    let active_lines: Vec<&str> = existing
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+
+    let mut missing = Vec::new();
+    let mut already_present = Vec::new();
+    for spec in &BINDINGS {
+        if active_lines.iter().any(|l| l.contains(spec.csi_suffix)) {
+            already_present.push(spec.label);
+        } else {
+            missing.push(spec);
+        }
+    }
+    (missing, already_present)
+}
+
+fn plan_inspect_terminal_config(
+    terminal: TerminalKind,
+    path: &Path,
+    existing: Option<&str>,
+) -> Result<SetupKeysCheck> {
+    if !terminal.supports_auto_apply() {
+        return Err(anyhow!(
+            "automatic apply is not supported for {:?}",
+            terminal
+        ));
+    }
+
+    match (terminal, existing) {
+        (_, None) => Ok(SetupKeysCheck {
+            terminal,
+            config_path: path.to_path_buf(),
+            file_exists: false,
+            missing: BINDINGS.iter().map(|b| b.label).collect(),
+            already_present: Vec::new(),
+            conflicts: Vec::new(),
+        }),
+        (TerminalKind::Alacritty, Some(s)) if s.trim().is_empty() => Ok(SetupKeysCheck {
+            terminal,
+            config_path: path.to_path_buf(),
+            file_exists: true,
+            missing: BINDINGS.iter().map(|b| b.label).collect(),
+            already_present: Vec::new(),
+            conflicts: Vec::new(),
+        }),
+        (TerminalKind::Alacritty, Some(s)) => {
+            let (missing, already_present, conflicts) = inspect_alacritty_existing(s, path)?;
+            Ok(SetupKeysCheck {
+                terminal,
+                config_path: path.to_path_buf(),
+                file_exists: true,
+                missing: missing.into_iter().map(|b| b.label).collect(),
+                already_present,
+                conflicts,
+            })
+        }
+        (TerminalKind::Ghostty | TerminalKind::Kitty, Some(s)) => {
+            let (missing, already_present) = inspect_line_based_existing(s);
+            Ok(SetupKeysCheck {
+                terminal,
+                config_path: path.to_path_buf(),
+                file_exists: true,
+                missing: missing.into_iter().map(|b| b.label).collect(),
+                already_present,
+                conflicts: Vec::new(),
+            })
+        }
+        (TerminalKind::Wezterm | TerminalKind::Iterm2, _) => unreachable!(),
+    }
+}
+
+pub fn inspect_managed_terminal_config(terminal: TerminalKind) -> Result<SetupKeysCheck> {
+    let managed = terminal
+        .as_managed()
+        .ok_or_else(|| anyhow!("automatic apply is not supported for {:?}", terminal))?;
+    let (path, existing) = ccore::terminal_config::read_managed_terminal_config(managed)?;
+    plan_inspect_terminal_config(terminal, &path, existing.as_deref())
+}
+
+fn plan_apply_alacritty_config(
+    existing: Option<&str>,
+    path: &Path,
+) -> Result<(ApplyOutcome, Option<String>)> {
+    let existing = match existing {
+        None => {
+            return Ok((
+                ApplyOutcome {
+                    created: true,
+                    added: BINDINGS.iter().map(|b| b.label).collect(),
+                    already_present: Vec::new(),
+                    conflicts: Vec::new(),
+                },
+                Some(snippet_for(TerminalKind::Alacritty).to_string()),
+            ));
+        }
+        Some(s) => s,
+    };
+
+    if existing.trim().is_empty() {
+        return Ok((
+            ApplyOutcome {
+                created: false,
+                added: BINDINGS.iter().map(|b| b.label).collect(),
+                already_present: Vec::new(),
+                conflicts: Vec::new(),
+            },
+            Some(snippet_for(TerminalKind::Alacritty).to_string()),
+        ));
+    }
+
+    let (missing, already_present, conflicts) = inspect_alacritty_existing(existing, path)?;
+    let mut outcome = ApplyOutcome {
+        created: false,
+        added: Vec::new(),
+        already_present,
+        conflicts,
+    };
+
     if missing.is_empty() {
-        return Ok(outcome);
+        return Ok((outcome, None));
     }
 
     let table_block = format_alacritty_table_entries(&missing, !existing.contains(MARKER));
-    let append_candidate = append_with_separator(&existing, &table_block);
+    let append_candidate = append_with_separator(existing, &table_block);
     let updated = if toml::from_str::<toml::Value>(&append_candidate).is_ok() {
         append_candidate
-    } else if let Some(inline_candidate) = insert_into_inline_alacritty_bindings(&existing, &missing)
+    } else if let Some(inline_candidate) = insert_into_inline_alacritty_bindings(existing, &missing)
     {
         inline_candidate
     } else {
@@ -691,44 +844,39 @@ fn apply_alacritty_config(path: &Path) -> Result<ApplyOutcome> {
         ));
     };
 
-    std::fs::write(path, updated)?;
     outcome.added = missing.iter().map(|b| b.label).collect();
-    Ok(outcome)
+    Ok((outcome, Some(updated)))
 }
 
-fn apply_line_based_config(terminal: TerminalKind, path: &Path) -> Result<ApplyOutcome> {
-    let existing = match read_existing_config(path)? {
-        ExistingFile::Missing => {
-            ensure_parent_dir(path)?;
-            std::fs::write(path, snippet_for(terminal))?;
-            return Ok(ApplyOutcome {
-                created: true,
-                added: BINDINGS.iter().map(|b| b.label).collect(),
-                already_present: Vec::new(),
-                conflicts: Vec::new(),
-            });
+fn plan_apply_line_based_config(
+    terminal: TerminalKind,
+    existing: Option<&str>,
+) -> Result<(ApplyOutcome, Option<String>)> {
+    let existing = match existing {
+        None => {
+            return Ok((
+                ApplyOutcome {
+                    created: true,
+                    added: BINDINGS.iter().map(|b| b.label).collect(),
+                    already_present: Vec::new(),
+                    conflicts: Vec::new(),
+                },
+                Some(snippet_for(terminal).to_string()),
+            ));
         }
-        ExistingFile::Present(s) => s,
+        Some(s) => s,
     };
 
-    let active_lines: Vec<&str> = existing
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .collect();
-
-    let mut outcome = ApplyOutcome::default();
-    let mut missing = Vec::new();
-    for spec in &BINDINGS {
-        if active_lines.iter().any(|l| l.contains(spec.csi_suffix)) {
-            outcome.already_present.push(spec.label);
-        } else {
-            missing.push(spec);
-        }
-    }
+    let (missing, already_present) = inspect_line_based_existing(existing);
+    let mut outcome = ApplyOutcome {
+        created: false,
+        added: Vec::new(),
+        already_present,
+        conflicts: Vec::new(),
+    };
 
     if missing.is_empty() {
-        return Ok(outcome);
+        return Ok((outcome, None));
     }
 
     let mut block = String::new();
@@ -739,27 +887,226 @@ fn apply_line_based_config(terminal: TerminalKind, path: &Path) -> Result<ApplyO
         let line = match terminal {
             TerminalKind::Ghostty => spec.ghostty_line,
             TerminalKind::Kitty => spec.kitty_line,
-            _ => unreachable!("apply_line_based_config only handles Ghostty and Kitty"),
+            _ => unreachable!("plan_apply_line_based_config only handles Ghostty and Kitty"),
         };
         block.push_str(line);
         block.push('\n');
     }
 
-    let updated = append_with_separator(&existing, &block);
-    std::fs::write(path, updated)?;
+    let updated = append_with_separator(existing, &block);
     outcome.added = missing.iter().map(|b| b.label).collect();
-    Ok(outcome)
+    Ok((outcome, Some(updated)))
 }
 
-pub fn apply_terminal_config(terminal: TerminalKind, path: &Path) -> Result<ApplyOutcome> {
+fn plan_apply_terminal_config(
+    terminal: TerminalKind,
+    existing: Option<&str>,
+    path: &Path,
+) -> Result<(ApplyOutcome, Option<String>)> {
     match terminal {
-        TerminalKind::Alacritty => apply_alacritty_config(path),
-        TerminalKind::Ghostty | TerminalKind::Kitty => apply_line_based_config(terminal, path),
+        TerminalKind::Alacritty => plan_apply_alacritty_config(existing, path),
+        TerminalKind::Ghostty | TerminalKind::Kitty => {
+            plan_apply_line_based_config(terminal, existing)
+        }
         TerminalKind::Wezterm | TerminalKind::Iterm2 => Err(anyhow!(
             "automatic apply is not supported for {:?}",
             terminal
         )),
     }
+}
+
+pub fn apply_managed_terminal_config(terminal: TerminalKind) -> Result<ApplyOutcome> {
+    let managed = terminal
+        .as_managed()
+        .ok_or_else(|| anyhow!("automatic apply is not supported for {:?}", terminal))?;
+    let (path, existing) = ccore::terminal_config::read_managed_terminal_config(managed)?;
+    let (outcome, updated) = plan_apply_terminal_config(terminal, existing.as_deref(), &path)?;
+    if let Some(body) = updated {
+        ccore::terminal_config::write_managed_terminal_config(managed, &body)?;
+    }
+    Ok(outcome)
+}
+
+fn is_truthy_env(val: Option<&str>) -> bool {
+    let Some(v) = val else {
+        return false;
+    };
+    let trimmed = v.trim();
+    !trimmed.is_empty()
+        && trimmed != "0"
+        && !trimmed.eq_ignore_ascii_case("false")
+        && !trimmed.eq_ignore_ascii_case("no")
+}
+
+/// Detects the current outer terminal from environment variables.
+/// Returns `None` over SSH so we never prompt to edit local terminal config on a remote host.
+pub fn detect_current_terminal_with(mut get_var: impl FnMut(&str) -> Option<String>) -> Option<TerminalKind> {
+    if get_var("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
+        || get_var("SSH_TTY").is_some_and(|v| !v.is_empty())
+    {
+        return None;
+    }
+
+    let has = |get_var: &mut dyn FnMut(&str) -> Option<String>, name: &str| {
+        get_var(name).is_some_and(|v| !v.is_empty())
+    };
+    if has(&mut get_var, "GHOSTTY_RESOURCES_DIR") {
+        return Some(TerminalKind::Ghostty);
+    }
+    if has(&mut get_var, "KITTY_WINDOW_ID") {
+        return Some(TerminalKind::Kitty);
+    }
+    if has(&mut get_var, "ALACRITTY_WINDOW_ID")
+        || has(&mut get_var, "ALACRITTY_SOCKET")
+        || has(&mut get_var, "ALACRITTY_LOG")
+    {
+        return Some(TerminalKind::Alacritty);
+    }
+    if has(&mut get_var, "WEZTERM_EXECUTABLE") {
+        return Some(TerminalKind::Wezterm);
+    }
+    if has(&mut get_var, "ITERM_SESSION_ID") {
+        return Some(TerminalKind::Iterm2);
+    }
+
+    if let Some(tp) = get_var("TERM_PROGRAM") {
+        let lp = tp.to_ascii_lowercase();
+        if lp.contains("ghostty") {
+            return Some(TerminalKind::Ghostty);
+        }
+        if lp.contains("kitty") {
+            return Some(TerminalKind::Kitty);
+        }
+        if lp.contains("alacritty") {
+            return Some(TerminalKind::Alacritty);
+        }
+        if lp.contains("wezterm") {
+            return Some(TerminalKind::Wezterm);
+        }
+        if lp.contains("iterm") {
+            return Some(TerminalKind::Iterm2);
+        }
+    }
+
+    if let Some(term) = get_var("TERM") {
+        let lt = term.to_ascii_lowercase();
+        if lt.contains("ghostty") {
+            return Some(TerminalKind::Ghostty);
+        }
+        if lt.contains("kitty") {
+            return Some(TerminalKind::Kitty);
+        }
+        if lt.contains("alacritty") {
+            return Some(TerminalKind::Alacritty);
+        }
+    }
+
+    None
+}
+
+pub fn detect_current_terminal() -> Option<TerminalKind> {
+    detect_current_terminal_with(ccore::host_info::terminal_env_var)
+}
+
+pub fn setup_keys_state_path() -> PathBuf {
+    ccore::paths::setup_keys_state_path()
+}
+
+fn is_version_dismissed_in_toml(raw: &str, terminal: TerminalKind, version_id: &str) -> bool {
+    let Ok(val) = toml::from_str::<toml::Value>(raw) else {
+        return false;
+    };
+    val.get("dismissed")
+        .and_then(|d| d.get(terminal.cli_name()))
+        .and_then(|v| v.as_str())
+        .is_some_and(|saved| saved == version_id)
+}
+
+fn update_dismissed_toml(
+    existing_raw: Option<&str>,
+    terminal: TerminalKind,
+    version_id: &str,
+) -> Result<String> {
+    let mut root = match existing_raw {
+        Some(raw) => {
+            toml::from_str::<toml::map::Map<String, toml::Value>>(raw).unwrap_or_default()
+        }
+        None => toml::map::Map::new(),
+    };
+    let entry = root
+        .entry("dismissed")
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    if !entry.is_table() {
+        *entry = toml::Value::Table(toml::map::Map::new());
+    }
+    if let Some(table) = entry.as_table_mut() {
+        table.insert(
+            terminal.cli_name().to_string(),
+            toml::Value::String(version_id.to_string()),
+        );
+    }
+    Ok(toml::to_string_pretty(&toml::Value::Table(root))?)
+}
+
+pub fn dismiss_current_version(terminal: TerminalKind) -> Result<()> {
+    let existing = ccore::config_store::read_setup_keys_state().ok().flatten();
+    let body = update_dismissed_toml(existing.as_deref(), terminal, &setup_keys_version_id())?;
+    ccore::config_store::write_setup_keys_state(&body)?;
+    Ok(())
+}
+
+pub fn check_startup_setup_keys_prompt() -> Option<SetupKeysCheck> {
+    let no_prompt = ccore::host_info::terminal_env_var("TERMUL_NO_SETUP_KEYS_PROMPT");
+    if is_truthy_env(no_prompt.as_deref()) {
+        return None;
+    }
+    let terminal = detect_current_terminal()?;
+    if !terminal.supports_auto_apply() {
+        return None;
+    }
+    let check = inspect_managed_terminal_config(terminal).ok()?;
+    if check.missing.is_empty() {
+        return None;
+    }
+    let version_id = setup_keys_version_id();
+    if let Ok(Some(state_raw)) = ccore::config_store::read_setup_keys_state() {
+        if is_version_dismissed_in_toml(&state_raw, terminal, &version_id) {
+            return None;
+        }
+    }
+    Some(check)
+}
+
+pub fn format_apply_summary(terminal: TerminalKind, outcome: &ApplyOutcome) -> String {
+    let mut msg = if outcome.added.is_empty() {
+        format!("No new {} keybindings added", terminal.display_name())
+    } else {
+        let added_desc = if outcome.added.len() <= 3 {
+            outcome.added.join(", ")
+        } else {
+            format!("{} bindings", outcome.added.len())
+        };
+        let verb = if outcome.created {
+            "Created config with"
+        } else {
+            "Applied"
+        };
+        format!(
+            "{verb} {} {} keybindings ({added_desc})",
+            terminal.display_name(),
+            if outcome.created { "setup-keys" } else { "missing" }
+        )
+    };
+    if !outcome.conflicts.is_empty() {
+        msg.push_str(&format!(
+            "; {} conflict(s) skipped",
+            outcome.conflicts.len()
+        ));
+    }
+    if !outcome.added.is_empty() && matches!(terminal, TerminalKind::Ghostty | TerminalKind::Kitty) {
+        msg.push_str(" (reload terminal to take effect)");
+    }
+    msg
 }
 
 pub fn run_setup_keys(terminal: TerminalKind, apply: bool) -> Result<()> {
@@ -775,7 +1122,7 @@ pub fn run_setup_keys(terminal: TerminalKind, apply: bool) -> Result<()> {
                 print!("{snippet}");
                 return Ok(());
             };
-            let outcome = apply_terminal_config(terminal, &path)?;
+            let outcome = apply_managed_terminal_config(terminal)?;
             if outcome.created {
                 println!(
                     "Created {} with {} termul keybindings",
@@ -810,6 +1157,77 @@ pub fn run_setup_keys(terminal: TerminalKind, apply: bool) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn read_test_file(path: &Path) -> Result<Option<String>> {
+        match std::fs::read_to_string(path) {
+            Ok(s) => Ok(Some(s)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(anyhow!(
+                "refusing to overwrite {}: failed to read existing config ({e})",
+                path.display()
+            )),
+        }
+    }
+
+    fn inspect_terminal_config(terminal: TerminalKind, path: &Path) -> Result<SetupKeysCheck> {
+        let existing = read_test_file(path)?;
+        plan_inspect_terminal_config(terminal, path, existing.as_deref())
+    }
+
+    fn apply_terminal_config(terminal: TerminalKind, path: &Path) -> Result<ApplyOutcome> {
+        let existing = read_test_file(path)?;
+        let (outcome, updated) =
+            plan_apply_terminal_config(terminal, existing.as_deref(), path)?;
+        if let Some(body) = updated {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, body)?;
+        }
+        Ok(outcome)
+    }
+
+    fn is_version_dismissed_at(state_path: &Path, terminal: TerminalKind, version_id: &str) -> bool {
+        let Ok(raw) = std::fs::read_to_string(state_path) else {
+            return false;
+        };
+        is_version_dismissed_in_toml(&raw, terminal, version_id)
+    }
+
+    fn dismiss_version_at(state_path: &Path, terminal: TerminalKind, version_id: &str) -> Result<()> {
+        let existing = std::fs::read_to_string(state_path).ok();
+        let body = update_dismissed_toml(existing.as_deref(), terminal, version_id)?;
+        if let Some(parent) = state_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(state_path, body)?;
+        Ok(())
+    }
+
+    fn check_startup_setup_keys_prompt_with(
+        no_prompt_env: Option<&str>,
+        terminal: Option<TerminalKind>,
+        config_path: Option<PathBuf>,
+        state_path: &Path,
+        version_id: &str,
+    ) -> Option<SetupKeysCheck> {
+        if is_truthy_env(no_prompt_env) {
+            return None;
+        }
+        let terminal = terminal?;
+        if !terminal.supports_auto_apply() {
+            return None;
+        }
+        let config_path = config_path?;
+        let check = inspect_terminal_config(terminal, &config_path).ok()?;
+        if check.missing.is_empty() {
+            return None;
+        }
+        if is_version_dismissed_at(state_path, terminal, version_id) {
+            return None;
+        }
+        Some(check)
+    }
+
     #[test]
     fn generates_snippets_for_all_supported_terminals() {
         for kind in [
@@ -829,6 +1247,7 @@ mod tests {
             assert!(s.contains("[9;3u"));
             assert!(s.contains("[9;5u"));
             assert!(s.contains("[9;6u"));
+            assert!(s.contains("[13;2u"));
         }
         assert!(snippet_for(TerminalKind::Wezterm).contains(r#"key = "P", mods = "SUPER|SHIFT""#));
 
@@ -925,7 +1344,15 @@ action = "CreateNewTab"
         assert_eq!(out.already_present, vec!["Cmd+P", "Cmd+,"]);
         assert_eq!(
             out.added,
-            vec!["Shift+Cmd+P", "Cmd+F", "Shift+Cmd+F", "Opt+Tab", "Ctrl+Tab", "Ctrl+Shift+Tab"]
+            vec![
+                "Shift+Cmd+P",
+                "Cmd+F",
+                "Shift+Cmd+F",
+                "Opt+Tab",
+                "Ctrl+Tab",
+                "Ctrl+Shift+Tab",
+                "Shift+Enter",
+            ]
         );
         assert_eq!(out.conflicts.len(), 1);
         assert!(out.conflicts[0].contains("Cmd+T"));
@@ -933,14 +1360,15 @@ action = "CreateNewTab"
         let updated = std::fs::read_to_string(&path).unwrap();
         let parsed: toml::Value = toml::from_str(&updated).expect("merged TOML must be valid");
         let arr = parsed["keyboard"]["bindings"].as_array().unwrap();
-        // 3 original + 6 added = 9 (conflicting Cmd+T was not duplicated)
-        assert_eq!(arr.len(), 9);
+        // 3 original + 7 added = 10 (conflicting Cmd+T was not duplicated)
+        assert_eq!(arr.len(), 10);
         assert!(updated.contains("[112;10u"));
         assert!(updated.contains("[102;9u"));
         assert!(updated.contains("[102;10u"));
         assert!(updated.contains("[9;3u"));
         assert!(updated.contains("[9;5u"));
         assert!(updated.contains("[9;6u"));
+        assert!(updated.contains("[13;2u"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1027,6 +1455,229 @@ bindings = [
         assert!(gtext.contains("[44;9u"));
         assert!(gtext.contains("[9;5u"));
         assert!(gtext.contains("[9;6u"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alacritty_conflicting_shift_return_is_reported_not_duplicated() {
+        let dir =
+            std::env::temp_dir().join(format!("termul-setup-shift-ret-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("alacritty.toml");
+
+        let initial = r#"[[keyboard.bindings]]
+key = "Return"
+mods = "Shift"
+chars = "\n"
+"#;
+        std::fs::write(&path, initial).unwrap();
+
+        let out = apply_terminal_config(TerminalKind::Alacritty, &path).unwrap();
+        assert_eq!(out.conflicts.len(), 1);
+        assert!(out.conflicts[0].contains("Shift+Enter"));
+        assert!(!out.added.contains(&"Shift+Enter"));
+
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(!updated.contains("[13;2u"));
+        let parsed: toml::Value = toml::from_str(&updated).expect("merged TOML must be valid");
+        assert_eq!(
+            parsed["keyboard"]["bindings"].as_array().unwrap().len(),
+            BINDINGS.len()
+        );
+
+        // Also check "Enter" alias matches during conflict detection.
+        let enter_path = dir.join("alacritty-enter.toml");
+        std::fs::write(
+            &enter_path,
+            "[[keyboard.bindings]]\nkey = \"Enter\"\nmods = \"Shift\"\nchars = \"\\n\"\n",
+        )
+        .unwrap();
+        let enter_out = apply_terminal_config(TerminalKind::Alacritty, &enter_path).unwrap();
+        assert_eq!(enter_out.conflicts.len(), 1);
+        assert!(enter_out.conflicts[0].contains("Shift+Enter"));
+        assert!(!enter_out.added.contains(&"Shift+Enter"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_terminal_and_suppresses_over_ssh() {
+        let ghostty = detect_current_terminal_with(|k| match k {
+            "GHOSTTY_RESOURCES_DIR" => Some("/Applications/Ghostty.app".into()),
+            _ => None,
+        });
+        assert_eq!(ghostty, Some(TerminalKind::Ghostty));
+
+        let kitty = detect_current_terminal_with(|k| match k {
+            "KITTY_WINDOW_ID" => Some("1".into()),
+            _ => None,
+        });
+        assert_eq!(kitty, Some(TerminalKind::Kitty));
+
+        for var in ["ALACRITTY_WINDOW_ID", "ALACRITTY_SOCKET", "ALACRITTY_LOG"] {
+            let alacritty = detect_current_terminal_with(|k| match k {
+                "TERM" => Some("xterm-256color".into()),
+                name if name == var => Some("1".into()),
+                _ => None,
+            });
+            assert_eq!(alacritty, Some(TerminalKind::Alacritty), "via {var}");
+        }
+
+        let via_tp = detect_current_terminal_with(|k| match k {
+            "TERM_PROGRAM" => Some("WezTerm".into()),
+            _ => None,
+        });
+        assert_eq!(via_tp, Some(TerminalKind::Wezterm));
+
+        let via_term = detect_current_terminal_with(|k| match k {
+            "TERM" => Some("alacritty-direct".into()),
+            _ => None,
+        });
+        assert_eq!(via_term, Some(TerminalKind::Alacritty));
+
+        let ssh = detect_current_terminal_with(|k| match k {
+            "SSH_CONNECTION" => Some("1.2.3.4 22 5.6.7.8 22".into()),
+            "ALACRITTY_WINDOW_ID" => Some("1".into()),
+            _ => None,
+        });
+        assert_eq!(ssh, None);
+
+        let ssh_tty = detect_current_terminal_with(|k| match k {
+            "SSH_TTY" => Some("/dev/pts/0".into()),
+            "KITTY_WINDOW_ID" => Some("1".into()),
+            _ => None,
+        });
+        assert_eq!(ssh_tty, None);
+    }
+
+    #[test]
+    fn inspect_terminal_config_handles_missing_v1_complete_and_conflict_only() {
+        let dir = std::env::temp_dir().join(format!("termul-setup-inspect-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("alacritty.toml");
+
+        // Missing file -> all bindings missing, file_exists = false
+        let missing = inspect_terminal_config(TerminalKind::Alacritty, &path).unwrap();
+        assert!(!missing.file_exists);
+        assert_eq!(missing.missing.len(), BINDINGS.len());
+        assert!(missing.already_present.is_empty());
+
+        // Older v1 config (9 bindings, missing Shift+Enter)
+        let v1: String = snippet_for(TerminalKind::Alacritty)
+            .split("[[keyboard.bindings]]")
+            .filter(|chunk| !chunk.contains("[13;2u"))
+            .collect::<Vec<_>>()
+            .join("[[keyboard.bindings]]");
+        std::fs::write(&path, &v1).unwrap();
+        let v1_check = inspect_terminal_config(TerminalKind::Alacritty, &path).unwrap();
+        assert!(v1_check.file_exists);
+        assert_eq!(v1_check.missing, vec!["Shift+Enter"]);
+        assert_eq!(v1_check.already_present.len(), BINDINGS.len() - 1);
+        assert!(v1_check.conflicts.is_empty());
+
+        // Complete config -> nothing missing
+        std::fs::write(&path, snippet_for(TerminalKind::Alacritty)).unwrap();
+        let full = inspect_terminal_config(TerminalKind::Alacritty, &path).unwrap();
+        assert!(full.file_exists);
+        assert!(full.missing.is_empty());
+        assert_eq!(full.already_present.len(), BINDINGS.len());
+
+        // Conflict-only config (9 exact + conflicting Shift+Return) -> missing is empty, conflict recorded
+        let conflict_only = format!(
+            "{v1}\n[[keyboard.bindings]]\nkey = \"Return\"\nmods = \"Shift\"\nchars = \"\\n\"\n"
+        );
+        std::fs::write(&path, conflict_only).unwrap();
+        let conflict_check = inspect_terminal_config(TerminalKind::Alacritty, &path).unwrap();
+        assert!(conflict_check.missing.is_empty());
+        assert_eq!(conflict_check.conflicts.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dismissal_persists_per_version_and_gates_startup_prompt() {
+        let dir = std::env::temp_dir().join(format!("termul-setup-dismiss-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("alacritty.toml");
+        let state = dir.join("setup-keys-state.toml");
+        let ver = setup_keys_version_id();
+
+        // Initially prompts when config is missing
+        let check = check_startup_setup_keys_prompt_with(
+            None,
+            Some(TerminalKind::Alacritty),
+            Some(cfg.clone()),
+            &state,
+            &ver,
+        );
+        assert!(check.is_some());
+
+        // Env opt-out suppresses prompt
+        assert!(check_startup_setup_keys_prompt_with(
+            Some("1"),
+            Some(TerminalKind::Alacritty),
+            Some(cfg.clone()),
+            &state,
+            &ver,
+        )
+        .is_none());
+
+        // Non-auto-apply terminal never prompts
+        assert!(check_startup_setup_keys_prompt_with(
+            None,
+            Some(TerminalKind::Wezterm),
+            Some(dir.join("wezterm.lua")),
+            &state,
+            &ver,
+        )
+        .is_none());
+
+        // Dismissing current version suppresses prompt for this version only
+        assert!(!is_version_dismissed_at(&state, TerminalKind::Alacritty, &ver));
+        dismiss_version_at(&state, TerminalKind::Alacritty, &ver).unwrap();
+        assert!(is_version_dismissed_at(&state, TerminalKind::Alacritty, &ver));
+        assert!(check_startup_setup_keys_prompt_with(
+            None,
+            Some(TerminalKind::Alacritty),
+            Some(cfg.clone()),
+            &state,
+            &ver,
+        )
+        .is_none());
+
+        // Different version ID prompts again
+        let next_ver = "v999-0000000000000001";
+        assert!(!is_version_dismissed_at(&state, TerminalKind::Alacritty, next_ver));
+        assert!(check_startup_setup_keys_prompt_with(
+            None,
+            Some(TerminalKind::Alacritty),
+            Some(cfg),
+            &state,
+            next_ver,
+        )
+        .is_some());
+
+        // Conflict-only config does not nag
+        let conflict_cfg = dir.join("conflict.toml");
+        let v1: String = snippet_for(TerminalKind::Alacritty)
+            .split("[[keyboard.bindings]]")
+            .filter(|chunk| !chunk.contains("[13;2u"))
+            .collect::<Vec<_>>()
+            .join("[[keyboard.bindings]]");
+        std::fs::write(
+            &conflict_cfg,
+            format!("{v1}\n[[keyboard.bindings]]\nkey = \"Return\"\nmods = \"Shift\"\nchars = \"\\n\"\n"),
+        )
+        .unwrap();
+        assert!(check_startup_setup_keys_prompt_with(
+            None,
+            Some(TerminalKind::Alacritty),
+            Some(conflict_cfg),
+            &state,
+            next_ver,
+        )
+        .is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,11 +1,16 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::disallowed_methods, clippy::disallowed_types)
+)]
+
 pub mod scrollback;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::PathBuf;
 use termul_core::{
     now_unix_secs, Axis, BlueprintNode, FavoriteBlueprint, FavoriteId, SplitId, SplitLeaf,
     SplitNode, SshContext, Tab, TabId, TabLifecycle, Window, WindowId,
@@ -16,8 +21,6 @@ pub use scrollback::{SavedCell, SavedLine, ScrollbackSnapshot, MAX_SCROLLBACK_RA
 
 /// Current SQLite schema version tracked in `PRAGMA user_version`.
 pub const SCHEMA_VERSION: i32 = 1;
-
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn sanitize_ratio(ratio: f32) -> f32 {
     if ratio.is_finite() {
@@ -97,38 +100,26 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens (or creates) the SQLite database at `path`, configuring `busy_timeout`,
-    /// restrictive permissions (`0700` dir / `0600` DB), WAL mode, and schema migrations.
-    pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            termul_core::paths::ensure_dir_mode(parent, 0o700)
-                .with_context(|| format!("failed to create db dir {}", parent.display()))?;
-        }
-        let conn = Connection::open(path)
-            .with_context(|| format!("failed to open sqlite db {}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Err(err) =
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            {
-                warn!(
-                    "failed to set 0600 permissions on {}: {err}",
-                    path.display()
-                );
-            }
-        }
-        conn.busy_timeout(BUSY_TIMEOUT)
-            .context("failed to configure sqlite busy_timeout")?;
+    /// Opens (or creates) the default SQLite state database via `ccore::database`.
+    pub fn open_default() -> Result<Self> {
+        let conn = ccore::database::open_state_database()?;
         let mut store = Self { conn };
         store.init_schema()?;
         Ok(store)
     }
 
-    /// Opens an in-memory SQLite database (for unit tests).
+    /// Opens an in-memory SQLite database via `ccore::database` (for unit tests).
     pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let conn = ccore::database::open_in_memory_database()?;
+        let mut store = Self { conn };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    /// Opens a SQLite database at an arbitrary path (compiled ONLY for tests or `--features testing`).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn open_for_test(path: &std::path::Path) -> Result<Self> {
+        let conn = ccore::database::open_database_for_test(path)?;
         let mut store = Self { conn };
         store.init_schema()?;
         Ok(store)
@@ -783,7 +774,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("termul-store-test-{}", WindowId::new()));
         let _ = std::fs::remove_dir_all(&dir);
         let db_file = dir.join("state.db");
-        let mut store = Store::open(&db_file).unwrap();
+        let mut store = Store::open_for_test(&db_file).unwrap();
         assert_eq!(store.journal_mode().unwrap().to_lowercase(), "wal");
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         let busy_ms: i64 = store
@@ -1118,13 +1109,15 @@ mod tests {
         let db_path = dir.join("future.db");
 
         {
-            let store = Store::open(&db_path).unwrap();
+            let store = Store::open_for_test(&db_path).unwrap();
             store
                 .conn
                 .pragma_update(None, "user_version", SCHEMA_VERSION + 5)
                 .unwrap();
         }
-        let err = Store::open(&db_path).err().expect("newer schema must fail");
+        let err = Store::open_for_test(&db_path)
+            .err()
+            .expect("newer schema must fail");
         assert!(err.to_string().contains("newer than supported"));
 
         // Verify relative filename without directory component (`Path::new("file.db")`) succeeds
@@ -1132,9 +1125,9 @@ mod tests {
         let rel_dir = dir.join("rel");
         std::fs::create_dir_all(&rel_dir).unwrap();
         let rel_file = rel_dir.join("state.db");
-        let _s = Store::open(&rel_file).unwrap();
+        let _s = Store::open_for_test(&rel_file).unwrap();
         // Verify empty parent check doesn't fail on bare filename:
-        assert!(Path::new("state.db")
+        assert!(std::path::Path::new("state.db")
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .is_none());

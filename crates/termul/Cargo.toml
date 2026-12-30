@@ -8,6 +8,7 @@ name = "termul"
 path = "src/main.rs"
 
 [dependencies]
+ccore.workspace = true
 termul-core.workspace = true
 termul-proto.workspace = true
 termul-store.workspace = true
@@ -21,6 +22,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+termul-store = { path = "../termul-store", features = ["testing"] }
 uuid.workspace = true
 nix.workspace = true
 libc.workspace = true

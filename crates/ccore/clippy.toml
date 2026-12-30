@@ -1,0 +1,14 @@
+# Clippy policy for `crates/ccore` (the critical core).
+#
+# `ccore` is allowed to use local Unix OS APIs (files, PTYs, local Unix sockets,
+# process inspection, and hardcoded helper binaries). It is NOT allowed to use
+# any TCP, UDP, or IP networking types.
+
+disallowed-types = [
+    "std::net::TcpStream",
+    "std::net::TcpListener",
+    "std::net::UdpSocket",
+    "tokio::net::TcpStream",
+    "tokio::net::TcpListener",
+    "tokio::net::UdpSocket",
+]

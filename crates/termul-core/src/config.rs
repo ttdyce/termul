@@ -1,8 +1,6 @@
 use crate::Rect;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::path::Path;
-use tracing::warn;
 
 const MAX_DURATION_SECS: u64 = i64::MAX as u64;
 pub const DEFAULT_SIDEBAR_WIDTH: u16 = 24;
@@ -25,6 +23,10 @@ fn default_repeat_timeout_ms() -> u64 {
 }
 
 fn default_confirm_paste_newlines() -> bool {
+    true
+}
+
+fn default_focus_follows_mouse() -> bool {
     true
 }
 
@@ -71,6 +73,8 @@ pub struct Config {
     pub repeat_timeout_ms: u64,
     #[serde(default = "default_confirm_paste_newlines")]
     pub confirm_paste_newlines: bool,
+    #[serde(default = "default_focus_follows_mouse", alias = "mouse_hover_focus")]
+    pub focus_follows_mouse: bool,
     pub padding: PaddingConfig,
     pub keys: KeysConfig,
     pub archive: ArchiveConfig,
@@ -92,6 +96,7 @@ impl Default for Config {
             vim_navigator: false,
             repeat_timeout_ms: default_repeat_timeout_ms(),
             confirm_paste_newlines: true,
+            focus_follows_mouse: true,
             padding: PaddingConfig::default(),
             keys: KeysConfig::default(),
             archive: ArchiveConfig::default(),
@@ -102,52 +107,14 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Loads and strictly parses configuration from `path`, returning an error if missing,
-    /// unreadable, or invalid TOML (suitable for hot-reload so bad edits do not reset config).
-    pub fn load_checked(path: &Path) -> Result<Self, ConfigError> {
-        let raw = std::fs::read_to_string(path).map_err(ConfigError::Io)?;
-        toml::from_str::<Config>(&raw).map_err(ConfigError::Parse)
+    /// Parses configuration from a TOML string (pure, no filesystem access).
+    pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str::<Config>(raw)
     }
 
-    /// Loads configuration from `path`, falling back to built-in defaults if missing or invalid.
-    /// Logs a warning on non-`NotFound` I/O errors and TOML syntax errors.
-    pub fn load_from_path(path: &Path) -> Self {
-        match Self::load_checked(path) {
-            Ok(cfg) => cfg,
-            Err(ConfigError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                Self::default()
-            }
-            Err(err) => {
-                warn!("failed to load config at {}: {err}; using defaults", path.display());
-                Self::default()
-            }
-        }
-    }
-
-    /// Serializes configuration to TOML and writes it atomically to `path`.
-    pub fn save_to_path(&self, path: &Path) -> Result<(), std::io::Error> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            crate::paths::ensure_dir_mode(parent, 0o700)
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-        }
-        let body =
-            toml::to_string_pretty(self).map_err(|e| std::io::Error::other(e.to_string()))?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let tmp = parent.join(format!(".config.toml.tmp.{}", uuid::Uuid::new_v4()));
-        std::fs::write(&tmp, body)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        if let Err(err) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
-        }
-        Ok(())
+    /// Serializes configuration to a pretty TOML string (pure, no filesystem access).
+    pub fn to_toml_string(&self) -> Result<String, toml::ser::Error> {
+        toml::to_string_pretty(self)
     }
 
     /// Returns effective outer viewport padding clamped to the current terminal dimensions.
@@ -888,8 +855,8 @@ status_bar_width = 20
     }
 
     #[test]
-    fn duration_trimming_clamping_and_load_checked() {
-        let cfg: Config = toml::from_str(
+    fn duration_trimming_clamping_and_toml_roundtrip() {
+        let cfg = Config::from_toml_str(
             r#"
 [archive]
 idle_timeout = "  0s  "
@@ -900,29 +867,17 @@ retention = "999999999999y"
         assert_eq!(cfg.archive.idle_timeout_secs(), 1);
         assert!(cfg.archive.retention_secs().unwrap() <= i64::MAX as u64);
 
-        let dir = std::env::temp_dir().join(format!("termul-cfg-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let bad = dir.join("config.toml");
-        std::fs::write(&bad, "theme = [invalid").unwrap();
-        assert!(matches!(Config::load_checked(&bad), Err(ConfigError::Parse(_))));
-        assert_eq!(Config::load_from_path(&bad), Config::default());
+        assert!(Config::from_toml_str("theme = [invalid").is_err());
 
-        let missing = dir.join("missing.toml");
-        assert!(matches!(Config::load_checked(&missing), Err(ConfigError::Io(_))));
-        assert_eq!(Config::load_from_path(&missing), Config::default());
-
-        // Round-trip save_to_path and new key defaults
+        // Pure in-memory TOML round-trip and new key defaults
         let mut custom = Config::default();
         assert_eq!(custom.keys.last_window, "alt+tab");
         assert_eq!(custom.keys.settings, "cmd+,");
         custom.theme = "rose-pine".to_string();
         custom.tab_bar_position = TabBarPosition::Left;
-        let saved = dir.join("nested").join("config.toml");
-        custom.save_to_path(&saved).unwrap();
-        let reloaded = Config::load_checked(&saved).unwrap();
+        let encoded = custom.to_toml_string().unwrap();
+        let reloaded = Config::from_toml_str(&encoded).unwrap();
         assert_eq!(reloaded, custom);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -977,6 +932,11 @@ send_prefix = "ctrl+a"
         assert!(Config::default().confirm_paste_newlines);
         let no_confirm: Config = toml::from_str("confirm_paste_newlines = false\n").unwrap();
         assert!(!no_confirm.confirm_paste_newlines);
+        assert!(Config::default().focus_follows_mouse);
+        let no_hover: Config = toml::from_str("focus_follows_mouse = false\n").unwrap();
+        assert!(!no_hover.focus_follows_mouse);
+        let no_hover_alias: Config = toml::from_str("mouse_hover_focus = false\n").unwrap();
+        assert!(!no_hover_alias.focus_follows_mouse);
 
         let custom_move: Config = toml::from_str(
             r#"
@@ -1011,12 +971,9 @@ recent_tab_switcher = ["cmd+p", "alt+grave"]
         );
 
         // TOML round-trip
-        let dir = std::env::temp_dir().join(format!("termul-cfg-keys-{}", uuid::Uuid::new_v4()));
-        let saved = dir.join("config.toml");
-        cfg.save_to_path(&saved).unwrap();
-        let reloaded = Config::load_checked(&saved).unwrap();
+        let encoded = cfg.to_toml_string().unwrap();
+        let reloaded = Config::from_toml_str(&encoded).unwrap();
         assert_eq!(reloaded, cfg);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1093,12 +1050,9 @@ top = 1
             }
         );
 
-        let dir = std::env::temp_dir().join(format!("termul-cfg-pad-{}", uuid::Uuid::new_v4()));
-        let saved = dir.join("config.toml");
-        custom.save_to_path(&saved).unwrap();
-        let reloaded = Config::load_checked(&saved).unwrap();
+        let encoded = custom.to_toml_string().unwrap();
+        let reloaded = Config::from_toml_str(&encoded).unwrap();
         assert_eq!(reloaded.padding, custom.padding);
-        let _ = std::fs::remove_dir_all(&dir);
 
         // Tiny screen clamping collapses padding safely and preserves non-zero dimensions
         for &(cols, rows) in &[(1u16, 1u16), (10, 5), (12, 6), (17, 8), (25, 7)] {

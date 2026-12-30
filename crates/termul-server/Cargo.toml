@@ -4,16 +4,18 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+ccore.workspace = true
 termul-core.workspace = true
 termul-proto.workspace = true
 termul-store.workspace = true
 tokio.workspace = true
 alacritty_terminal.workspace = true
-nix.workspace = true
-libc.workspace = true
-notify.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 regex-automata.workspace = true
 unicode-width.workspace = true
 zstd.workspace = true
+
+[dev-dependencies]
+ccore = { path = "../ccore", features = ["testing"] }
+termul-store = { path = "../termul-store", features = ["testing"] }

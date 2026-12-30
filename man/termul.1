@@ -137,7 +137,10 @@ cycles and switches on release);
 immediately pre-selects the previous tab and switches on Ctrl release.
 .TP
 .B Cmd+F
-Search scrollback (bottom-up by default).
+Search scrollback in the focused split (bottom-up by default). Multiple splits may keep independent search boxes open at the same time; clicking another split shifts focus and routes keyboard input to the focused split's search box (or its shell if no search box is open on that split).
+.TP
+.B Cmd+F Cmd+F
+Open a separate tab-level on-screen search bar across all visible splits in the active tab without searching scrollback history outside the viewport (also supported when already scrolled up in scrollback mode). Does not reuse a split's search box.
 .TP
 .B Shift+Cmd+F
 Open Global Search to search visible screen text across all open tabs and jump straight to any match.
@@ -234,6 +237,8 @@ to jump to the next older match, and
 or
 .B Down
 to return to the previous newer match. Press
+.B Cmd+F
+a second time to search visible text across all splits without touching scrollback history, or click another split to change focus while keeping existing per-split search boxes open. Press
 .B Ctrl+R
 (or
 .BR Opt+R )
@@ -266,7 +271,7 @@ Pasting text that contains newlines prompts for confirmation before sending to t
 .SH FILES
 .TP
 .I ~/.config/termul/config.toml
-User configuration (theme, status bar placement/width, \fB[padding]\fR viewport margins \fBleft\fR/\fBright\fR/\fBbottom\fR/\fBtop\fR — also configurable live in Settings via \fBCmd+,\fR, Nerd Fonts, \fBdefault_shell\fR, \fBset_titles\fR, \fBuse_pane_title\fR, \fBvim_navigator\fR, \fBrepeat_timeout_ms\fR, \fBconfirm_paste_newlines\fR, single or multi-key \fB[keys]\fR aliases, \fB[keys.prefix_chords]\fR remapping, archive timeouts, SSH badges).
+User configuration (theme, status bar placement/width, \fB[padding]\fR viewport margins \fBleft\fR/\fBright\fR/\fBbottom\fR/\fBtop\fR — also configurable live in Settings via \fBCmd+,\fR, Nerd Fonts, \fBdefault_shell\fR, \fBset_titles\fR, \fBuse_pane_title\fR, \fBvim_navigator\fR, \fBrepeat_timeout_ms\fR, \fBconfirm_paste_newlines\fR, \fBfocus_follows_mouse\fR (hover changes focused split; alias \fBmouse_hover_focus\fR), single or multi-key \fB[keys]\fR aliases, \fB[keys.prefix_chords]\fR remapping, archive timeouts, SSH badges).
 .TP
 .I ~/.ssh/config
 SSH host aliases discovered automatically for the SSH picker and \fBtermul ssh\fR.

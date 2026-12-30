@@ -1,0 +1,25 @@
+[package]
+name = "ccore"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+# Test-only helpers (opening arbitrary SQLite paths or spawning arbitrary PTY commands)
+# are compiled ONLY when `cfg(test)` is active or the `testing` feature is explicitly enabled.
+testing = []
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+crossterm.workspace = true
+dirs.workspace = true
+libc.workspace = true
+nix.workspace = true
+notify.workspace = true
+rusqlite.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

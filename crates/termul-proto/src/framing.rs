@@ -299,6 +299,43 @@ mod tests {
             search_res
         );
 
+        let vis_req = ClientMsg::SearchVisibleSplits {
+            query: "warn".into(),
+            mode: SearchMode::Plain,
+        };
+        write_frame(&mut client_stream, &vis_req).await.unwrap();
+        assert_eq!(
+            read_frame::<_, ClientMsg>(&mut server_stream)
+                .await
+                .unwrap()
+                .unwrap(),
+            vis_req
+        );
+
+        let vis_res = ServerMsg::VisibleSplitsSearchResults {
+            query: "warn".into(),
+            mode: SearchMode::Plain,
+            results: vec![(
+                SplitId::from("s2"),
+                vec![SearchHit {
+                    line_offset: 3,
+                    start_col: 0,
+                    end_col: 4,
+                    preview: "warn: disk low".into(),
+                    matched_text: "warn".into(),
+                }],
+            )],
+            error: None,
+        };
+        write_frame(&mut server_stream, &vis_res).await.unwrap();
+        assert_eq!(
+            read_frame::<_, ServerMsg>(&mut client_stream)
+                .await
+                .unwrap()
+                .unwrap(),
+            vis_res
+        );
+
         let ext_req = ClientMsg::ExtractPaneItems {
             split_id: SplitId::from("s1"),
         };

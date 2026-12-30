@@ -2,9 +2,10 @@ use crate::overlays::{
     filter_archived_tabs, filter_extracted_items, filter_favorites, filter_key_bindings,
     filter_move_tab_windows, filter_palette_entries, filter_pane_picker_tabs,
     filter_ssh_hosts, filter_window_switcher, initial_window_switcher_index,
-    paste_confirm_line_count, paste_contains_newline, recent_tab_list, OverlayState,
-    OverlayTrigger, PaletteAction, PaneTransferMode, PromptKind, ScrollbackSearchDir,
-    ScrollbackState, TextInput, TextInputOutcome, WindowSwitcherEntry, SETTINGS_ROW_COUNT,
+    paste_confirm_line_count, paste_contains_newline, recent_tab_list,
+    resolve_visible_search_match, visible_search_total_matches, OverlayState, OverlayTrigger,
+    PaletteAction, PaneTransferMode, PromptKind, ScrollbackSearchDir, ScrollbackState,
+    SplitSearchState, TextInput, TextInputOutcome, WindowSwitcherEntry, SETTINGS_ROW_COUNT,
 };
 use crate::renderer::{HitRegions, SelectionOverlay, SplitGrid, TabDragOverlay};
 use crossterm::event::{
@@ -126,6 +127,13 @@ pub enum InputOutcome {
     Detach,
     Shutdown,
     Redraw,
+    ApplySetupKeys {
+        terminal: crate::setup_keys::TerminalKind,
+        config_path: std::path::PathBuf,
+    },
+    SkipSetupKeysVersion {
+        terminal: crate::setup_keys::TerminalKind,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -640,12 +648,14 @@ pub struct InputController {
     pub prefix_active: bool,
     pub prefix_repeat_until: Option<Instant>,
     pub overlay: OverlayState,
+    pub split_searches: HashMap<SplitId, SplitSearchState>,
     pub mouse: MouseDragState,
     pub keys: ResolvedKeys,
     pub config: Config,
     quick_switcher_cycle_mods: Option<KeyModifiers>,
     quick_switcher_poll_at: Option<Instant>,
     paste_confirm_visible_lines: usize,
+    last_hover_split: Option<SplitId>,
 }
 
 impl Default for InputController {
@@ -656,14 +666,34 @@ impl Default for InputController {
             prefix_active: false,
             prefix_repeat_until: None,
             overlay: OverlayState::None,
+            split_searches: HashMap::new(),
             mouse: MouseDragState::default(),
             keys,
             config,
             quick_switcher_cycle_mods: None,
             quick_switcher_poll_at: None,
             paste_confirm_visible_lines: 8,
+            last_hover_split: None,
         }
     }
+}
+
+fn query_os_modifiers() -> Option<KeyModifiers> {
+    let raw = ccore::terminal_io::query_os_modifier_state()?;
+    let mut mods = KeyModifiers::empty();
+    if raw.shift {
+        mods |= KeyModifiers::SHIFT;
+    }
+    if raw.control {
+        mods |= KeyModifiers::CONTROL;
+    }
+    if raw.alt {
+        mods |= KeyModifiers::ALT;
+    }
+    if raw.super_key {
+        mods |= KeyModifiers::SUPER;
+    }
+    Some(mods)
 }
 
 impl InputController {
@@ -708,7 +738,7 @@ impl InputController {
         self.poll_quick_switcher_hold_release_with(
             snap,
             now,
-            crate::terminal::query_os_modifier_state(),
+            query_os_modifiers(),
         )
     }
 
@@ -818,7 +848,7 @@ impl InputController {
         InputOutcome::Redraw
     }
 
-    fn set_overlay(&mut self, overlay: OverlayState) {
+    pub(crate) fn set_overlay(&mut self, overlay: OverlayState) {
         self.clear_quick_switcher_hold_state();
         if overlay.is_open() {
             self.mouse.clear();
@@ -849,6 +879,26 @@ impl InputController {
                 sel.rect = sp.rect;
             } else {
                 self.mouse.selecting = None;
+            }
+        }
+        self.split_searches
+            .retain(|sid, _| snap.splits.iter().any(|sp| &sp.id == sid));
+        if self.last_hover_split.as_ref() == Some(&snap.focused_split) {
+            self.last_hover_split = None;
+        }
+        if let OverlayState::VisibleScreenSearch { ref tab_id, .. } = self.overlay {
+            if snap.tabs.is_empty() || snap.active_tab != *tab_id {
+                let prev = std::mem::replace(&mut self.overlay, OverlayState::None);
+                if let OverlayState::VisibleScreenSearch {
+                    return_to_scrollback: Some(sb),
+                    ..
+                } = prev
+                {
+                    return Some(ClientMsg::Scrollback {
+                        split_id: sb.split_id,
+                        action: ScrollbackAction::Exit,
+                    });
+                }
             }
         }
         if let OverlayState::PasteConfirm { ref split_id, .. } = self.overlay {
@@ -894,22 +944,8 @@ impl InputController {
         error: Option<String>,
         grid: Option<&SplitGrid>,
     ) -> InputOutcome {
-        match &mut self.overlay {
-            OverlayState::ScrollbackSearch {
-                split_id: ref cur_sid,
-                matches: ref mut cur_matches,
-                ref mut selected,
-                error: ref mut cur_err,
-                ..
-            } => {
-                if cur_sid == &split_id {
-                    *selected = matches.len().saturating_sub(1);
-                    *cur_matches = matches;
-                    *cur_err = error;
-                }
-                InputOutcome::Redraw
-            }
-            OverlayState::Scrollback(ref mut sb) if sb.split_id == split_id => {
+        if let OverlayState::Scrollback(ref mut sb) = self.overlay {
+            if sb.split_id == split_id {
                 sb.search_error = error;
                 if sb.search_origin.is_none() {
                     sb.search_origin = grid.map(|g| {
@@ -939,16 +975,60 @@ impl InputController {
                 };
                 sb.search_selected = Some(idx);
                 let hit = &sb.search_matches[idx];
-                InputOutcome::Send(ClientMsg::Scrollback {
+                return InputOutcome::Send(ClientMsg::Scrollback {
                     split_id,
                     action: ScrollbackAction::GotoPoint {
                         line_offset: hit.line_offset,
                         col: hit.start_col,
                     },
-                })
+                });
             }
-            _ => InputOutcome::None,
         }
+        if let Some(ss) = self.split_searches.get_mut(&split_id) {
+            ss.selected = matches.len().saturating_sub(1);
+            ss.matches = matches;
+            ss.error = error;
+            return InputOutcome::Redraw;
+        }
+        InputOutcome::None
+    }
+
+    pub fn handle_visible_splits_search_results(
+        &mut self,
+        query: String,
+        mode: SearchMode,
+        results: Vec<(SplitId, Vec<SearchHit>)>,
+        error: Option<String>,
+        snap: Option<&UiSnapshot>,
+    ) -> InputOutcome {
+        if let OverlayState::VisibleScreenSearch {
+            query: ref cur_query,
+            mode: ref cur_mode,
+            results: ref mut cur_results,
+            ref mut selected,
+            error: ref mut cur_error,
+            ..
+        } = self.overlay
+        {
+            if cur_query.as_str() == query && *cur_mode == mode {
+                let total = visible_search_total_matches(&results);
+                let preferred = snap.and_then(|s| {
+                    let mut base = 0usize;
+                    for (sid, hits) in &results {
+                        if sid == &s.focused_split && !hits.is_empty() {
+                            return Some(base + hits.len() - 1);
+                        }
+                        base += hits.len();
+                    }
+                    None
+                });
+                *selected = preferred.unwrap_or_else(|| total.saturating_sub(1));
+                *cur_results = results;
+                *cur_error = error;
+                return InputOutcome::Redraw;
+            }
+        }
+        InputOutcome::None
     }
 
     pub fn handle_global_search_results(
@@ -1024,8 +1104,7 @@ impl InputController {
                     *selected = 0;
                     return InputOutcome::Redraw;
                 }
-            OverlayState::ScrollbackSearch {
-                    split_id,
+            OverlayState::VisibleScreenSearch {
                     query,
                     mode,
                     selected,
@@ -1035,8 +1114,7 @@ impl InputController {
                     query.insert_str(&clean);
                     *selected = 0;
                     *error = None;
-                    return InputOutcome::Send(ClientMsg::SearchScrollback {
-                        split_id: split_id.clone(),
+                    return InputOutcome::Send(ClientMsg::SearchVisibleSplits {
                         query: query.text.clone(),
                         mode: *mode,
                     });
@@ -1073,13 +1151,32 @@ impl InputController {
                 | OverlayState::Settings { .. }
                 | OverlayState::PinnedCloseConfirm
                 | OverlayState::PasteConfirm { .. }
-                | OverlayState::DeleteWindowConfirm { .. } => {
+                | OverlayState::DeleteWindowConfirm { .. }
+                | OverlayState::SetupKeysConfirm { .. } => {
                     return InputOutcome::None;
                 }
             }
         }
         if let Some(s) = snap {
             if !s.focused_split.as_str().is_empty() {
+                if let Some(ss) = self.split_searches.get_mut(&s.focused_split) {
+                    let clean: String = text
+                        .chars()
+                        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                        .filter(|c| !c.is_control())
+                        .collect();
+                    if clean.is_empty() {
+                        return InputOutcome::None;
+                    }
+                    ss.query.insert_str(&clean);
+                    ss.selected = 0;
+                    ss.error = None;
+                    return InputOutcome::Send(ClientMsg::SearchScrollback {
+                        split_id: s.focused_split.clone(),
+                        query: ss.query.text.clone(),
+                        mode: ss.mode,
+                    });
+                }
                 self.mouse.selecting = None;
                 if self.config.confirm_paste_newlines && paste_contains_newline(&text) {
                     self.set_overlay(OverlayState::PasteConfirm {
@@ -1112,7 +1209,7 @@ impl InputController {
             key,
             snap,
             now,
-            crate::terminal::query_os_modifier_state(),
+            query_os_modifiers(),
         )
     }
 
@@ -1154,11 +1251,23 @@ impl InputController {
             return InputOutcome::None;
         }
         self.mouse.selecting = None;
+        self.last_hover_split = None;
+        let key = augment_editing_key_with_os_mods(key, os_mods);
 
         // 1. If an overlay is open, route keys to it.
         if self.overlay.is_open() {
             self.prefix_repeat_until = None;
             return self.handle_overlay_key_at(key, snap, now, os_mods);
+        }
+
+        // 1a. If the focused split has an open per-split search box, route keys to it.
+        if let Some(focused_sid) = snap
+            .filter(|s| self.split_searches.contains_key(&s.focused_split))
+            .map(|s| s.focused_split.clone())
+        {
+            self.prefix_active = false;
+            self.prefix_repeat_until = None;
+            return self.handle_split_search_key(focused_sid, key, snap);
         }
 
         // 1b. Active repeatable prefix window (when not waiting on a fresh prefix press).
@@ -1238,14 +1347,8 @@ impl InputController {
                 .filter(|s| !s.tabs.is_empty() && !s.focused_split.as_str().is_empty())
                 .map(|s| s.focused_split.clone())
             {
-                self.set_overlay(OverlayState::ScrollbackSearch {
-                    split_id: sid,
-                    query: TextInput::default(),
-                    mode: SearchMode::Plain,
-                    matches: Vec::new(),
-                    selected: 0,
-                    error: None,
-                });
+                self.split_searches
+                    .insert(sid, SplitSearchState::new(SearchMode::Plain));
                 return InputOutcome::Redraw;
             }
         }
@@ -1696,6 +1799,9 @@ impl InputController {
             13 => {
                 next.confirm_paste_newlines = !next.confirm_paste_newlines;
             }
+            14 => {
+                next.focus_follows_mouse = !next.focus_follows_mouse;
+            }
             _ => return InputOutcome::Redraw,
         }
         self.apply_config(&next);
@@ -1775,7 +1881,7 @@ impl InputController {
         os_mods: Option<KeyModifiers>,
     ) -> InputOutcome {
         if matches!(self.overlay, OverlayState::Scrollback(_)) {
-            return self.handle_scrollback_key(key);
+            return self.handle_scrollback_key(key, snap);
         }
 
         let is_plain_text_mod =
@@ -1786,7 +1892,21 @@ impl InputController {
                 && matches!(key.code, KeyCode::Char('c' | 'C')))
         {
             self.clear_quick_switcher_hold_state();
-            self.overlay = OverlayState::None;
+            let prev = std::mem::replace(&mut self.overlay, OverlayState::None);
+            if let OverlayState::VisibleScreenSearch {
+                return_to_scrollback: Some(sb),
+                ..
+            } = prev
+            {
+                if snap.is_some_and(|s| !s.tabs.is_empty() && s.focused_split == sb.split_id) {
+                    self.overlay = OverlayState::Scrollback(sb);
+                    return InputOutcome::Redraw;
+                }
+                return InputOutcome::Send(ClientMsg::Scrollback {
+                    split_id: sb.split_id,
+                    action: ScrollbackAction::Exit,
+                });
+            }
             return InputOutcome::Redraw;
         }
 
@@ -1973,6 +2093,32 @@ impl InputController {
                     self.overlay = OverlayState::DeleteWindowConfirm {
                         window_id,
                         window_name,
+                    };
+                    InputOutcome::None
+                }
+            },
+            OverlayState::SetupKeysConfirm {
+                terminal,
+                config_path,
+                missing,
+                file_exists,
+            } => match key.code {
+                KeyCode::Enter | KeyCode::Char('y' | 'Y') if is_plain_text_mod => {
+                    InputOutcome::ApplySetupKeys {
+                        terminal,
+                        config_path,
+                    }
+                }
+                KeyCode::Char('n' | 'N') if is_plain_text_mod => InputOutcome::Redraw,
+                KeyCode::Char('s' | 'S') if is_plain_text_mod => {
+                    InputOutcome::SkipSetupKeysVersion { terminal }
+                }
+                _ => {
+                    self.overlay = OverlayState::SetupKeysConfirm {
+                        terminal,
+                        config_path,
+                        missing,
+                        file_exists,
                     };
                     InputOutcome::None
                 }
@@ -3118,244 +3264,287 @@ impl InputController {
                     },
                 }
             }
-            OverlayState::ScrollbackSearch {
-                split_id,
+            OverlayState::VisibleScreenSearch {
+                tab_id,
                 mut query,
                 mut mode,
-                matches,
+                results,
                 mut selected,
                 error,
-            } => match key.code {
-                KeyCode::Char('r' | 'R')
-                    if key.modifiers == KeyModifiers::CONTROL
-                        || key.modifiers == KeyModifiers::ALT =>
-                {
-                    mode = match mode {
-                        SearchMode::Regex => SearchMode::Plain,
-                        _ => SearchMode::Regex,
-                    };
-                    let sid = split_id.clone();
-                    let q = query.text.clone();
-                    self.overlay = OverlayState::ScrollbackSearch {
-                        split_id,
-                        query,
-                        mode,
-                        matches,
-                        selected: 0,
-                        error: None,
-                    };
-                    InputOutcome::Send(ClientMsg::SearchScrollback {
-                        split_id: sid,
-                        query: q,
-                        mode,
-                    })
-                }
-                KeyCode::Tab => {
-                    mode = mode.next_cycle();
-                    let sid = split_id.clone();
-                    let q = query.text.clone();
-                    self.overlay = OverlayState::ScrollbackSearch {
-                        split_id,
-                        query,
-                        mode,
-                        matches,
-                        selected: 0,
-                        error: None,
-                    };
-                    InputOutcome::Send(ClientMsg::SearchScrollback {
-                        split_id: sid,
-                        query: q,
-                        mode,
-                    })
-                }
-                KeyCode::Char('g' | 'G') if key.modifiers == KeyModifiers::CONTROL => {
-                    mode = mode.next_cycle();
-                    let sid = split_id.clone();
-                    let q = query.text.clone();
-                    self.overlay = OverlayState::ScrollbackSearch {
-                        split_id,
-                        query,
-                        mode,
-                        matches,
-                        selected: 0,
-                        error: None,
-                    };
-                    InputOutcome::Send(ClientMsg::SearchScrollback {
-                        split_id: sid,
-                        query: q,
-                        mode,
-                    })
-                }
-                KeyCode::Char('y' | 'Y') if key.modifiers == KeyModifiers::CONTROL => {
-                    if !matches.is_empty() {
-                        let idx = selected.min(matches.len() - 1);
-                        let matched = matches[idx].matched_text.clone();
-                        self.overlay = OverlayState::ScrollbackSearch {
-                            split_id,
-                            query,
-                            mode,
-                            matches,
-                            selected: idx,
-                            error,
-                        };
-                        if !matched.is_empty() {
-                            return InputOutcome::CopyClipboard(matched);
+                return_to_scrollback,
+            } => {
+                // Pressing Cmd+F again closes tab-level on-screen search without copying its query
+                // into any split's search box.
+                if matches_any(&self.keys.search, &key) {
+                    if let Some(mut sb) = return_to_scrollback {
+                        if snap.is_some_and(|s| !s.tabs.is_empty() && s.focused_split == sb.split_id)
+                        {
+                            sb.search_input_active = true;
+                            self.overlay = OverlayState::Scrollback(sb);
+                            return InputOutcome::Redraw;
                         }
-                        return InputOutcome::Redraw;
-                    }
-                    self.overlay = OverlayState::ScrollbackSearch {
-                        split_id,
-                        query,
-                        mode,
-                        matches,
-                        selected,
-                        error,
-                    };
-                    InputOutcome::Redraw
-                }
-                KeyCode::Enter => {
-                    if !matches.is_empty() {
-                        selected = selected.min(matches.len() - 1);
-                        // Default search is bottom-up: Enter steps older (upward = index - 1);
-                        // Shift+Enter finds previous/newer (downward = index + 1).
-                        if key.modifiers.contains(KeyModifiers::SHIFT) {
-                            selected = (selected + 1) % matches.len();
-                        } else {
-                            selected = if selected == 0 {
-                                matches.len() - 1
-                            } else {
-                                selected - 1
-                            };
+                        if let Some(sid) = snap
+                            .filter(|s| !s.tabs.is_empty() && !s.focused_split.as_str().is_empty())
+                            .map(|s| s.focused_split.clone())
+                        {
+                            self.split_searches
+                                .entry(sid)
+                                .or_insert_with(|| SplitSearchState::new(SearchMode::Plain));
                         }
-                        let line_offset = matches[selected].line_offset;
-                        let sid = split_id.clone();
-                        self.overlay = OverlayState::ScrollbackSearch {
-                            split_id,
-                            query,
-                            mode,
-                            matches,
-                            selected,
-                            error,
-                        };
-                        return InputOutcome::Send(ClientMsg::Action(CommandAction::ScrollToLine {
-                            split_id: sid,
-                            line_offset,
-                        }));
+                        return InputOutcome::Send(ClientMsg::Scrollback {
+                            split_id: sb.split_id,
+                            action: ScrollbackAction::Exit,
+                        });
                     }
-                    self.overlay = OverlayState::ScrollbackSearch {
-                        split_id,
-                        query,
-                        mode,
-                        matches,
-                        selected,
-                        error,
-                    };
-                    InputOutcome::Redraw
-                }
-                KeyCode::Up => {
-                    if !matches.is_empty() {
-                        selected = selected.min(matches.len() - 1);
-                        selected = if selected == 0 {
-                            matches.len() - 1
-                        } else {
-                            selected - 1
-                        };
-                        let line_offset = matches[selected].line_offset;
-                        let sid = split_id.clone();
-                        self.overlay = OverlayState::ScrollbackSearch {
-                            split_id,
-                            query,
-                            mode,
-                            matches,
-                            selected,
-                            error,
-                        };
-                        return InputOutcome::Send(ClientMsg::Action(CommandAction::ScrollToLine {
-                            split_id: sid,
-                            line_offset,
-                        }));
+                    if let Some(sid) = snap
+                        .filter(|s| !s.tabs.is_empty() && !s.focused_split.as_str().is_empty())
+                        .map(|s| s.focused_split.clone())
+                    {
+                        self.split_searches
+                            .entry(sid)
+                            .or_insert_with(|| SplitSearchState::new(SearchMode::Plain));
                     }
-                    self.overlay = OverlayState::ScrollbackSearch {
-                        split_id,
-                        query,
-                        mode,
-                        matches,
-                        selected,
-                        error,
-                    };
-                    InputOutcome::Redraw
+                    return InputOutcome::Redraw;
                 }
-                KeyCode::Down => {
-                    if !matches.is_empty() {
-                        selected = selected.min(matches.len() - 1);
-                        selected = (selected + 1) % matches.len();
-                        let line_offset = matches[selected].line_offset;
-                        let sid = split_id.clone();
-                        self.overlay = OverlayState::ScrollbackSearch {
-                            split_id,
-                            query,
-                            mode,
-                            matches,
-                            selected,
-                            error,
+                let total = visible_search_total_matches(&results);
+                match key.code {
+                    KeyCode::Char('r' | 'R')
+                        if key.modifiers == KeyModifiers::CONTROL
+                            || key.modifiers == KeyModifiers::ALT =>
+                    {
+                        mode = match mode {
+                            SearchMode::Regex => SearchMode::Plain,
+                            _ => SearchMode::Regex,
                         };
-                        return InputOutcome::Send(ClientMsg::Action(CommandAction::ScrollToLine {
-                            split_id: sid,
-                            line_offset,
-                        }));
-                    }
-                    self.overlay = OverlayState::ScrollbackSearch {
-                        split_id,
-                        query,
-                        mode,
-                        matches,
-                        selected,
-                        error,
-                    };
-                    InputOutcome::Redraw
-                }
-                _ => match query.handle_key(key, true) {
-                    TextInputOutcome::Edited => {
-                        let sid = split_id.clone();
                         let q = query.text.clone();
-                        self.overlay = OverlayState::ScrollbackSearch {
-                            split_id,
+                        self.overlay = OverlayState::VisibleScreenSearch {
+                            tab_id,
                             query,
                             mode,
-                            matches,
+                            results,
                             selected: 0,
                             error: None,
+                            return_to_scrollback,
                         };
-                        InputOutcome::Send(ClientMsg::SearchScrollback {
-                            split_id: sid,
-                            query: q,
-                            mode,
-                        })
+                        InputOutcome::Send(ClientMsg::SearchVisibleSplits { query: q, mode })
                     }
-                    TextInputOutcome::Moved => {
-                        self.overlay = OverlayState::ScrollbackSearch {
-                            split_id,
+                    KeyCode::Tab => {
+                        mode = mode.next_cycle();
+                        let q = query.text.clone();
+                        self.overlay = OverlayState::VisibleScreenSearch {
+                            tab_id,
                             query,
                             mode,
-                            matches,
+                            results,
+                            selected: 0,
+                            error: None,
+                            return_to_scrollback,
+                        };
+                        InputOutcome::Send(ClientMsg::SearchVisibleSplits { query: q, mode })
+                    }
+                    KeyCode::Char('g' | 'G') if key.modifiers == KeyModifiers::CONTROL => {
+                        mode = mode.next_cycle();
+                        let q = query.text.clone();
+                        self.overlay = OverlayState::VisibleScreenSearch {
+                            tab_id,
+                            query,
+                            mode,
+                            results,
+                            selected: 0,
+                            error: None,
+                            return_to_scrollback,
+                        };
+                        InputOutcome::Send(ClientMsg::SearchVisibleSplits { query: q, mode })
+                    }
+                    KeyCode::Char('y' | 'Y') if key.modifiers == KeyModifiers::CONTROL => {
+                        if total > 0 {
+                            let idx = selected.min(total - 1);
+                            let matched = resolve_visible_search_match(&results, idx)
+                                .map(|(_, _, h)| h.matched_text.clone())
+                                .unwrap_or_default();
+                            self.overlay = OverlayState::VisibleScreenSearch {
+                                tab_id,
+                                query,
+                                mode,
+                                results,
+                                selected: idx,
+                                error,
+                                return_to_scrollback,
+                            };
+                            if !matched.is_empty() {
+                                return InputOutcome::CopyClipboard(matched);
+                            }
+                            return InputOutcome::Redraw;
+                        }
+                        self.overlay = OverlayState::VisibleScreenSearch {
+                            tab_id,
+                            query,
+                            mode,
+                            results,
                             selected,
                             error,
+                            return_to_scrollback,
                         };
                         InputOutcome::Redraw
                     }
-                    TextInputOutcome::Unhandled => {
-                        self.overlay = OverlayState::ScrollbackSearch {
-                            split_id,
+                    KeyCode::Enter => {
+                        if total > 0 {
+                            selected = selected.min(total - 1);
+                            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                                selected = (selected + 1) % total;
+                            } else {
+                                selected = if selected == 0 {
+                                    total - 1
+                                } else {
+                                    selected - 1
+                                };
+                            }
+                            let target_sid = resolve_visible_search_match(&results, selected)
+                                .map(|(sid, _, _)| sid.clone());
+                            self.overlay = OverlayState::VisibleScreenSearch {
+                                tab_id,
+                                query,
+                                mode,
+                                results,
+                                selected,
+                                error,
+                                return_to_scrollback,
+                            };
+                            if let Some(sid) = target_sid {
+                                if snap.is_some_and(|s| s.focused_split != sid) {
+                                    return InputOutcome::Send(ClientMsg::Action(
+                                        CommandAction::FocusSplit(sid),
+                                    ));
+                                }
+                            }
+                            return InputOutcome::Redraw;
+                        }
+                        self.overlay = OverlayState::VisibleScreenSearch {
+                            tab_id,
                             query,
                             mode,
-                            matches,
+                            results,
                             selected,
                             error,
+                            return_to_scrollback,
                         };
-                        InputOutcome::None
+                        InputOutcome::Redraw
                     }
-                },
-            },
+                    KeyCode::Up => {
+                        if total > 0 {
+                            selected = selected.min(total - 1);
+                            selected = if selected == 0 {
+                                total - 1
+                            } else {
+                                selected - 1
+                            };
+                            let target_sid = resolve_visible_search_match(&results, selected)
+                                .map(|(sid, _, _)| sid.clone());
+                            self.overlay = OverlayState::VisibleScreenSearch {
+                                tab_id,
+                                query,
+                                mode,
+                                results,
+                                selected,
+                                error,
+                                return_to_scrollback,
+                            };
+                            if let Some(sid) = target_sid {
+                                if snap.is_some_and(|s| s.focused_split != sid) {
+                                    return InputOutcome::Send(ClientMsg::Action(
+                                        CommandAction::FocusSplit(sid),
+                                    ));
+                                }
+                            }
+                            return InputOutcome::Redraw;
+                        }
+                        self.overlay = OverlayState::VisibleScreenSearch {
+                            tab_id,
+                            query,
+                            mode,
+                            results,
+                            selected,
+                            error,
+                            return_to_scrollback,
+                        };
+                        InputOutcome::Redraw
+                    }
+                    KeyCode::Down => {
+                        if total > 0 {
+                            selected = selected.min(total - 1);
+                            selected = (selected + 1) % total;
+                            let target_sid = resolve_visible_search_match(&results, selected)
+                                .map(|(sid, _, _)| sid.clone());
+                            self.overlay = OverlayState::VisibleScreenSearch {
+                                tab_id,
+                                query,
+                                mode,
+                                results,
+                                selected,
+                                error,
+                                return_to_scrollback,
+                            };
+                            if let Some(sid) = target_sid {
+                                if snap.is_some_and(|s| s.focused_split != sid) {
+                                    return InputOutcome::Send(ClientMsg::Action(
+                                        CommandAction::FocusSplit(sid),
+                                    ));
+                                }
+                            }
+                            return InputOutcome::Redraw;
+                        }
+                        self.overlay = OverlayState::VisibleScreenSearch {
+                            tab_id,
+                            query,
+                            mode,
+                            results,
+                            selected,
+                            error,
+                            return_to_scrollback,
+                        };
+                        InputOutcome::Redraw
+                    }
+                    _ => match query.handle_key(key, true) {
+                        TextInputOutcome::Edited => {
+                            let q = query.text.clone();
+                            self.overlay = OverlayState::VisibleScreenSearch {
+                                tab_id,
+                                query,
+                                mode,
+                                results,
+                                selected: 0,
+                                error: None,
+                                return_to_scrollback,
+                            };
+                            InputOutcome::Send(ClientMsg::SearchVisibleSplits { query: q, mode })
+                        }
+                        TextInputOutcome::Moved => {
+                            self.overlay = OverlayState::VisibleScreenSearch {
+                                tab_id,
+                                query,
+                                mode,
+                                results,
+                                selected,
+                                error,
+                                return_to_scrollback,
+                            };
+                            InputOutcome::Redraw
+                        }
+                        TextInputOutcome::Unhandled => {
+                            self.overlay = OverlayState::VisibleScreenSearch {
+                                tab_id,
+                                query,
+                                mode,
+                                results,
+                                selected,
+                                error,
+                                return_to_scrollback,
+                            };
+                            InputOutcome::None
+                        }
+                    },
+                }
+            }
             OverlayState::Scrollback(sb) => {
                 self.overlay = OverlayState::Scrollback(sb);
                 InputOutcome::None
@@ -3363,7 +3552,166 @@ impl InputController {
         }
     }
 
-    fn handle_scrollback_key(&mut self, key: KeyEvent) -> InputOutcome {
+    fn handle_split_search_key(
+        &mut self,
+        split_id: SplitId,
+        key: KeyEvent,
+        snap: Option<&UiSnapshot>,
+    ) -> InputOutcome {
+        if key.code == KeyCode::Esc
+            || (key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('c' | 'C')))
+        {
+            self.split_searches.remove(&split_id);
+            return InputOutcome::Redraw;
+        }
+        // Cmd+F twice opens a separate, fresh tab-level on-screen search bar across all visible
+        // splits without reusing or overwriting this split's search box (only removing a transient
+        // empty default box created by the first Cmd+F of a double-tap).
+        if matches_any(&self.keys.search, &key) {
+            if let Some(s) = snap.filter(|s| !s.tabs.is_empty()) {
+                let is_empty_default = self.split_searches.get(&split_id).is_some_and(|ss| {
+                    ss.query.is_empty() && ss.mode == SearchMode::Plain && ss.matches.is_empty()
+                });
+                if is_empty_default {
+                    self.split_searches.remove(&split_id);
+                }
+                self.set_overlay(OverlayState::VisibleScreenSearch {
+                    tab_id: s.active_tab.clone(),
+                    query: TextInput::default(),
+                    mode: SearchMode::Plain,
+                    results: Vec::new(),
+                    selected: 0,
+                    error: None,
+                    return_to_scrollback: None,
+                });
+                return InputOutcome::Redraw;
+            }
+        }
+        if matches_any(&self.keys.global_search, &key) {
+            self.set_overlay(OverlayState::GlobalSearch {
+                query: TextInput::default(),
+                hits: Vec::new(),
+                selected: 0,
+                loading: false,
+            });
+            return InputOutcome::Redraw;
+        }
+
+        let Some(ss) = self.split_searches.get_mut(&split_id) else {
+            return InputOutcome::None;
+        };
+        match key.code {
+            KeyCode::Char('r' | 'R')
+                if key.modifiers == KeyModifiers::CONTROL || key.modifiers == KeyModifiers::ALT =>
+            {
+                ss.mode = match ss.mode {
+                    SearchMode::Regex => SearchMode::Plain,
+                    _ => SearchMode::Regex,
+                };
+                ss.selected = 0;
+                ss.error = None;
+                InputOutcome::Send(ClientMsg::SearchScrollback {
+                    split_id,
+                    query: ss.query.text.clone(),
+                    mode: ss.mode,
+                })
+            }
+            KeyCode::Tab => {
+                ss.mode = ss.mode.next_cycle();
+                ss.selected = 0;
+                ss.error = None;
+                InputOutcome::Send(ClientMsg::SearchScrollback {
+                    split_id,
+                    query: ss.query.text.clone(),
+                    mode: ss.mode,
+                })
+            }
+            KeyCode::Char('g' | 'G') if key.modifiers == KeyModifiers::CONTROL => {
+                ss.mode = ss.mode.next_cycle();
+                ss.selected = 0;
+                ss.error = None;
+                InputOutcome::Send(ClientMsg::SearchScrollback {
+                    split_id,
+                    query: ss.query.text.clone(),
+                    mode: ss.mode,
+                })
+            }
+            KeyCode::Char('y' | 'Y') if key.modifiers == KeyModifiers::CONTROL => {
+                if !ss.matches.is_empty() {
+                    let idx = ss.selected.min(ss.matches.len() - 1);
+                    ss.selected = idx;
+                    let matched = ss.matches[idx].matched_text.clone();
+                    if !matched.is_empty() {
+                        return InputOutcome::CopyClipboard(matched);
+                    }
+                }
+                InputOutcome::Redraw
+            }
+            KeyCode::Enter => {
+                if !ss.matches.is_empty() {
+                    let len = ss.matches.len();
+                    let cur = ss.selected.min(len - 1);
+                    let next = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                        (cur + 1) % len
+                    } else if cur == 0 {
+                        len - 1
+                    } else {
+                        cur - 1
+                    };
+                    ss.selected = next;
+                    let line_offset = ss.matches[next].line_offset;
+                    return InputOutcome::Send(ClientMsg::Action(CommandAction::ScrollToLine {
+                        split_id,
+                        line_offset,
+                    }));
+                }
+                InputOutcome::Redraw
+            }
+            KeyCode::Up => {
+                if !ss.matches.is_empty() {
+                    let len = ss.matches.len();
+                    let cur = ss.selected.min(len - 1);
+                    let next = if cur == 0 { len - 1 } else { cur - 1 };
+                    ss.selected = next;
+                    let line_offset = ss.matches[next].line_offset;
+                    return InputOutcome::Send(ClientMsg::Action(CommandAction::ScrollToLine {
+                        split_id,
+                        line_offset,
+                    }));
+                }
+                InputOutcome::Redraw
+            }
+            KeyCode::Down => {
+                if !ss.matches.is_empty() {
+                    let len = ss.matches.len();
+                    let next = (ss.selected.min(len - 1) + 1) % len;
+                    ss.selected = next;
+                    let line_offset = ss.matches[next].line_offset;
+                    return InputOutcome::Send(ClientMsg::Action(CommandAction::ScrollToLine {
+                        split_id,
+                        line_offset,
+                    }));
+                }
+                InputOutcome::Redraw
+            }
+            _ => match ss.query.handle_key(key, true) {
+                TextInputOutcome::Edited => {
+                    ss.selected = 0;
+                    ss.error = None;
+                    InputOutcome::Send(ClientMsg::SearchScrollback {
+                        split_id,
+                        query: ss.query.text.clone(),
+                        mode: ss.mode,
+                    })
+                }
+                TextInputOutcome::Moved => InputOutcome::Redraw,
+                TextInputOutcome::Unhandled => InputOutcome::None,
+            },
+        }
+    }
+
+    fn handle_scrollback_key(&mut self, key: KeyEvent, snap: Option<&UiSnapshot>) -> InputOutcome {
         let OverlayState::Scrollback(mut sb) =
             std::mem::replace(&mut self.overlay, OverlayState::None)
         else {
@@ -3383,6 +3731,23 @@ impl InputController {
                 sb.search_origin = None;
                 self.overlay = OverlayState::Scrollback(sb);
                 return InputOutcome::Redraw;
+            }
+            if matches_any(&self.keys.search, &key) {
+                if let Some(s) = snap.filter(|s| !s.tabs.is_empty()) {
+                    if sb.search_query.is_empty() && sb.search_mode == SearchMode::Plain {
+                        sb.search_input_active = false;
+                    }
+                    self.set_overlay(OverlayState::VisibleScreenSearch {
+                        tab_id: s.active_tab.clone(),
+                        query: TextInput::default(),
+                        mode: SearchMode::Plain,
+                        results: Vec::new(),
+                        selected: 0,
+                        error: None,
+                        return_to_scrollback: Some(sb),
+                    });
+                    return InputOutcome::Redraw;
+                }
             }
             match key.code {
                 KeyCode::Char('r' | 'R')
@@ -4098,27 +4463,17 @@ impl InputController {
             }
             OverlayTrigger::ScrollbackSearch => {
                 if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.focused_split.as_str().is_empty()) {
-                    self.set_overlay(OverlayState::ScrollbackSearch {
-                        split_id: s.focused_split.clone(),
-                        query: TextInput::default(),
-                        mode: SearchMode::Plain,
-                        matches: Vec::new(),
-                        selected: 0,
-                        error: None,
-                    });
+                    self.overlay = OverlayState::None;
+                    self.split_searches
+                        .insert(s.focused_split.clone(), SplitSearchState::new(SearchMode::Plain));
                 }
                 InputOutcome::Redraw
             }
             OverlayTrigger::ScrollbackSearchRegex => {
                 if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.focused_split.as_str().is_empty()) {
-                    self.set_overlay(OverlayState::ScrollbackSearch {
-                        split_id: s.focused_split.clone(),
-                        query: TextInput::default(),
-                        mode: SearchMode::Regex,
-                        matches: Vec::new(),
-                        selected: 0,
-                        error: None,
-                    });
+                    self.overlay = OverlayState::None;
+                    self.split_searches
+                        .insert(s.focused_split.clone(), SplitSearchState::new(SearchMode::Regex));
                 }
                 InputOutcome::Redraw
             }
@@ -4126,18 +4481,27 @@ impl InputController {
                 if let Some(s) = snap.filter(|s| !s.tabs.is_empty() && !s.focused_split.as_str().is_empty()) {
                     let sid = s.focused_split.clone();
                     let mode = SearchMode::Preset(preset);
-                    self.set_overlay(OverlayState::ScrollbackSearch {
-                        split_id: sid.clone(),
-                        query: TextInput::default(),
-                        mode,
-                        matches: Vec::new(),
-                        selected: 0,
-                        error: None,
-                    });
+                    self.overlay = OverlayState::None;
+                    self.split_searches
+                        .insert(sid.clone(), SplitSearchState::new(mode));
                     return InputOutcome::Send(ClientMsg::SearchScrollback {
                         split_id: sid,
                         query: String::new(),
                         mode,
+                    });
+                }
+                InputOutcome::Redraw
+            }
+            OverlayTrigger::VisibleScreenSearch => {
+                if let Some(s) = snap.filter(|s| !s.tabs.is_empty()) {
+                    self.set_overlay(OverlayState::VisibleScreenSearch {
+                        tab_id: s.active_tab.clone(),
+                        query: TextInput::default(),
+                        mode: SearchMode::Plain,
+                        results: Vec::new(),
+                        selected: 0,
+                        error: None,
+                        return_to_scrollback: None,
                     });
                 }
                 InputOutcome::Redraw
@@ -4271,8 +4635,8 @@ impl InputController {
             if matches!(self.overlay, OverlayState::Scrollback(_)) {
                 return self.handle_scrollback_mouse(ev, snap, hits, grids, now);
             }
-            if matches!(self.overlay, OverlayState::ScrollbackSearch { .. }) {
-                return self.handle_scrollback_search_mouse(ev, snap, hits, grids, now);
+            if matches!(self.overlay, OverlayState::VisibleScreenSearch { .. }) {
+                return self.handle_visible_screen_search_mouse(ev, snap, hits, grids, now);
             }
             if let OverlayState::PasteConfirm {
                 ref text,
@@ -4402,11 +4766,37 @@ impl InputController {
                     return InputOutcome::None;
                 }
 
-                // Forward to mouse-aware inner app unless Shift is held.
+                // Clicking an open per-split search pill focuses that split without starting text selection.
+                if let Some((pill_sid, _)) = hits
+                    .search_pill_rects
+                    .iter()
+                    .find(|(_, r)| r.contains(ev.column, ev.row))
+                {
+                    self.mouse.last_click = None;
+                    if pill_sid != &s.focused_split {
+                        return InputOutcome::Send(ClientMsg::Action(CommandAction::FocusSplit(
+                            pill_sid.clone(),
+                        )));
+                    }
+                    return InputOutcome::None;
+                }
+                if hits.search_pill_rects.is_empty()
+                    && hits
+                        .search_pill_rect
+                        .is_some_and(|r| r.contains(ev.column, ev.row))
+                    && !self.split_searches.is_empty()
+                {
+                    self.mouse.last_click = None;
+                    return InputOutcome::None;
+                }
+
+                // Forward to mouse-aware inner app unless Shift is held or the clicked split has an open search box.
                 if !ev.modifiers.contains(KeyModifiers::SHIFT) {
                     if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row))
                     {
-                        if split.mouse_mode != MouseMode::None {
+                        if split.mouse_mode != MouseMode::None
+                            && !self.split_searches.contains_key(&split.id)
+                        {
                             self.mouse.last_click = None;
                             let lc = ev.column - split.rect.x;
                             let lr = ev.row - split.rect.y;
@@ -4649,6 +5039,12 @@ impl InputController {
                 self.mouse.selecting = None;
                 if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row))
                 {
+                    if self.split_searches.contains_key(&split.id) {
+                        return InputOutcome::Send(ClientMsg::ScrollViewport {
+                            split_id: split.id.clone(),
+                            delta: 3,
+                        });
+                    }
                     if split.mouse_mode != MouseMode::None && !ev.modifiers.contains(KeyModifiers::SHIFT) {
                         let lc = ev.column - split.rect.x;
                         let lr = ev.row - split.rect.y;
@@ -4683,10 +5079,17 @@ impl InputController {
                 }
                 InputOutcome::None
             }
+            MouseEventKind::Moved => self.handle_hover_focus(ev, s, hits, false),
             MouseEventKind::ScrollDown => {
                 self.mouse.selecting = None;
                 if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row))
                 {
+                    if self.split_searches.contains_key(&split.id) {
+                        return InputOutcome::Send(ClientMsg::ScrollViewport {
+                            split_id: split.id.clone(),
+                            delta: -3,
+                        });
+                    }
                     if split.mouse_mode != MouseMode::None && !ev.modifiers.contains(KeyModifiers::SHIFT) {
                         let lc = ev.column - split.rect.x;
                         let lr = ev.row - split.rect.y;
@@ -4997,7 +5400,42 @@ impl InputController {
         }
     }
 
-    fn handle_scrollback_search_mouse(
+    fn handle_hover_focus(
+        &mut self,
+        ev: MouseEvent,
+        s: &UiSnapshot,
+        hits: &HitRegions,
+        ignore_search_pill: bool,
+    ) -> InputOutcome {
+        if !self.config.focus_follows_mouse
+            || self.mouse.dragging_border.is_some()
+            || self.mouse.dragging_tab.is_some()
+            || self.mouse.selecting.is_some()
+            || self.mouse.mouse_capture.is_some()
+            || hits.tab_bar_rect.contains(ev.column, ev.row)
+            || (ignore_search_pill
+                && hits
+                    .search_pill_rect
+                    .is_some_and(|r| r.contains(ev.column, ev.row)))
+        {
+            return InputOutcome::None;
+        }
+        if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row)) {
+            if split.id != s.focused_split {
+                if self.last_hover_split.as_ref() != Some(&split.id) {
+                    self.last_hover_split = Some(split.id.clone());
+                    return InputOutcome::Send(ClientMsg::Action(CommandAction::FocusSplit(
+                        split.id.clone(),
+                    )));
+                }
+            } else {
+                self.last_hover_split = None;
+            }
+        }
+        InputOutcome::None
+    }
+
+    fn handle_visible_screen_search_mouse(
         &mut self,
         ev: MouseEvent,
         snap: Option<&UiSnapshot>,
@@ -5016,12 +5454,26 @@ impl InputController {
             return InputOutcome::None;
         }
         match ev.kind {
+            MouseEventKind::Moved => self.handle_hover_focus(ev, s, hits, true),
             MouseEventKind::Down(MouseButton::Left) => {
                 if hits.tab_bar_rect.contains(ev.column, ev.row) {
                     self.mouse.clear();
                     for (tid, rect) in &hits.tab_rects {
                         if rect.contains(ev.column, ev.row) {
-                            self.overlay = OverlayState::None;
+                            let prev = std::mem::replace(&mut self.overlay, OverlayState::None);
+                            if let OverlayState::VisibleScreenSearch {
+                                return_to_scrollback: Some(sb),
+                                ..
+                            } = prev
+                            {
+                                return InputOutcome::SendMany(vec![
+                                    ClientMsg::Scrollback {
+                                        split_id: sb.split_id,
+                                        action: ScrollbackAction::Exit,
+                                    },
+                                    ClientMsg::Action(CommandAction::FocusTab(tid.clone())),
+                                ]);
+                            }
                             return InputOutcome::Send(ClientMsg::Action(CommandAction::FocusTab(
                                 tid.clone(),
                             )));
@@ -5035,21 +5487,32 @@ impl InputController {
             MouseEventKind::Up(MouseButton::Left) => {
                 self.finish_split_selection().unwrap_or(InputOutcome::None)
             }
-            MouseEventKind::ScrollUp => {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row)) {
-                    return InputOutcome::Send(ClientMsg::ScrollViewport {
+                    let delta = if matches!(ev.kind, MouseEventKind::ScrollUp) {
+                        3
+                    } else {
+                        -3
+                    };
+                    let refresh = match &self.overlay {
+                        OverlayState::VisibleScreenSearch { query, mode, .. }
+                            if !query.is_empty() || matches!(mode, SearchMode::Preset(_)) =>
+                        {
+                            Some(ClientMsg::SearchVisibleSplits {
+                                query: query.text.clone(),
+                                mode: *mode,
+                            })
+                        }
+                        _ => None,
+                    };
+                    let scroll_msg = ClientMsg::ScrollViewport {
                         split_id: split.id.clone(),
-                        delta: 3,
-                    });
-                }
-                InputOutcome::None
-            }
-            MouseEventKind::ScrollDown => {
-                if let Some(split) = s.splits.iter().find(|sp| sp.rect.contains(ev.column, ev.row)) {
-                    return InputOutcome::Send(ClientMsg::ScrollViewport {
-                        split_id: split.id.clone(),
-                        delta: -3,
-                    });
+                        delta,
+                    };
+                    if let Some(search_msg) = refresh {
+                        return InputOutcome::SendMany(vec![scroll_msg, search_msg]);
+                    }
+                    return InputOutcome::Send(scroll_msg);
                 }
                 InputOutcome::None
             }
@@ -5545,18 +6008,56 @@ pub fn encode_mouse_event(
     }
 }
 
+fn augment_editing_key_with_os_mods(mut key: KeyEvent, os_mods: Option<KeyModifiers>) -> KeyEvent {
+    if key.kind == KeyEventKind::Release
+        || !key.modifiers.is_empty()
+        || !matches!(
+            key.code,
+            KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Right
+        )
+    {
+        return key;
+    }
+    if let Some(mods) = os_mods {
+        if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::SHIFT) {
+            if mods.intersects(KeyModifiers::SUPER | KeyModifiers::META) {
+                key.modifiers |= KeyModifiers::SUPER;
+            } else if mods.contains(KeyModifiers::ALT) {
+                key.modifiers |= KeyModifiers::ALT;
+            }
+        }
+    }
+    key
+}
+
 /// Converts a `crossterm::event::KeyEvent` into VT/xterm input bytes for a PTY.
 pub fn encode_key_event(key: KeyEvent) -> Option<Vec<u8>> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-    let super_key = key.modifiers.contains(KeyModifiers::SUPER);
+    let super_key = key
+        .modifiers
+        .intersects(KeyModifiers::SUPER | KeyModifiers::META);
     let mod_mask = (if shift { 1u8 } else { 0 })
         + (if alt { 2u8 } else { 0 })
         + (if ctrl { 4u8 } else { 0 });
 
     let mut out = Vec::new();
     match key.code {
+        KeyCode::Backspace | KeyCode::Char('\x08') => {
+            if super_key && !ctrl && !alt {
+                out.push(0x15);
+            } else {
+                if alt {
+                    out.push(0x1b);
+                }
+                if ctrl {
+                    out.push(0x08);
+                } else {
+                    out.push(0x7f);
+                }
+            }
+        }
         KeyCode::Char(c) => {
             if ctrl {
                 let lc = c.to_ascii_lowercase();
@@ -5625,20 +6126,6 @@ pub fn encode_key_event(key: KeyEvent) -> Option<Vec<u8>> {
             }
         }
         KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
-        KeyCode::Backspace => {
-            if super_key && !ctrl && !alt {
-                out.push(0x15);
-            } else {
-                if alt {
-                    out.push(0x1b);
-                }
-                if ctrl {
-                    out.push(0x08);
-                } else {
-                    out.push(0x7f);
-                }
-            }
-        }
         KeyCode::Esc => out.push(0x1b),
         KeyCode::Up => {
             if super_key && !ctrl && !alt && !shift {
@@ -7577,12 +8064,13 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Cmd+F opens ScrollbackSearch
+        // 1. Cmd+F opens per-split search on s1
         ctrl.handle_key(
             KeyEvent::new(KeyCode::Char('f'), KeyModifiers::SUPER),
             Some(&snap),
         );
-        assert!(matches!(ctrl.overlay, OverlayState::ScrollbackSearch { .. }));
+        assert!(ctrl.split_searches.contains_key(&SplitId::from("s1")));
+        assert!(!ctrl.overlay.is_open());
         ctrl.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), Some(&snap));
         let search_hits = vec![
             SearchHit {
@@ -7614,10 +8102,7 @@ mod tests {
             grids.get(&SplitId::from("s1")),
         );
         // Default search starts at the bottom-most match (index 2, line_offset 0)
-        assert!(matches!(
-            ctrl.overlay,
-            OverlayState::ScrollbackSearch { selected: 2, .. }
-        ));
+        assert_eq!(ctrl.split_searches[&SplitId::from("s1")].selected, 2);
 
         // Enter searches upward (older match -> index 1, line_offset -5)
         let up_enter =
@@ -7719,9 +8204,11 @@ mod tests {
                 [ClientMsg::CopySelection { start_col: 2, start_row: 1, end_col: 10, end_row: 1, .. }]
             )
         ));
-        assert!(matches!(ctrl.overlay, OverlayState::ScrollbackSearch { .. }));
+        assert!(ctrl.split_searches.contains_key(&SplitId::from("s1")));
+        assert!(!ctrl.overlay.is_open());
 
         // 2. Scrollback mode: Cmd+F defaults to Backward (bottom-up), Shift+Enter steps prev while keeping input open, and drag selects
+        ctrl.split_searches.clear();
         ctrl.overlay = OverlayState::Scrollback(Box::new(ScrollbackState::new(SplitId::from("s1"))));
         ctrl.handle_key(
             KeyEvent::new(KeyCode::Char('f'), KeyModifiers::SUPER),
@@ -8006,15 +8493,18 @@ mod tests {
             OverlayState::TextPrompt { ref input, .. } if input.as_str() == "-beta"
         ));
 
-        // 3. ScrollbackSearch sends SearchScrollback on Opt+Backspace
-        ctrl.overlay = OverlayState::ScrollbackSearch {
-            split_id: SplitId::from("s1"),
-            query: TextInput::new("one two"),
-            mode: SearchMode::Plain,
-            matches: vec![],
-            selected: 0,
-            error: None,
-        };
+        // 3. Per-split search sends SearchScrollback on Opt+Backspace
+        ctrl.overlay = OverlayState::None;
+        ctrl.split_searches.insert(
+            SplitId::from("s1"),
+            SplitSearchState {
+                query: TextInput::new("one two"),
+                mode: SearchMode::Plain,
+                matches: vec![],
+                selected: 0,
+                error: None,
+            },
+        );
         let search_del = ctrl.handle_key(
             KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT),
             Some(&snap),
@@ -8286,17 +8776,12 @@ mod tests {
             t4 + Duration::from_millis(40),
         );
 
-        // 5. ScrollbackSearch sends ScrollViewport; Scrollback mode sends ScrollViewportLines.
+        // 5. Per-split search sends ScrollViewport; Scrollback mode sends ScrollViewportLines.
         let t5 = t4 + Duration::from_secs(2);
         grids.get_mut(&SplitId::from("s1")).unwrap().display_offset = 3;
-        ctrl.overlay = OverlayState::ScrollbackSearch {
-            split_id: SplitId::from("s1"),
-            query: TextInput::default(),
-            mode: SearchMode::Plain,
-            matches: vec![],
-            selected: 0,
-            error: None,
-        };
+        ctrl.overlay = OverlayState::None;
+        ctrl.split_searches
+            .insert(SplitId::from("s1"), SplitSearchState::new(SearchMode::Plain));
         ctrl.handle_mouse_at(down(4, 6), Some(&snap), &hits, &grids, t5);
         let search_edge = ctrl.handle_mouse_at(
             drag(4, 1),
@@ -9567,5 +10052,525 @@ mod tests {
             &empty,
         );
         assert_eq!(cur_scroll(&ctrl), 0);
+    }
+
+    #[test]
+    fn multi_split_search_focus_routing_and_cmd_f_twice_visible_search() {
+        let mut snap = snap_with_tab();
+        snap.splits[0].rect = Rect::new(0, 1, 40, 23);
+        snap.splits.push(SplitLayoutInfo {
+            id: SplitId::from("s2"),
+            rect: Rect::new(41, 1, 39, 23),
+            focused: false,
+            cwd: "/tmp".into(),
+            process_name: "zsh".into(),
+            ssh: None,
+            pending_reconnect_cmd: None,
+            mouse_mode: MouseMode::Sgr,
+            pane_title: None,
+        });
+        let mut ctrl = InputController::default();
+        let grids = HashMap::new();
+        let hits = HitRegions::default();
+
+        // 1. Open search on s1 and type "a"
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        let q1 = ctrl.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            q1,
+            InputOutcome::Send(ClientMsg::SearchScrollback { ref split_id, ref query, .. })
+                if split_id == &SplitId::from("s1") && query == "a"
+        ));
+
+        // 2. Click second split (s2) -> sends FocusSplit(s2) and keeps s1's search open
+        let click_s2 = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 50,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+            &grids,
+        );
+        assert!(matches!(
+            click_s2,
+            InputOutcome::SendMany(ref msgs)
+                if matches!(&msgs[0], ClientMsg::Action(CommandAction::FocusSplit(sid)) if sid == &SplitId::from("s2"))
+        ));
+        assert!(ctrl.split_searches.contains_key(&SplitId::from("s1")));
+
+        // Apply focus change to snapshot -> typing goes to s2's PTY, not s1's search box
+        snap.focused_split = SplitId::from("s2");
+        snap.splits[0].focused = false;
+        snap.splits[1].focused = true;
+        assert!(ctrl.sync_with_snapshot(&snap).is_none());
+        assert!(ctrl.split_searches.contains_key(&SplitId::from("s1")));
+        let pty_key = ctrl.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            pty_key,
+            InputOutcome::Send(ClientMsg::InputBytes { ref split_id, .. })
+                if split_id == &SplitId::from("s2")
+        ));
+
+        // 3. Cmd+F on s2 opens a SECOND independent search box; typing goes to s2's search box
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        assert_eq!(ctrl.split_searches.len(), 2);
+        let q2 = ctrl.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            q2,
+            InputOutcome::Send(ClientMsg::SearchScrollback { ref split_id, ref query, .. })
+                if split_id == &SplitId::from("s2") && query == "b"
+        ));
+        assert_eq!(ctrl.split_searches[&SplitId::from("s1")].query.as_str(), "a");
+        assert_eq!(ctrl.split_searches[&SplitId::from("s2")].query.as_str(), "b");
+
+        // 4. Clicking s1's pill sends FocusSplit(s1) without starting selection
+        let pill_hits = HitRegions {
+            search_pill_rects: vec![
+                (SplitId::from("s1"), Rect::new(10, 1, 28, 1)),
+                (SplitId::from("s2"), Rect::new(50, 1, 28, 1)),
+            ],
+            ..Default::default()
+        };
+        let click_s1_pill = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 15,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &pill_hits,
+            &grids,
+        );
+        assert!(matches!(
+            click_s1_pill,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusSplit(ref sid)))
+                if sid == &SplitId::from("s1")
+        ));
+        assert!(ctrl.mouse.selecting.is_none());
+
+        // 5. Esc on focused s2 closes ONLY s2's search box
+        ctrl.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), Some(&snap));
+        assert!(!ctrl.split_searches.contains_key(&SplitId::from("s2")));
+        assert!(ctrl.split_searches.contains_key(&SplitId::from("s1")));
+
+        // 6. Focus s1 and press Cmd+F while s1 already has a non-empty search box ->
+        // opens a fresh, independent tab-level VisibleScreenSearch WITHOUT reusing/overwriting s1's box!
+        snap.focused_split = SplitId::from("s1");
+        snap.splits[0].focused = true;
+        snap.splits[1].focused = false;
+        let to_vis = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        assert!(matches!(to_vis, InputOutcome::Redraw));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::VisibleScreenSearch {
+                ref query,
+                ref return_to_scrollback,
+                ..
+            } if query.is_empty() && return_to_scrollback.is_none()
+        ));
+        assert_eq!(ctrl.split_searches[&SplitId::from("s1")].query.as_str(), "a");
+
+        // Type "a" inside the independent tab search bar -> sends SearchVisibleSplits
+        let vis_q =
+            ctrl.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            vis_q,
+            InputOutcome::Send(ClientMsg::SearchVisibleSplits { ref query, .. }) if query == "a"
+        ));
+
+        // Populate matches across both s1 and s2; Enter steps to s2 focusing it (never ScrollToLine)
+        ctrl.handle_visible_splits_search_results(
+            "a".into(),
+            SearchMode::Plain,
+            vec![
+                (
+                    SplitId::from("s1"),
+                    vec![SearchHit {
+                        line_offset: 1,
+                        start_col: 0,
+                        end_col: 1,
+                        preview: "a1".into(),
+                        matched_text: "a".into(),
+                    }],
+                ),
+                (
+                    SplitId::from("s2"),
+                    vec![SearchHit {
+                        line_offset: 2,
+                        start_col: 0,
+                        end_col: 1,
+                        preview: "a2".into(),
+                        matched_text: "a".into(),
+                    }],
+                ),
+            ],
+            None,
+            Some(&snap),
+        );
+        let step_next =
+            ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(
+            step_next,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusSplit(ref sid)))
+                if sid == &SplitId::from("s2")
+        ));
+
+        // Pressing Cmd+F again closes VisibleScreenSearch WITHOUT overwriting s1's search box ("a")
+        let back = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        assert!(matches!(back, InputOutcome::Redraw));
+        assert!(!ctrl.overlay.is_open());
+        assert_eq!(ctrl.split_searches[&SplitId::from("s1")].query.as_str(), "a");
+
+        // Double-tapping Cmd+F on an unsearched split (s2) cleans up the transient empty box
+        snap.focused_split = SplitId::from("s2");
+        snap.splits[0].focused = false;
+        snap.splits[1].focused = true;
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        assert!(ctrl.split_searches.contains_key(&SplitId::from("s2")));
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        assert!(!ctrl.split_searches.contains_key(&SplitId::from("s2")));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::VisibleScreenSearch { .. }
+        ));
+    }
+
+    #[test]
+    fn hover_focus_setting_and_scrolled_up_on_screen_search() {
+        let mut snap = snap_with_tab();
+        snap.splits[0].rect = Rect::new(0, 1, 40, 23);
+        snap.splits.push(SplitLayoutInfo {
+            id: SplitId::from("s2"),
+            rect: Rect::new(41, 1, 39, 23),
+            focused: false,
+            cwd: "/tmp".into(),
+            process_name: "zsh".into(),
+            ssh: None,
+            pending_reconnect_cmd: None,
+            mouse_mode: MouseMode::None,
+            pane_title: None,
+        });
+        let hits = HitRegions::default();
+        let grids = HashMap::new();
+        let mut ctrl = InputController::default();
+
+        // Hover over s2 focuses s2 once; repeat move in s2 is deduplicated
+        let mv1 = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 50,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+            &grids,
+        );
+        assert!(matches!(
+            mv1,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::FocusSplit(ref sid)))
+                if sid == &SplitId::from("s2")
+        ));
+        let mv2 = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 55,
+                row: 6,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+            &grids,
+        );
+        assert!(matches!(mv2, InputOutcome::None));
+
+        // Disabling focus_follows_mouse prevents hover focus changes
+        let cfg = Config {
+            focus_follows_mouse: false,
+            ..Config::default()
+        };
+        ctrl.apply_config(&cfg);
+        let mv_off = ctrl.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 60,
+                row: 6,
+                modifiers: KeyModifiers::NONE,
+            },
+            Some(&snap),
+            &hits,
+            &grids,
+        );
+        assert!(matches!(mv_off, InputOutcome::None));
+
+        // Settings row 14 toggles focus_follows_mouse
+        let toggled = ctrl.apply_settings_step(14, 1);
+        assert!(ctrl.config.focus_follows_mouse);
+        assert!(matches!(
+            toggled,
+            InputOutcome::Send(ClientMsg::Action(CommandAction::UpdateConfig(ref c)))
+                if c.focus_follows_mouse
+        ));
+
+        // Cmd+F Cmd+F while already scrolled up in Scrollback mode opens VisibleScreenSearch
+        // without exiting scrollback, and Esc restores Scrollback mode!
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            Some(&snap),
+        );
+        ctrl.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(ctrl.overlay, OverlayState::Scrollback(_)));
+        ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::Scrollback(ref sb) if sb.search_input_active
+        ));
+        let vis_open = ctrl.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::SUPER),
+            Some(&snap),
+        );
+        assert!(matches!(vis_open, InputOutcome::Redraw));
+        assert!(matches!(
+            ctrl.overlay,
+            OverlayState::VisibleScreenSearch {
+                return_to_scrollback: Some(_),
+                ..
+            }
+        ));
+        let esc_back = ctrl.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), Some(&snap));
+        assert!(matches!(esc_back, InputOutcome::Redraw));
+        assert!(matches!(ctrl.overlay, OverlayState::Scrollback(_)));
+    }
+
+    #[test]
+    fn setup_keys_confirm_handles_apply_skip_later_and_unknown_keys() {
+        use crate::setup_keys::TerminalKind;
+        use std::path::PathBuf;
+
+        let make_overlay = || OverlayState::SetupKeysConfirm {
+            terminal: TerminalKind::Alacritty,
+            config_path: PathBuf::from("/tmp/alacritty.toml"),
+            missing: vec!["Shift+Enter"],
+            file_exists: true,
+        };
+
+        let mut ctrl = InputController::default();
+
+        // 'y' applies
+        ctrl.set_overlay(make_overlay());
+        let out_y = ctrl.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), None);
+        assert!(matches!(
+            out_y,
+            InputOutcome::ApplySetupKeys {
+                terminal: TerminalKind::Alacritty,
+                ref config_path,
+            } if config_path == &PathBuf::from("/tmp/alacritty.toml")
+        ));
+        assert!(!ctrl.overlay.is_open());
+
+        // Enter applies
+        ctrl.set_overlay(make_overlay());
+        let out_enter = ctrl.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), None);
+        assert!(matches!(
+            out_enter,
+            InputOutcome::ApplySetupKeys {
+                terminal: TerminalKind::Alacritty,
+                ..
+            }
+        ));
+        assert!(!ctrl.overlay.is_open());
+
+        // 's' skips current version
+        ctrl.set_overlay(make_overlay());
+        let out_s = ctrl.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), None);
+        assert!(matches!(
+            out_s,
+            InputOutcome::SkipSetupKeysVersion {
+                terminal: TerminalKind::Alacritty,
+            }
+        ));
+        assert!(!ctrl.overlay.is_open());
+
+        // 'n' dismisses for this session
+        ctrl.set_overlay(make_overlay());
+        let out_n = ctrl.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), None);
+        assert!(matches!(out_n, InputOutcome::Redraw));
+        assert!(!ctrl.overlay.is_open());
+
+        // Esc dismisses for this session
+        ctrl.set_overlay(make_overlay());
+        let out_esc = ctrl.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), None);
+        assert!(matches!(out_esc, InputOutcome::Redraw));
+        assert!(!ctrl.overlay.is_open());
+
+        // Unrelated key keeps modal open
+        ctrl.set_overlay(make_overlay());
+        let out_other =
+            ctrl.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), None);
+        assert!(matches!(out_other, InputOutcome::None));
+        assert!(matches!(ctrl.overlay, OverlayState::SetupKeysConfirm { .. }));
+    }
+
+    #[test]
+    fn meta_bs_and_os_mods_fallback_work_for_pty_and_ui_inputs() {
+        // encode_key_event treats META like SUPER and Char('\x08') like Backspace
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Backspace, KeyModifiers::META)),
+            Some(vec![0x15])
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Delete, KeyModifiers::META)),
+            Some(vec![0x0b])
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::META)),
+            Some(vec![0x01])
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Right, KeyModifiers::META)),
+            Some(vec![0x05])
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Char('\x08'), KeyModifiers::NONE)),
+            Some(vec![0x7f])
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Char('\x08'), KeyModifiers::ALT)),
+            Some(vec![0x1b, 0x7f])
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Char('\x08'), KeyModifiers::SUPER)),
+            Some(vec![0x15])
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Char('\x08'), KeyModifiers::CONTROL)),
+            Some(vec![0x08])
+        );
+
+        // augment_editing_key_with_os_mods guardrails
+        let with_shift = augment_editing_key_with_os_mods(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            Some(KeyModifiers::ALT | KeyModifiers::SHIFT),
+        );
+        assert_eq!(with_shift.modifiers, KeyModifiers::NONE);
+
+        let with_ctrl = augment_editing_key_with_os_mods(
+            KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            Some(KeyModifiers::SUPER | KeyModifiers::CONTROL),
+        );
+        assert_eq!(with_ctrl.modifiers, KeyModifiers::NONE);
+
+        let already_mod = augment_editing_key_with_os_mods(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+            Some(KeyModifiers::SUPER),
+        );
+        assert_eq!(already_mod.modifiers, KeyModifiers::CONTROL);
+
+        let non_editing = augment_editing_key_with_os_mods(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            Some(KeyModifiers::ALT),
+        );
+        assert_eq!(non_editing.modifiers, KeyModifiers::NONE);
+
+        // PTY forwarding via handle_key_at_with_os_mods
+        let mut ctrl = InputController::default();
+        let snap = sample_snapshot();
+        let now = Instant::now();
+        let pty_cases = [
+            (KeyCode::Backspace, KeyModifiers::ALT, vec![0x1b, 0x7f]),
+            (KeyCode::Backspace, KeyModifiers::SUPER, vec![0x15]),
+            (KeyCode::Delete, KeyModifiers::ALT, b"\x1bd".to_vec()),
+            (KeyCode::Delete, KeyModifiers::SUPER, vec![0x0b]),
+            (KeyCode::Left, KeyModifiers::ALT, b"\x1bb".to_vec()),
+            (KeyCode::Right, KeyModifiers::ALT, b"\x1bf".to_vec()),
+            (KeyCode::Left, KeyModifiers::SUPER, vec![0x01]),
+            (KeyCode::Right, KeyModifiers::SUPER, vec![0x05]),
+        ];
+        for (code, os_mod, expected) in pty_cases {
+            let out = ctrl.handle_key_at_with_os_mods(
+                KeyEvent::new(code, KeyModifiers::NONE),
+                Some(&snap),
+                now,
+                Some(os_mod),
+            );
+            assert!(
+                matches!(out, InputOutcome::Send(ClientMsg::InputBytes { ref bytes, .. }) if bytes == &expected),
+                "expected {expected:?} for ({code:?}, os_mod={os_mod:?}), got {out:?}"
+            );
+        }
+
+        // UI TextPrompt via handle_key_at_with_os_mods
+        ctrl.set_overlay(OverlayState::TextPrompt {
+            kind: PromptKind::RenameTab(TabId::from("t1")),
+            input: TextInput::new("one two three"),
+        });
+        ctrl.handle_key_at_with_os_mods(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            Some(&snap),
+            now,
+            Some(KeyModifiers::ALT),
+        );
+        match ctrl.overlay {
+            OverlayState::TextPrompt { ref input, .. } => assert_eq!(input.text, "one two "),
+            ref other => panic!("expected TextPrompt, got {other:?}"),
+        }
+        ctrl.handle_key_at_with_os_mods(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            Some(&snap),
+            now,
+            Some(KeyModifiers::SUPER),
+        );
+        match ctrl.overlay {
+            OverlayState::TextPrompt { ref input, .. } => assert_eq!(input.text, ""),
+            ref other => panic!("expected TextPrompt, got {other:?}"),
+        }
+
+        // Per-split search via handle_key_at_with_os_mods
+        ctrl.set_overlay(OverlayState::None);
+        ctrl.split_searches.insert(
+            snap.focused_split.clone(),
+            SplitSearchState {
+                query: TextInput::new("foo bar"),
+                mode: SearchMode::Plain,
+                matches: Vec::new(),
+                selected: 0,
+                error: None,
+            },
+        );
+        ctrl.handle_key_at_with_os_mods(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            Some(&snap),
+            now,
+            Some(KeyModifiers::ALT),
+        );
+        assert_eq!(
+            ctrl.split_searches.get(&snap.focused_split).unwrap().query.text,
+            "foo "
+        );
     }
 }

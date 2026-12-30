@@ -1,14 +1,19 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::disallowed_methods, clippy::disallowed_types)
+)]
+
 mod manpage;
-mod setup_keys;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use setup_keys::{run_setup_keys, TerminalKind};
 use termul_client::overlays::format_key_bindings_plain;
+use termul_client::setup_keys::{run_setup_keys, TerminalKind};
 use termul_client::{
     kill_server, query_status, run_client, send_action, send_action_if_running, KillServerOutcome,
 };
-use termul_core::{config_path, Axis, Config, Direction, LayoutPreset, TabBarPosition, TabId};
+use termul_core::{Axis, Config, Direction, LayoutPreset, TabBarPosition, TabId};
 use termul_proto::CommandAction;
 
 #[derive(Debug, Parser)]
@@ -47,7 +52,7 @@ enum Commands {
     /// Print or apply terminal key-passthrough configuration for Cmd shortcuts
     SetupKeys {
         #[arg(value_enum)]
-        terminal: TerminalKind,
+        terminal: TerminalArg,
         /// Apply bindings to the terminal's config file where supported (creates the file if missing)
         #[arg(long)]
         apply: bool,
@@ -92,6 +97,27 @@ enum Commands {
     Keys,
     /// Print the Unix man page (roff) to stdout
     Man,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum TerminalArg {
+    Ghostty,
+    Wezterm,
+    Kitty,
+    Alacritty,
+    Iterm2,
+}
+
+impl From<TerminalArg> for TerminalKind {
+    fn from(arg: TerminalArg) -> Self {
+        match arg {
+            TerminalArg::Ghostty => TerminalKind::Ghostty,
+            TerminalArg::Wezterm => TerminalKind::Wezterm,
+            TerminalArg::Kitty => TerminalKind::Kitty,
+            TerminalArg::Alacritty => TerminalKind::Alacritty,
+            TerminalArg::Iterm2 => TerminalKind::Iterm2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -290,9 +316,14 @@ fn main() -> Result<()> {
 
     // Pure-sync commands exit immediately without constructing a Tokio runtime.
     match cli.command {
-        Some(Commands::SetupKeys { terminal, apply }) => return run_setup_keys(terminal, apply),
+        Some(Commands::SetupKeys { terminal, apply }) => {
+            return run_setup_keys(terminal.into(), apply)
+        }
         Some(Commands::Keys) => {
-            let cfg = Config::load_from_path(&config_path());
+            let cfg = match ccore::config_store::read_config() {
+                Ok(Some(raw)) => Config::from_toml_str(&raw).unwrap_or_default(),
+                _ => Config::default(),
+            };
             print!("{}", format_key_bindings_plain(&cfg));
             return Ok(());
         }
@@ -630,42 +661,8 @@ async fn resolve_other_tab_id(spec: &str) -> Result<TabId> {
     anyhow::bail!("no other active tab matching '{trimmed}'")
 }
 
-fn is_truthy_env(val: Option<&std::ffi::OsStr>) -> bool {
-    let Some(v) = val else {
-        return false;
-    };
-    let s = v.to_string_lossy();
-    let trimmed = s.trim();
-    !trimmed.is_empty()
-        && trimmed != "0"
-        && !trimmed.eq_ignore_ascii_case("false")
-        && !trimmed.eq_ignore_ascii_case("no")
-}
-
-fn check_nested_from_env(
-    termul_env: Option<&std::ffi::OsStr>,
-    allow_env: Option<&std::ffi::OsStr>,
-    allow_flag: bool,
-) -> Result<()> {
-    let in_termul = termul_env.is_some_and(|v| {
-        let s = v.to_string_lossy();
-        let trimmed = s.trim();
-        !trimmed.is_empty() && trimmed != "0"
-    });
-    if in_termul && !allow_flag && !is_truthy_env(allow_env) {
-        anyhow::bail!(
-            "Refusing to start a nested termul session inside termul (TERMUL is set). Pass --allow-nested (or set TERMUL_ALLOW_NESTED=1) to override, or use subcommands like 'termul tab new' / 'termul window new'."
-        );
-    }
-    Ok(())
-}
-
 fn check_nested_session(allow_nested: bool) -> Result<()> {
-    check_nested_from_env(
-        std::env::var_os("TERMUL").as_deref(),
-        std::env::var_os("TERMUL_ALLOW_NESTED").as_deref(),
-        allow_nested,
-    )
+    ccore::host_info::check_nested_session_allowed(allow_nested)
 }
 
 #[cfg(test)]
@@ -711,21 +708,21 @@ mod tests {
     fn nested_termul_blocked_unless_explicitly_allowed() {
         use std::ffi::OsStr;
 
-        assert!(check_nested_from_env(None, None, false).is_ok());
-        assert!(check_nested_from_env(Some(OsStr::new("")), None, false).is_ok());
-        assert!(check_nested_from_env(Some(OsStr::new("0")), None, false).is_ok());
+        assert!(ccore::host_info::check_nested_from_env(None, None, false).is_ok());
+        assert!(ccore::host_info::check_nested_from_env(Some(OsStr::new("")), None, false).is_ok());
+        assert!(ccore::host_info::check_nested_from_env(Some(OsStr::new("0")), None, false).is_ok());
 
-        let err = check_nested_from_env(Some(OsStr::new("1")), None, false)
+        let err = ccore::host_info::check_nested_from_env(Some(OsStr::new("1")), None, false)
             .expect_err("TERMUL=1 without override should fail");
         assert!(err.to_string().contains("--allow-nested"));
         assert!(err.to_string().contains("TERMUL_ALLOW_NESTED=1"));
 
-        assert!(check_nested_from_env(Some(OsStr::new("1")), None, true).is_ok());
+        assert!(ccore::host_info::check_nested_from_env(Some(OsStr::new("1")), None, true).is_ok());
         assert!(
-            check_nested_from_env(Some(OsStr::new("1")), Some(OsStr::new("1")), false).is_ok()
+            ccore::host_info::check_nested_from_env(Some(OsStr::new("1")), Some(OsStr::new("1")), false).is_ok()
         );
         assert!(
-            check_nested_from_env(Some(OsStr::new("1")), Some(OsStr::new("0")), false).is_err()
+            ccore::host_info::check_nested_from_env(Some(OsStr::new("1")), Some(OsStr::new("0")), false).is_err()
         );
     }
 

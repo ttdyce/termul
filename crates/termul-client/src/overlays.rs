@@ -320,12 +320,14 @@ impl TextInput {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, allow_bare_delete: bool) -> TextInputOutcome {
-        let super_mod = key.modifiers.contains(KeyModifiers::SUPER);
+        let super_mod = key
+            .modifiers
+            .intersects(KeyModifiers::SUPER | KeyModifiers::META);
         let alt_mod = key.modifiers.contains(KeyModifiers::ALT);
         let ctrl_mod = key.modifiers.contains(KeyModifiers::CONTROL);
-        let plain_mod = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+        let plain_mod = !key.modifiers.intersects(
+            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META,
+        );
 
         match key.code {
             KeyCode::Left => {
@@ -364,7 +366,7 @@ impl TextInput {
                 self.move_end();
                 TextInputOutcome::Moved
             }
-            KeyCode::Backspace => {
+            KeyCode::Backspace | KeyCode::Char('\x08') => {
                 let changed = if super_mod {
                     self.delete_to_start()
                 } else if alt_mod || ctrl_mod {
@@ -394,25 +396,39 @@ impl TextInput {
                     TextInputOutcome::Moved
                 }
             }
-            KeyCode::Char(c) if key.modifiers == KeyModifiers::ALT => match c.to_ascii_lowercase() {
-                'b' => {
-                    self.move_word_left();
-                    TextInputOutcome::Moved
+            KeyCode::Char(c) if ctrl_mod && alt_mod && !super_mod => {
+                match c.to_ascii_lowercase() {
+                    'h' => {
+                        if self.delete_word_left() {
+                            TextInputOutcome::Edited
+                        } else {
+                            TextInputOutcome::Moved
+                        }
+                    }
+                    _ => TextInputOutcome::Unhandled,
                 }
-                'f' => {
-                    self.move_word_right();
-                    TextInputOutcome::Moved
-                }
-                'd' => {
-                    if self.delete_word_right() {
-                        TextInputOutcome::Edited
-                    } else {
+            }
+            KeyCode::Char(c) if alt_mod && !ctrl_mod && !super_mod => {
+                match c.to_ascii_lowercase() {
+                    'b' => {
+                        self.move_word_left();
                         TextInputOutcome::Moved
                     }
+                    'f' => {
+                        self.move_word_right();
+                        TextInputOutcome::Moved
+                    }
+                    'd' => {
+                        if self.delete_word_right() {
+                            TextInputOutcome::Edited
+                        } else {
+                            TextInputOutcome::Moved
+                        }
+                    }
+                    _ => TextInputOutcome::Unhandled,
                 }
-                _ => TextInputOutcome::Unhandled,
-            },
-            KeyCode::Char(c) if key.modifiers == KeyModifiers::CONTROL => {
+            }
+            KeyCode::Char(c) if ctrl_mod && !alt_mod && !super_mod => {
                 match c.to_ascii_lowercase() {
                     'a' => {
                         self.move_home();
@@ -429,6 +445,20 @@ impl TextInput {
                     'f' => {
                         self.move_right();
                         TextInputOutcome::Moved
+                    }
+                    'h' => {
+                        if self.backspace() {
+                            TextInputOutcome::Edited
+                        } else {
+                            TextInputOutcome::Moved
+                        }
+                    }
+                    'd' if allow_bare_delete => {
+                        if self.delete() {
+                            TextInputOutcome::Edited
+                        } else {
+                            TextInputOutcome::Moved
+                        }
                     }
                     'w' => {
                         if self.delete_word_left() {
@@ -519,6 +549,7 @@ pub enum OverlayTrigger {
     ScrollbackSearch,
     ScrollbackSearchRegex,
     ScrollbackSearchPreset(SearchPreset),
+    VisibleScreenSearch,
     GlobalSearch,
     ScrollbackMode,
     WindowSwitcher,
@@ -534,7 +565,7 @@ pub enum OverlayTrigger {
     KeyBindings,
 }
 
-pub const SETTINGS_ROW_COUNT: usize = 15;
+pub const SETTINGS_ROW_COUNT: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollbackSearchDir {
@@ -574,6 +605,45 @@ impl ScrollbackState {
 }
 
 #[derive(Debug, Clone)]
+pub struct SplitSearchState {
+    pub query: TextInput,
+    pub mode: SearchMode,
+    pub matches: Vec<SearchHit>,
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
+impl SplitSearchState {
+    pub fn new(mode: SearchMode) -> Self {
+        Self {
+            query: TextInput::default(),
+            mode,
+            matches: Vec::new(),
+            selected: 0,
+            error: None,
+        }
+    }
+}
+
+pub fn visible_search_total_matches(results: &[(SplitId, Vec<SearchHit>)]) -> usize {
+    results.iter().map(|(_, hits)| hits.len()).sum()
+}
+
+pub fn resolve_visible_search_match(
+    results: &[(SplitId, Vec<SearchHit>)],
+    flat_idx: usize,
+) -> Option<(&SplitId, usize, &SearchHit)> {
+    let mut rem = flat_idx;
+    for (sid, hits) in results {
+        if rem < hits.len() {
+            return Some((sid, rem, &hits[rem]));
+        }
+        rem -= hits.len();
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
 pub enum OverlayState {
     None,
     RecentTabSwitcher {
@@ -595,13 +665,14 @@ pub enum OverlayState {
         query: TextInput,
         selected: usize,
     },
-    ScrollbackSearch {
-        split_id: SplitId,
+    VisibleScreenSearch {
+        tab_id: TabId,
         query: TextInput,
         mode: SearchMode,
-        matches: Vec<SearchHit>,
+        results: Vec<(SplitId, Vec<SearchHit>)>,
         selected: usize,
         error: Option<String>,
+        return_to_scrollback: Option<Box<ScrollbackState>>,
     },
     GlobalSearch {
         query: TextInput,
@@ -652,6 +723,12 @@ pub enum OverlayState {
     DeleteWindowConfirm {
         window_id: WindowId,
         window_name: String,
+    },
+    SetupKeysConfirm {
+        terminal: crate::setup_keys::TerminalKind,
+        config_path: std::path::PathBuf,
+        missing: Vec<&'static str>,
+        file_exists: bool,
     },
 }
 
@@ -869,6 +946,12 @@ pub fn all_palette_entries() -> Vec<PaletteEntry> {
             description: "",
             shortcut: "Cmd+F / Ctrl+Space /",
             action: PaletteAction::OpenOverlay(OverlayTrigger::ScrollbackSearch),
+        },
+        PaletteEntry {
+            name: "Search Visible Splits (On Screen)",
+            description: "Search visible text across all splits without scrollback",
+            shortcut: "Cmd+F Cmd+F",
+            action: PaletteAction::OpenOverlay(OverlayTrigger::VisibleScreenSearch),
         },
         PaletteEntry {
             name: "Global Search (All Tabs)",
@@ -1658,6 +1741,11 @@ pub fn build_key_bindings(config: &Config) -> Vec<KeyBindingItem> {
         ),
         item(
             "GENERAL & OVERLAYS",
+            "Search Visible Splits (On Screen)",
+            format!("{sr} {sr}"),
+        ),
+        item(
+            "GENERAL & OVERLAYS",
             "Global Search (All Open Tabs)",
             join_shortcuts(vec![gsr]),
         ),
@@ -2165,6 +2253,113 @@ mod tests {
         wide.move_home();
         wide.move_right();
         assert_eq!(wide.visible_window(5), ("abcde".to_string(), 1));
+    }
+
+    #[test]
+    fn text_input_supports_meta_bs_control_alt_h_ctrl_d_and_shifted_editing_keys() {
+        // META behaves like SUPER/Cmd for Backspace, Delete, Left, Right
+        let mut ti = TextInput::new("one two three");
+        assert_eq!(
+            ti.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::META), true),
+            TextInputOutcome::Moved
+        );
+        assert_eq!(ti.cursor, 0);
+        assert_eq!(
+            ti.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::META), true),
+            TextInputOutcome::Moved
+        );
+        assert_eq!(ti.cursor, ti.text.len());
+        assert_eq!(
+            ti.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::META), true),
+            TextInputOutcome::Edited
+        );
+        assert_eq!(ti.text, "");
+
+        let mut ti_del = TextInput::new("alpha beta");
+        ti_del.move_home();
+        assert_eq!(
+            ti_del.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::META), true),
+            TextInputOutcome::Edited
+        );
+        assert_eq!(ti_del.text, "");
+
+        // CSI u BS ('\x08') with NONE, ALT, and SUPER
+        let mut ti_bs = TextInput::new("aaa bbb ccc");
+        assert_eq!(
+            ti_bs.handle_key(KeyEvent::new(KeyCode::Char('\x08'), KeyModifiers::NONE), true),
+            TextInputOutcome::Edited
+        );
+        assert_eq!(ti_bs.text, "aaa bbb cc");
+        assert_eq!(
+            ti_bs.handle_key(KeyEvent::new(KeyCode::Char('\x08'), KeyModifiers::ALT), true),
+            TextInputOutcome::Edited
+        );
+        assert_eq!(ti_bs.text, "aaa bbb ");
+        assert_eq!(
+            ti_bs.handle_key(KeyEvent::new(KeyCode::Char('\x08'), KeyModifiers::SUPER), true),
+            TextInputOutcome::Edited
+        );
+        assert_eq!(ti_bs.text, "");
+
+        // Legacy ESC+\x08 -> (Char('h'), CONTROL|ALT) deletes word left; Ctrl+H deletes char left
+        let mut ti_h = TextInput::new("foo bar");
+        assert_eq!(
+            ti_h.handle_key(
+                KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL | KeyModifiers::ALT),
+                true
+            ),
+            TextInputOutcome::Edited
+        );
+        assert_eq!(ti_h.text, "foo ");
+        assert_eq!(
+            ti_h.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL), true),
+            TextInputOutcome::Edited
+        );
+        assert_eq!(ti_h.text, "foo");
+
+        // Ctrl+D respects allow_bare_delete
+        let mut ti_d = TextInput::new("xyz");
+        ti_d.move_home();
+        assert_eq!(
+            ti_d.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), false),
+            TextInputOutcome::Unhandled
+        );
+        assert_eq!(ti_d.text, "xyz");
+        assert_eq!(
+            ti_d.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), true),
+            TextInputOutcome::Edited
+        );
+        assert_eq!(ti_d.text, "yz");
+
+        // Shifted Ctrl+W, Ctrl+U, Alt+D (e.g. CapsLock active)
+        let mut ti_sh = TextInput::new("one two three four");
+        assert_eq!(
+            ti_sh.handle_key(
+                KeyEvent::new(KeyCode::Char('W'), KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+                true
+            ),
+            TextInputOutcome::Edited
+        );
+        assert_eq!(ti_sh.text, "one two three ");
+        assert_eq!(
+            ti_sh.handle_key(
+                KeyEvent::new(KeyCode::Char('U'), KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+                true
+            ),
+            TextInputOutcome::Edited
+        );
+        assert_eq!(ti_sh.text, "");
+
+        let mut ti_altd = TextInput::new("hello world");
+        ti_altd.move_home();
+        assert_eq!(
+            ti_altd.handle_key(
+                KeyEvent::new(KeyCode::Char('D'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+                true
+            ),
+            TextInputOutcome::Edited
+        );
+        assert_eq!(ti_altd.text, " world");
     }
 
     #[test]

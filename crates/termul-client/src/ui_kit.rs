@@ -160,24 +160,27 @@ impl Glyphs {
             NerdFontsMode::True => Self::for_tier(GlyphTier::Nerd),
             NerdFontsMode::False => Self::for_tier(GlyphTier::Ascii),
             NerdFontsMode::Auto => {
-                let term_prog = std::env::var("TERM_PROGRAM")
+                let term_prog = ccore::host_info::terminal_env_var("TERM_PROGRAM")
                     .unwrap_or_default()
                     .to_ascii_lowercase();
-                let term = std::env::var("TERM")
+                let term = ccore::host_info::terminal_env_var("TERM")
                     .unwrap_or_default()
                     .to_ascii_lowercase();
                 let is_nerd = term_prog.contains("ghostty")
                     || term_prog.contains("wezterm")
                     || term.contains("kitty")
                     || term.contains("ghostty")
-                    || std::env::var_os("KITTY_WINDOW_ID").is_some_and(|v| !v.is_empty());
+                    || ccore::host_info::terminal_env_var("KITTY_WINDOW_ID")
+                        .is_some_and(|v| !v.is_empty());
                 if is_nerd {
                     return Self::for_tier(GlyphTier::Nerd);
                 }
 
                 let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
                     .iter()
-                    .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+                    .find_map(|k| {
+                        ccore::host_info::terminal_env_var(k).filter(|v| !v.is_empty())
+                    })
                     .unwrap_or_default()
                     .to_ascii_uppercase();
                 if locale.contains("UTF-8") || locale.contains("UTF8") {
@@ -214,22 +217,6 @@ pub(crate) fn blend_rgb(src: Rgb, dst: Rgb, weight: u8) -> Rgb {
         ((src.1 as u16 * inv + dst.1 as u16 * w) / 255) as u8,
         ((src.2 as u16 * inv + dst.2 as u16 * w) / 255) as u8,
     )
-}
-
-pub(crate) fn dim_color_toward(
-    c: Color,
-    target: Option<Rgb>,
-    weight: u8,
-    fallback_subtle: ThemeColor,
-) -> Color {
-    match (c, target) {
-        (Color::Rgb(r, g, b), Some(dst)) => {
-            let b = blend_rgb(Rgb(r, g, b), dst, weight);
-            Color::Rgb(b.0, b.1, b.2)
-        }
-        (Color::Reset, Some(_)) => theme_color(fallback_subtle),
-        (other, _) => other,
-    }
 }
 
 /// Optical backdrop scrim behind floating modals: attenuates underlying RGB colors

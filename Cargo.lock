@@ -193,6 +193,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ccore"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "crossterm",
+ "dirs",
+ "libc",
+ "nix",
+ "notify",
+ "rusqlite",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1354,6 +1371,7 @@ name = "termul"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ccore",
  "clap",
  "libc",
  "nix",
@@ -1374,29 +1392,27 @@ name = "termul-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64",
+ "ccore",
  "crossterm",
  "futures-util",
- "libc",
  "nucleo-matcher",
  "ratatui",
  "termul-core",
  "termul-proto",
  "tokio",
+ "toml",
  "tracing",
  "unicode-width 0.2.0",
+ "uuid",
 ]
 
 [[package]]
 name = "termul-core"
 version = "0.1.0"
 dependencies = [
- "dirs",
  "humantime",
- "libc",
  "serde",
  "toml",
- "tracing",
  "uuid",
 ]
 
@@ -1417,9 +1433,7 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
- "libc",
- "nix",
- "notify",
+ "ccore",
  "regex-automata",
  "termul-core",
  "termul-proto",
@@ -1435,6 +1449,7 @@ name = "termul-store"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ccore",
  "postcard",
  "rusqlite",
  "serde",

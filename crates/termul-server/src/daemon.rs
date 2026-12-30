@@ -1,139 +1,58 @@
 use crate::inspector::{inspect_pty_batch, InspectTarget};
 use crate::state::{ClientSession, DaemonEvent, ServerState};
-use anyhow::{Context, Result};
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::ffi::{OsStr, OsString};
-use std::fs::OpenOptions;
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use anyhow::Result;
+use ccore::config_store::{read_config, watch_config};
+use ccore::ipc::{DaemonSignal, DaemonSignals, DaemonSocket};
+use ccore::pty::PtyEvent;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use termul_core::{
-    config_path, db_path, now_unix_secs, pid_path_for_socket, socket_path,
-    socket_path_within_limit, Config,
-};
+use termul_core::{now_unix_secs, Config, PtyId, SplitId};
 use termul_proto::framing::{read_frame_buf, write_frame_buf};
 use termul_proto::{ClientMsg, ServerMsg};
 use termul_store::Store;
-use tokio::net::UnixListener;
-use tokio::signal::unix::{signal, SignalKind};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-fn lock_path_for_socket(sock: &Path) -> PathBuf {
-    if sock.extension() == Some(OsStr::new("sock")) {
-        sock.with_extension("lock")
-    } else {
-        let mut os = OsString::from(sock.as_os_str());
-        os.push(".lock");
-        PathBuf::from(os)
-    }
-}
-
-#[derive(Debug)]
-struct DaemonLock(OwnedFd);
-
-impl Drop for DaemonLock {
-    fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
-/// Acquires an exclusive non-blocking advisory `flock` on `lock_path` with `O_CLOEXEC`
-/// so two concurrent daemon startups never race on stale socket unlinking or SQLite access.
-fn acquire_daemon_lock(lock_path: &Path) -> Result<DaemonLock> {
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC)
-        .open(lock_path)
-        .with_context(|| format!("failed to open daemon lock file {}", lock_path.display()))?;
-
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EWOULDBLOCK)
-            || err.raw_os_error() == Some(libc::EAGAIN)
-        {
-            anyhow::bail!("termul daemon is already running (lock held at {})", lock_path.display());
-        }
-        return Err(err).context("flock failed on daemon lock file");
-    }
-
-    Ok(DaemonLock(OwnedFd::from(file)))
-}
-
-/// Binds a Unix socket with restrictive umask (`0o077`) so the socket is never momentarily
-/// world-accessible before `set_permissions(0o600)`.
-fn bind_socket_private(sock: &Path) -> Result<UnixListener> {
-    let prev_umask = unsafe { libc::umask(0o077) };
-    let res = UnixListener::bind(sock);
-    unsafe {
-        libc::umask(prev_umask);
-    }
-    let listener = res.with_context(|| format!("failed to bind unix socket {}", sock.display()))?;
-    let _ = std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600));
-    Ok(listener)
-}
-
-/// Runs the termul Unix-socket daemon until `Shutdown` or `SIGTERM`/`SIGINT`.
+/// Runs the termul local Unix-socket daemon until `Shutdown` or `SIGTERM`/`SIGINT`.
 pub async fn run_daemon() -> Result<()> {
-    let sock = socket_path();
-    if !socket_path_within_limit(&sock) {
-        anyhow::bail!(
-            "socket path is {} bytes, exceeding this platform's {}-byte Unix socket limit: {}",
-            sock.as_os_str().as_encoded_bytes().len(),
-            termul_core::paths::MAX_SOCKET_PATH_BYTES,
-            sock.display()
-        );
-    }
-    let db = db_path();
-    let cfg_path = config_path();
-    let pid_file = pid_path_for_socket(&sock);
-    let lock_file = lock_path_for_socket(&sock);
+    let daemon_socket = DaemonSocket::bind()?;
+    let sock_display = daemon_socket.socket_path().display().to_string();
 
-    if let Some(parent) = sock.parent() {
-        termul_core::paths::ensure_dir_mode(parent, 0o700)?;
-    }
-
-    // Hold exclusive flock for the lifetime of the daemon to eliminate startup TOCTOU races.
-    let _daemon_lock = acquire_daemon_lock(&lock_file)?;
-
-    if sock.symlink_metadata().is_ok() {
-        if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
-            anyhow::bail!("termul daemon is already running at {}", sock.display());
+    let config = match read_config() {
+        Ok(Some(raw)) => match Config::from_toml_str(&raw) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                warn!("failed to parse config: {err}; using defaults");
+                Config::default()
+            }
+        },
+        Ok(None) => Config::default(),
+        Err(err) => {
+            warn!("failed to read config: {err}; using defaults");
+            Config::default()
         }
-        let _ = std::fs::remove_file(&sock);
-    }
+    };
 
-    let listener = bind_socket_private(&sock)?;
-    let _ = std::fs::write(&pid_file, std::process::id().to_string());
-    let _ = std::fs::set_permissions(&pid_file, std::fs::Permissions::from_mode(0o600));
-
-    let config = Config::load_from_path(&cfg_path);
-    let store = Store::open(&db)?;
+    let store = Store::open_default()?;
     let (event_tx, mut event_rx) = mpsc::channel::<DaemonEvent>(2048);
+    let (pty_tx, mut pty_rx) = mpsc::channel::<PtyEvent>(2048);
+    let (cfg_tx, mut cfg_rx) = mpsc::channel::<()>(16);
 
-    let mut state = ServerState::new(store, config, event_tx.clone())?;
+    let mut state = ServerState::new(store, config, pty_tx)?;
 
-    // Debounced config hot-reload watcher (watches parent dir + symlink target if applicable).
-    let _watcher = start_config_watcher(&cfg_path, event_tx.clone());
-
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let mut sigint = signal(SignalKind::interrupt())?;
-    // Ignore SIGHUP so closing the launching terminal does not kill the background daemon.
-    let mut sighup = signal(SignalKind::hangup())?;
+    // Debounced config hot-reload watcher managed inside `ccore::config_store`.
+    let _watcher = watch_config(cfg_tx);
+    let mut signals = DaemonSignals::register()?;
 
     let focused_inspect_in_flight = Arc::new(AtomicBool::new(false));
     let bg_inspect_in_flight = Arc::new(AtomicBool::new(false));
 
-    info!(socket = %sock.display(), db = %db.display(), "termul daemon listening");
+    info!(
+        socket = %sock_display,
+        db = %ccore::paths::db_path().display(),
+        "termul daemon listening"
+    );
 
     let start = tokio::time::Instant::now();
     let mut flush_at: Option<tokio::time::Instant> = None;
@@ -175,6 +94,10 @@ pub async fn run_daemon() -> Result<()> {
                 last_flush = tokio::time::Instant::now();
                 if state.has_pending_client_sync() {
                     flush_at = Some(last_flush + Duration::from_millis(8));
+                }
+                if let Some(dl) = state.next_sync_flush_deadline(std::time::Instant::now()) {
+                    let sync_at = tokio::time::Instant::from_std(dl);
+                    flush_at = Some(flush_at.map_or(sync_at, |cur| cur.min(sync_at)));
                 }
             }
             _ = async {
@@ -245,9 +168,9 @@ pub async fn run_daemon() -> Result<()> {
                 }
                 next_retention = tokio::time::Instant::now() + Duration::from_secs(3600);
             }
-            accepted = listener.accept() => {
+            accepted = daemon_socket.accept() => {
                 match accepted {
-                    Ok((stream, _)) => {
+                    Ok(stream) => {
                         let client_id = state.alloc_client_id();
                         let (tx, mut rx) = mpsc::channel::<ServerMsg>(512);
                         state.clients.insert(
@@ -294,9 +217,44 @@ pub async fn run_daemon() -> Result<()> {
                     }
                     Err(err) => {
                         warn!("accept error: {err}");
-                        // Back off on transient accept errors (e.g. EMFILE/ENFILE) to avoid a 100% CPU spin.
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
+                }
+            }
+            Some(pty_ev) = pty_rx.recv() => {
+                match pty_ev {
+                    PtyEvent::Output { split_id, pty_id, bytes } => {
+                        state.handle_pty_output(&SplitId::from(split_id), PtyId(pty_id), &bytes);
+                    }
+                    PtyEvent::Exited { split_id, pty_id } => {
+                        state.handle_pty_exited(&SplitId::from(split_id), PtyId(pty_id)).await;
+                        if state.shutdown_requested {
+                            info!("last window closed; shutting down daemon");
+                            break;
+                        }
+                    }
+                }
+                sync_inspect_timers(&state, &mut next_focus_inspect, &mut next_bg_inspect);
+                if flush_at.is_none() {
+                    flush_at = Some(
+                        tokio::time::Instant::now()
+                            .max(last_flush + Duration::from_millis(8)),
+                    );
+                }
+            }
+            Some(()) = cfg_rx.recv() => {
+                debug!("reloading config after file change");
+                let _ = state.reload_config().await;
+                if let Some(secs) = state.pending_archive_secs.take() {
+                    archive_period = Duration::from_secs(secs);
+                    next_archive = tokio::time::Instant::now() + archive_period;
+                }
+                sync_inspect_timers(&state, &mut next_focus_inspect, &mut next_bg_inspect);
+                if flush_at.is_none() {
+                    flush_at = Some(
+                        tokio::time::Instant::now()
+                            .max(last_flush + Duration::from_millis(8)),
+                    );
                 }
             }
             Some(ev) = event_rx.recv() => {
@@ -317,31 +275,10 @@ pub async fn run_daemon() -> Result<()> {
                     DaemonEvent::ClientDisconnected { client_id } => {
                         state.handle_client_disconnected(client_id);
                     }
-                    DaemonEvent::PtyOutput { split_id, pty_id, bytes } => {
-                        state.handle_pty_output(&split_id, pty_id, &bytes);
-                        should_flush = true;
-                    }
-                    DaemonEvent::PtyExited { split_id, pty_id } => {
-                        state.handle_pty_exited(&split_id, pty_id).await;
-                        if state.shutdown_requested {
-                            info!("last window closed; shutting down daemon");
-                            break;
-                        }
-                        should_flush = true;
-                    }
                     DaemonEvent::InspectionResult { split_id, pty_id, inspection } => {
                         should_flush = state
                             .apply_inspection_result(&split_id, pty_id, inspection)
                             .await;
-                    }
-                    DaemonEvent::ConfigReloaded => {
-                        debug!("reloading config after file change");
-                        let _ = state.reload_config().await;
-                        if let Some(secs) = state.pending_archive_secs.take() {
-                            archive_period = Duration::from_secs(secs);
-                            next_archive = tokio::time::Instant::now() + archive_period;
-                        }
-                        should_flush = true;
                     }
                     DaemonEvent::ShutdownRequested => {
                         info!("shutdown requested; checkpointing state");
@@ -356,28 +293,30 @@ pub async fn run_daemon() -> Result<()> {
                     );
                 }
             }
-            _ = sighup.recv() => {
-                debug!("ignoring SIGHUP in daemon");
-            }
-            _ = sigterm.recv() => {
-                info!("received SIGTERM; checkpointing and shutting down");
-                break;
-            }
-            _ = sigint.recv() => {
-                info!("received SIGINT; checkpointing and shutting down");
-                break;
+            sig = signals.next() => {
+                match sig {
+                    DaemonSignal::Hangup => {
+                        debug!("ignoring SIGHUP in daemon");
+                    }
+                    DaemonSignal::Terminate => {
+                        info!("received SIGTERM; checkpointing and shutting down");
+                        break;
+                    }
+                    DaemonSignal::Interrupt => {
+                        info!("received SIGINT; checkpointing and shutting down");
+                        break;
+                    }
+                }
             }
         }
     }
 
-    drop(listener);
-    // Give writer tasks a brief window to flush queued `ServerMsg::Detached` / `ActionAck` frames.
-    tokio::time::sleep(Duration::from_millis(15)).await;
-    state.checkpoint_all_scrollbacks();
-    state.sighup_all_ptys();
-    let _ = std::fs::remove_file(&sock);
-    let _ = std::fs::remove_file(&pid_file);
-    let _ = std::fs::remove_file(&lock_file);
+    daemon_socket
+        .shutdown_and_cleanup(|| {
+            state.checkpoint_all_scrollbacks();
+            state.sighup_all_ptys();
+        })
+        .await;
     Ok(())
 }
 
@@ -419,122 +358,4 @@ fn spawn_inspection_batch(
             }
         }
     });
-}
-
-fn start_config_watcher(
-    cfg_path: &Path,
-    event_tx: mpsc::Sender<DaemonEvent>,
-) -> Option<RecommendedWatcher> {
-    let watch_dir = cfg_path.parent()?.to_path_buf();
-    if !watch_dir.as_os_str().is_empty() {
-        let _ = std::fs::create_dir_all(&watch_dir);
-    }
-    let target_name = cfg_path.file_name()?.to_os_string();
-
-    // If `cfg_path` is a symlink (e.g. dotfiles repo), also watch its canonicalized target.
-    let mut watched_names = vec![target_name];
-    let mut extra_watch_dir: Option<PathBuf> = None;
-    if let Ok(meta) = std::fs::symlink_metadata(cfg_path) {
-        if meta.file_type().is_symlink() {
-            if let Ok(canon) = std::fs::canonicalize(cfg_path) {
-                if let (Some(cdir), Some(cname)) = (canon.parent(), canon.file_name()) {
-                    if cdir != watch_dir {
-                        extra_watch_dir = Some(cdir.to_path_buf());
-                    }
-                    if !watched_names.iter().any(|n| n == cname) {
-                        watched_names.push(cname.to_os_string());
-                    }
-                }
-            }
-        }
-    }
-
-    // Debounce filesystem notifications (150ms) so non-atomic truncate+write sequences
-    // do not trigger mid-write reloads, and use async `send` so reloads are never dropped.
-    let notify_signal = Arc::new(Notify::new());
-    let debouncer_signal = Arc::clone(&notify_signal);
-    tokio::spawn(async move {
-        loop {
-            debouncer_signal.notified().await;
-            loop {
-                tokio::select! {
-                    _ = debouncer_signal.notified() => {
-                        // Coalesce burst of events while editor is writing/renaming.
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(150)) => {
-                        break;
-                    }
-                }
-            }
-            if event_tx.send(DaemonEvent::ConfigReloaded).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if let Ok(event) = res {
-            let relevant_kind = matches!(
-                event.kind,
-                EventKind::Create(_)
-                    | EventKind::Modify(_)
-                    | EventKind::Remove(_)
-                    | EventKind::Any
-            );
-            let touches_config = event.paths.iter().any(|p| {
-                p.file_name()
-                    .is_some_and(|name| watched_names.iter().any(|w| w.as_os_str() == name))
-            });
-            if relevant_kind && touches_config {
-                notify_signal.notify_one();
-            }
-        }
-    })
-    .map_err(|err| warn!("failed to create config watcher: {err}"))
-    .ok()?;
-
-    if let Err(err) = watcher.watch(&watch_dir, RecursiveMode::NonRecursive) {
-        warn!(
-            "failed to watch config directory {}: {err}",
-            watch_dir.display()
-        );
-        return None;
-    }
-    if let Some(ref extra_dir) = extra_watch_dir {
-        if let Err(err) = watcher.watch(extra_dir, RecursiveMode::NonRecursive) {
-            warn!(
-                "failed to watch symlink target config directory {}: {err}",
-                extra_dir.display()
-            );
-        }
-    }
-    Some(watcher)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn acquire_daemon_lock_rejects_second_holder_and_sets_cloexec() {
-        let dir = std::env::temp_dir().join(format!(
-            "termul-lock-test-{}-{}",
-            std::process::id(),
-            now_unix_secs()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let lock = dir.join("termul.lock");
-
-        let fd1 = acquire_daemon_lock(&lock).expect("first lock should succeed");
-        let flags = unsafe { libc::fcntl(fd1.0.as_raw_fd(), libc::F_GETFD) };
-        assert!(flags >= 0 && (flags & libc::FD_CLOEXEC) != 0);
-
-        let err = acquire_daemon_lock(&lock).expect_err("second lock must fail");
-        assert!(err.to_string().contains("already running"));
-
-        drop(fd1);
-        let fd2 = acquire_daemon_lock(&lock).expect("lock should succeed after drop");
-        drop(fd2);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

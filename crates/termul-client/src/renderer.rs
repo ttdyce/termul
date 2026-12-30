@@ -2,12 +2,13 @@ use crate::overlays::{
     filter_archived_tabs, filter_extracted_items, filter_favorites, filter_key_bindings,
     filter_move_tab_windows, filter_palette_entries, filter_pane_picker_tabs,
     filter_ssh_hosts, filter_window_switcher, format_key_display, fuzzy_match_indices,
-    paste_confirm_line_count, recent_tab_list, summarize_paste_window, KeyBindingItem,
-    OverlayState, PaneTransferMode, PromptKind, ScrollbackSearchDir, ScrollbackState, TextInput,
-    WindowSwitcherEntry, SETTINGS_ROW_COUNT,
+    paste_confirm_line_count, recent_tab_list, resolve_visible_search_match,
+    summarize_paste_window, visible_search_total_matches, KeyBindingItem, OverlayState,
+    PaneTransferMode, PromptKind, ScrollbackSearchDir, ScrollbackState, SplitSearchState,
+    TextInput, WindowSwitcherEntry, SETTINGS_ROW_COUNT,
 };
 use crate::ui_kit::{
-    dim_color_toward, draw_list_row, draw_modal, draw_preview_card, draw_rounded_pill,
+    blend_rgb, draw_list_row, draw_modal, draw_preview_card, draw_rounded_pill,
     draw_scrollbar, draw_section_header, fill_rect, fill_row, highlight_spans, hint_spans,
     icon_prefix, modal_rect, put_spans, put_str, put_str_end, rounded_pill_width, spans_width,
     ssh_color_for_alias, ssh_tint_for_alias, theme_color, truncate_width, GlyphTier, Glyphs,
@@ -26,7 +27,7 @@ use ratatui::style::{Color as RColor, Modifier, Style};
 use std::collections::HashMap;
 use std::io::{stdout, Write};
 use termul_core::{
-    glob_match, Axis, Config, NerdFontsMode, Rect, ShowUserMode, SplitId, SshContext,
+    glob_match, Axis, Config, NerdFontsMode, Rect, Rgb, ShowUserMode, SplitId, SshContext,
     TabBarPosition, TabId, Theme, ThemeColor,
 };
 use termul_proto::{
@@ -158,6 +159,7 @@ pub struct HitRegions {
     pub settings_row_rects: Vec<Rect>,
     pub settings_config_btn_rect: Option<Rect>,
     pub search_pill_rect: Option<Rect>,
+    pub search_pill_rects: Vec<(SplitId, Rect)>,
     pub paste_confirm_visible_lines: usize,
 }
 
@@ -171,6 +173,7 @@ impl Default for HitRegions {
             settings_row_rects: Vec::new(),
             settings_config_btn_rect: None,
             search_pill_rect: None,
+            search_pill_rects: Vec::new(),
             paste_confirm_visible_lines: 0,
         }
     }
@@ -237,26 +240,31 @@ impl Renderer {
         config: &Config,
         snapshot: Option<&UiSnapshot>,
         overlay: &OverlayState,
+        split_searches: &HashMap<SplitId, SplitSearchState>,
         prefix_active: bool,
         selection: Option<&SelectionOverlay>,
         tab_drag: Option<&TabDragOverlay>,
         notification: Option<&str>,
     ) -> Result<HitRegions> {
-        let (hits, desired_cursor) = self.compose_frame(
+        let glyphs = Glyphs::resolve(config.nerd_fonts);
+        let (hits, desired_cursor) = self.compose_frame_with_glyphs_and_searches(
             cols,
             rows,
             config,
             snapshot,
             overlay,
+            split_searches,
             prefix_active,
             selection,
             tab_drag,
             notification,
+            &glyphs,
         );
         self.flush_to_stdout(desired_cursor)?;
         Ok(hits)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn compose_frame(
         &mut self,
@@ -271,12 +279,13 @@ impl Renderer {
         notification: Option<&str>,
     ) -> (HitRegions, Option<(u16, u16, CursorShape)>) {
         let glyphs = Glyphs::resolve(config.nerd_fonts);
-        self.compose_frame_with_glyphs(
+        self.compose_frame_with_glyphs_and_searches(
             cols,
             rows,
             config,
             snapshot,
             overlay,
+            &HashMap::new(),
             prefix_active,
             selection,
             tab_drag,
@@ -285,6 +294,7 @@ impl Renderer {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compose_frame_with_glyphs(
         &mut self,
@@ -293,6 +303,36 @@ impl Renderer {
         config: &Config,
         snapshot: Option<&UiSnapshot>,
         overlay: &OverlayState,
+        prefix_active: bool,
+        selection: Option<&SelectionOverlay>,
+        tab_drag: Option<&TabDragOverlay>,
+        notification: Option<&str>,
+        glyphs: &Glyphs,
+    ) -> (HitRegions, Option<(u16, u16, CursorShape)>) {
+        self.compose_frame_with_glyphs_and_searches(
+            cols,
+            rows,
+            config,
+            snapshot,
+            overlay,
+            &HashMap::new(),
+            prefix_active,
+            selection,
+            tab_drag,
+            notification,
+            glyphs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compose_frame_with_glyphs_and_searches(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        config: &Config,
+        snapshot: Option<&UiSnapshot>,
+        overlay: &OverlayState,
+        split_searches: &HashMap<SplitId, SplitSearchState>,
         prefix_active: bool,
         selection: Option<&SelectionOverlay>,
         tab_drag: Option<&TabDragOverlay>,
@@ -325,20 +365,11 @@ impl Renderer {
             if snap.tabs.is_empty() {
                 self.draw_empty_state(area, config, &theme, glyphs, snap);
             } else {
-                let active_search = match overlay {
-                    OverlayState::ScrollbackSearch {
-                        split_id,
-                        matches,
-                        selected,
-                        ..
-                    } => Some((split_id, matches.as_slice(), *selected)),
-                    OverlayState::Scrollback(sb) if !sb.search_matches.is_empty() => {
-                        let sel = sb
-                            .search_selected
-                            .unwrap_or(0)
-                            .min(sb.search_matches.len() - 1);
-                        Some((&sb.split_id, sb.search_matches.as_slice(), sel))
-                    }
+                let active_visible_hit = match overlay {
+                    OverlayState::VisibleScreenSearch {
+                        results, selected, ..
+                    } => resolve_visible_search_match(results, *selected)
+                        .map(|(sid, local_idx, _)| (sid, local_idx)),
                     _ => None,
                 };
                 let scrollback_split_id = match overlay {
@@ -348,9 +379,34 @@ impl Renderer {
                 let multi_split = snap.splits.len() > 1;
                 for split in &snap.splits {
                     if let Some(grid) = self.split_grids.get(&split.id) {
-                        let search_for_split = active_search
-                            .filter(|(sid, _, _)| *sid == &split.id)
-                            .map(|(_, hits, sel)| (hits, sel));
+                        let search_for_split: Option<(&[SearchHit], Option<usize>)> = match overlay
+                        {
+                            OverlayState::VisibleScreenSearch { results, .. } => results
+                                .iter()
+                                .find(|(sid, _)| sid == &split.id)
+                                .map(|(_, hits)| {
+                                    let local_active = active_visible_hit
+                                        .filter(|(sid, _)| *sid == &split.id)
+                                        .map(|(_, idx)| idx);
+                                    (hits.as_slice(), local_active)
+                                }),
+                            OverlayState::Scrollback(sb)
+                                if sb.split_id == split.id && !sb.search_matches.is_empty() =>
+                            {
+                                let sel = sb
+                                    .search_selected
+                                    .unwrap_or(0)
+                                    .min(sb.search_matches.len() - 1);
+                                Some((sb.search_matches.as_slice(), Some(sel)))
+                            }
+                            _ => split_searches
+                                .get(&split.id)
+                                .filter(|ss| !ss.matches.is_empty())
+                                .map(|ss| {
+                                    let sel = ss.selected.min(ss.matches.len() - 1);
+                                    (ss.matches.as_slice(), Some(sel))
+                                }),
+                        };
                         let sb_cursor = if scrollback_split_id == Some(&split.id) && grid.cursor.visible {
                             Some((grid.cursor.col, grid.cursor.row))
                         } else {
@@ -427,6 +483,36 @@ impl Renderer {
 
                 self.draw_borders(config, snap, &theme, glyphs);
                 self.draw_split_badges(config, snap, overlay, &theme, glyphs);
+            }
+
+            if matches!(overlay, OverlayState::None) {
+                for split in &snap.splits {
+                    if let Some(ss) = split_searches.get(&split.id) {
+                        let pill_cur = draw_floating_search_pill(
+                            &mut self.back,
+                            area,
+                            config,
+                            &theme,
+                            glyphs,
+                            snap,
+                            &mut hits,
+                            &split.id,
+                            glyphs.search,
+                            None,
+                            ss.mode,
+                            ss.error.as_deref(),
+                            &ss.query,
+                            ss.matches.len(),
+                            ss.selected,
+                            split.focused,
+                        );
+                        if split.focused {
+                            if let Some(c) = pill_cur {
+                                desired_cursor = Some(c);
+                            }
+                        }
+                    }
+                }
             }
 
             if let Some(ov_cursor) =
@@ -2498,7 +2584,7 @@ impl Renderer {
                     1 => "1 row".to_string(),
                     n => format!("{n} rows"),
                 };
-                let cfg_path_str = termul_core::config_path().display().to_string();
+                let cfg_path_str = ccore::paths::config_path().display().to_string();
 
                 enum SettingControl {
                     ThemeCycle(String),
@@ -2595,9 +2681,14 @@ impl Renderer {
                         label: "Confirm Multiline Paste",
                         control: SettingControl::Toggle(config.confirm_paste_newlines, None),
                     }),
-                    SettingsLine::Header("CONFIGURATION"),
                     SettingsLine::Row(SettingRow {
                         idx: 14,
+                        label: "Focus Follows Mouse (Hover)",
+                        control: SettingControl::Toggle(config.focus_follows_mouse, None),
+                    }),
+                    SettingsLine::Header("CONFIGURATION"),
+                    SettingsLine::Row(SettingRow {
+                        idx: 15,
                         label: "Open config.toml",
                         control: SettingControl::Action(cfg_path_str),
                     }),
@@ -3002,29 +3093,29 @@ impl Renderer {
                 }
                 layout.cursor.map(|(cx, cy)| (cx, cy, CursorShape::Beam))
             }
-            OverlayState::ScrollbackSearch {
-                split_id,
+            OverlayState::VisibleScreenSearch {
                 query,
                 mode,
-                matches,
+                results,
                 selected,
                 error,
-            } => draw_floating_search_pill(
-                &mut self.back,
-                area,
-                config,
-                theme,
-                glyphs,
-                snap,
-                hits,
-                split_id,
-                glyphs.search,
-                *mode,
-                error.as_deref(),
-                query,
-                matches.len(),
-                *selected,
-            ),
+                ..
+            } => {
+                let total = visible_search_total_matches(results);
+                draw_tab_screen_search_bar(
+                    &mut self.back,
+                    area,
+                    config,
+                    theme,
+                    glyphs,
+                    hits,
+                    *mode,
+                    error.as_deref(),
+                    query,
+                    total,
+                    *selected,
+                )
+            }
             OverlayState::Scrollback(sb) => {
                 if sb.search_input_active {
                     let prefix_sym = if sb.search_dir == Some(ScrollbackSearchDir::Backward) {
@@ -3042,11 +3133,13 @@ impl Renderer {
                         hits,
                         &sb.split_id,
                         prefix_sym,
+                        None,
                         sb.search_mode,
                         sb.search_error.as_deref(),
                         &sb.search_query,
                         sb.search_matches.len(),
                         sb.search_selected.unwrap_or(0),
+                        true,
                     )
                 } else {
                     None
@@ -4339,6 +4432,131 @@ impl Renderer {
                 }
                 None
             }
+            OverlayState::SetupKeysConfirm {
+                terminal,
+                config_path,
+                missing,
+                file_exists,
+            } => {
+                let term_name = terminal.display_name();
+                let title = if *file_exists {
+                    format!("Update {term_name} keybindings?")
+                } else {
+                    format!("Set up {term_name} keybindings?")
+                };
+                let modal = modal_rect(area, 64, 11, false);
+                let y_hint = format!("y/{}", glyphs.enter);
+                let hints = [
+                    (y_hint.as_str(), "apply"),
+                    ("n/esc", "later"),
+                    ("s", "skip version"),
+                ];
+                let layout = draw_modal(
+                    &mut self.back,
+                    area,
+                    modal,
+                    theme,
+                    glyphs,
+                    &ModalSpec {
+                        title: &title,
+                        icon: glyphs.prompt,
+                        badge: None,
+                        danger: false,
+                        input: None,
+                        hints: &hints,
+                    },
+                );
+                let inner = layout.body;
+                let bg = theme_color(theme.overlay_bg);
+                if inner.height > 0 && inner.width > 0 {
+                    let count = missing.len();
+                    let noun = if count == 1 { "binding" } else { "bindings" };
+                    let summary = format!("Missing {count} {noun} from latest setup-keys:");
+                    let missing_line = missing.join(", ");
+                    let raw_path = config_path.display().to_string();
+                    let display_path = if let Some(home) = ccore::host_info::home_dir() {
+                        let home_str = home.display().to_string();
+                        if !home_str.is_empty() && raw_path.starts_with(&home_str) {
+                            format!("~{}", &raw_path[home_str.len()..])
+                        } else {
+                            raw_path
+                        }
+                    } else {
+                        raw_path
+                    };
+                    let path_line = format!("File: {display_path}");
+                    let prompt_line = format!(
+                        "Run `termul setup-keys {} --apply` now?",
+                        terminal.cli_name()
+                    );
+
+                    let mut y = inner.y;
+                    let draw_row = |buf: &mut Buffer,
+                                    row_y: u16,
+                                    text: &str,
+                                    fg: termul_core::ThemeColor,
+                                    bold: bool| {
+                        let trunc = truncate_width(text, inner.width as usize);
+                        let mut style = Style::default().fg(theme_color(fg)).bg(bg);
+                        if bold {
+                            style = style.add_modifier(Modifier::BOLD);
+                        }
+                        put_str(buf, inner.x, row_y, &trunc, style, inner.right());
+                    };
+
+                    if y < inner.bottom() {
+                        draw_row(&mut self.back, y, &summary, theme.fg, false);
+                        y = y.saturating_add(1);
+                    }
+                    if y < inner.bottom() {
+                        draw_row(&mut self.back, y, &missing_line, theme.accent, true);
+                        y = y.saturating_add(1);
+                    }
+                    if inner.height >= 6 && y < inner.bottom() {
+                        y = y.saturating_add(1);
+                    }
+                    if y < inner.bottom() {
+                        draw_row(&mut self.back, y, &path_line, theme.fg_muted, false);
+                        y = y.saturating_add(1);
+                    }
+                    if y < inner.bottom() {
+                        draw_row(&mut self.back, y, &prompt_line, theme.fg, false);
+                    }
+
+                    let btn_y = inner.bottom().saturating_sub(1);
+                    if btn_y > inner.y.saturating_add(1) && btn_y < inner.bottom() {
+                        let btn_spans = vec![
+                            (
+                                " y  Apply ".to_string(),
+                                Style::default()
+                                    .fg(theme_color(theme.accent))
+                                    .bg(theme_color(theme.surface_alt))
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            ("  ".to_string(), Style::default().bg(bg)),
+                            (
+                                " n  Later ".to_string(),
+                                Style::default()
+                                    .fg(theme_color(theme.fg_muted))
+                                    .bg(theme_color(theme.surface_alt)),
+                            ),
+                            ("  ".to_string(), Style::default().bg(bg)),
+                            (
+                                " s  Skip version ".to_string(),
+                                Style::default()
+                                    .fg(theme_color(theme.fg_subtle))
+                                    .bg(theme_color(theme.surface_alt)),
+                            ),
+                        ];
+                        let total_w = spans_width(&btn_spans);
+                        let bx = inner
+                            .x
+                            .saturating_add(inner.width.saturating_sub(total_w) / 2);
+                        put_spans(&mut self.back, bx, btn_y, &btn_spans, inner.right());
+                    }
+                }
+                None
+            }
         }
     }
 
@@ -4461,8 +4679,13 @@ fn emit_cell<W: Write>(
         *last_bg = Some(cell.bg);
     }
     queue!(out, Print(cell.symbol()))?;
-    let w = cell.symbol().width().max(1) as u16;
-    *last_pos = Some((x.saturating_add(w), y));
+    if cell.symbol().len() == 1 && cell.symbol().as_bytes()[0].is_ascii() {
+        *last_pos = Some((x.saturating_add(1), y));
+    } else {
+        // Non-ASCII glyphs (emoji, box-drawing, Nerd Font icons) can differ in width
+        // between unicode-width and the outer terminal; force explicit MoveTo next cell.
+        *last_pos = None;
+    }
     Ok(())
 }
 
@@ -4485,6 +4708,22 @@ fn to_ct_color(c: RColor) -> CtColor {
         RColor::LightMagenta => CtColor::Magenta,
         RColor::LightCyan => CtColor::Cyan,
         RColor::White => CtColor::White,
+        RColor::Indexed(0) => CtColor::Black,
+        RColor::Indexed(1) => CtColor::DarkRed,
+        RColor::Indexed(2) => CtColor::DarkGreen,
+        RColor::Indexed(3) => CtColor::DarkYellow,
+        RColor::Indexed(4) => CtColor::DarkBlue,
+        RColor::Indexed(5) => CtColor::DarkMagenta,
+        RColor::Indexed(6) => CtColor::DarkCyan,
+        RColor::Indexed(7) => CtColor::Grey,
+        RColor::Indexed(8) => CtColor::DarkGrey,
+        RColor::Indexed(9) => CtColor::Red,
+        RColor::Indexed(10) => CtColor::Green,
+        RColor::Indexed(11) => CtColor::Yellow,
+        RColor::Indexed(12) => CtColor::Blue,
+        RColor::Indexed(13) => CtColor::Magenta,
+        RColor::Indexed(14) => CtColor::Cyan,
+        RColor::Indexed(15) => CtColor::White,
         RColor::Indexed(i) => CtColor::AnsiValue(i),
         RColor::Rgb(r, g, b) => CtColor::Rgb { r, g, b },
     }
@@ -4881,6 +5120,65 @@ fn scrollback_mode_label(sb: &ScrollbackState) -> (&'static str, bool) {
     }
 }
 
+/// Draws the dedicated tab-level on-screen search bar centered at the top of the whole tab
+/// (independent of any single split's search box).
+#[allow(clippy::too_many_arguments)]
+fn draw_tab_screen_search_bar(
+    back: &mut Buffer,
+    area: RatatuiRect,
+    config: &Config,
+    theme: &Theme,
+    glyphs: &Glyphs,
+    hits: &mut HitRegions,
+    mode: SearchMode,
+    error: Option<&str>,
+    input: &TextInput,
+    matches_len: usize,
+    selected: usize,
+) -> Option<(u16, u16, CursorShape)> {
+    let content = config.layout_rects(area.width, area.height).1;
+    let bar_y = content.y.min(area.height.saturating_sub(1));
+    let content_right = content.right().min(area.width);
+    let content_w = content_right.saturating_sub(content.x);
+    if content_w == 0 {
+        return None;
+    }
+    let (bar_x, bar_w) = if content_w >= 36 {
+        let bw = (content_w * 2 / 5).clamp(36, 56).min(content_w.saturating_sub(2));
+        let bx = content
+            .x
+            .saturating_add(content_w.saturating_sub(bw) / 2);
+        (bx, bw)
+    } else {
+        (content.x, content_w)
+    };
+    let bar_right = bar_x.saturating_add(bar_w).min(content_right);
+    let actual_w = bar_right.saturating_sub(bar_x);
+    let bar_rect = Rect::new(bar_x, bar_y, actual_w, 1);
+    hits.search_pill_rect = Some(bar_rect);
+    let scope = if actual_w >= 40 {
+        "TAB · SCREEN"
+    } else {
+        "SCREEN"
+    };
+    draw_search_pill_box(
+        back,
+        area,
+        bar_rect,
+        content.x,
+        theme,
+        glyphs,
+        glyphs.search,
+        Some(scope),
+        mode,
+        error,
+        input,
+        matches_len,
+        selected,
+        true,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_floating_search_pill(
     back: &mut Buffer,
@@ -4892,11 +5190,13 @@ fn draw_floating_search_pill(
     hits: &mut HitRegions,
     split_id: &SplitId,
     prefix_sym: &str,
+    scope_badge: Option<&str>,
     mode: SearchMode,
     error: Option<&str>,
     input: &TextInput,
     matches_len: usize,
     selected: usize,
+    is_focused: bool,
 ) -> Option<(u16, u16, CursorShape)> {
     let split_rect = snap
         .splits
@@ -4921,9 +5221,63 @@ fn draw_floating_search_pill(
     };
     let pill_right = pill_x.saturating_add(pill_w).min(split_right);
     let actual_w = pill_right.saturating_sub(pill_x);
-    hits.search_pill_rect = Some(Rect::new(pill_x, pill_y, actual_w, 1));
+    let pill_rect = Rect::new(pill_x, pill_y, actual_w, 1);
+    hits.search_pill_rects.push((split_id.clone(), pill_rect));
+    if is_focused {
+        hits.search_pill_rect = Some(pill_rect);
+    }
+    draw_search_pill_box(
+        back,
+        area,
+        pill_rect,
+        split_rect.x,
+        theme,
+        glyphs,
+        prefix_sym,
+        scope_badge,
+        mode,
+        error,
+        input,
+        matches_len,
+        selected,
+        is_focused,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_search_pill_box(
+    back: &mut Buffer,
+    area: RatatuiRect,
+    pill_rect: Rect,
+    min_cursor_x: u16,
+    theme: &Theme,
+    glyphs: &Glyphs,
+    prefix_sym: &str,
+    scope_badge: Option<&str>,
+    mode: SearchMode,
+    error: Option<&str>,
+    input: &TextInput,
+    matches_len: usize,
+    selected: usize,
+    is_focused: bool,
+) -> Option<(u16, u16, CursorShape)> {
+    let pill_x = pill_rect.x;
+    let pill_y = pill_rect.y;
+    let pill_w = pill_rect.width;
+    let actual_w = pill_rect.width;
+    let pill_right = pill_x.saturating_add(actual_w);
     let sel = selected.min(matches_len.saturating_sub(1));
     let bg = theme_color(theme.overlay_bg);
+    let text_fg = if is_focused {
+        theme_color(theme.fg)
+    } else {
+        theme_color(theme.fg_muted)
+    };
+    let notch_fg = if is_focused {
+        theme_color(theme.accent)
+    } else {
+        theme_color(theme.border_inactive)
+    };
     let use_caps = !glyphs.pill_l.is_empty() && theme.overlay_bg != ThemeColor::Reset && actual_w >= 6;
     let (inner_left, inner_right) = if use_caps {
         let cap_st = Style::default().fg(bg).bg(RColor::Reset);
@@ -4935,7 +5289,7 @@ fn draw_floating_search_pill(
             il,
             pill_y,
             ir.saturating_sub(il),
-            Style::default().bg(bg).fg(theme_color(theme.fg)),
+            Style::default().bg(bg).fg(text_fg),
         );
         put_str(back, ir, pill_y, glyphs.pill_r, cap_st, pill_right);
         (il, ir)
@@ -4945,7 +5299,7 @@ fn draw_floating_search_pill(
             pill_x,
             pill_y,
             actual_w,
-            Style::default().bg(bg).fg(theme_color(theme.fg)),
+            Style::default().bg(bg).fg(text_fg),
         );
         (pill_x, pill_right)
     };
@@ -4957,7 +5311,7 @@ fn draw_floating_search_pill(
         pill_y,
         glyphs.notch,
         Style::default()
-            .fg(theme_color(theme.accent))
+            .fg(notch_fg)
             .bg(bg)
             .add_modifier(Modifier::BOLD),
         inner_right,
@@ -4970,14 +5324,24 @@ fn draw_floating_search_pill(
         Style::default().fg(theme_color(theme.fg_muted)).bg(bg),
         inner_right,
     );
-    if let Some(badge) = mode.short_badge() {
+    let badge_label = match (scope_badge, mode.short_badge()) {
+        (Some(scope), Some(m)) => Some(format!("{scope} · {m}")),
+        (Some(scope), None) => Some(scope.to_string()),
+        (None, Some(m)) => Some(m.to_string()),
+        (None, None) => None,
+    };
+    if let Some(badge) = badge_label {
         cx_left = put_str_end(
             back,
             cx_left,
             pill_y,
             &format!("[{badge}] "),
             Style::default()
-                .fg(theme_color(theme.info))
+                .fg(theme_color(if is_focused {
+                    theme.info
+                } else {
+                    theme.fg_subtle
+                }))
                 .bg(bg)
                 .add_modifier(Modifier::BOLD),
             inner_right,
@@ -5060,17 +5424,103 @@ fn draw_floating_search_pill(
             cx_left,
             pill_y,
             &visible,
-            Style::default().fg(theme_color(theme.fg)).bg(bg),
+            Style::default().fg(text_fg).bg(bg),
             q_max,
         );
     }
 
+    if !is_focused {
+        return None;
+    }
     let cx = cx_left
         .saturating_add(cursor_col)
         .min(q_max.saturating_sub(1).max(cx_left))
         .min(area.width.saturating_sub(1))
-        .max(split_rect.x);
+        .max(min_cursor_x);
     Some((cx, pill_y, CursorShape::Beam))
+}
+
+fn rgb_luma(c: Rgb) -> u16 {
+    (c.0 as u16 * 54 + c.1 as u16 * 183 + c.2 as u16 * 19) / 256
+}
+
+fn is_low_contrast_indexed(idx: u8, is_light: bool) -> bool {
+    if is_light {
+        matches!(idx, 7 | 15 | 248..=255)
+    } else {
+        matches!(idx, 0 | 8 | 232..=244)
+    }
+}
+
+fn apply_inactive_dim(mut style: Style, already_dim: bool, theme: &Theme) -> Style {
+    if already_dim {
+        return style;
+    }
+
+    if style.add_modifier.contains(Modifier::REVERSED) {
+        if style.fg.is_none() && style.bg.is_none() {
+            return style.add_modifier(Modifier::DIM);
+        }
+        if let Some(base) = theme.scrim_base {
+            if let Some(RColor::Rgb(r, g, b)) = style.fg {
+                let d = blend_rgb(Rgb(r, g, b), base, 36);
+                style = style.fg(RColor::Rgb(d.0, d.1, d.2));
+            }
+            if let Some(RColor::Rgb(r, g, b)) = style.bg {
+                let d = blend_rgb(Rgb(r, g, b), base, 36);
+                style = style.bg(RColor::Rgb(d.0, d.1, d.2));
+            }
+        }
+        return style;
+    }
+
+    match style.fg {
+        Some(RColor::Rgb(r, g, b)) => {
+            if let Some(base) = theme.scrim_base {
+                let src_fg = Rgb(r, g, b);
+                match style.bg {
+                    Some(RColor::Rgb(br, bg_g, bb)) => {
+                        let src_bg = Rgb(br, bg_g, bb);
+                        let new_fg = blend_rgb(src_fg, base, 48);
+                        let new_bg = blend_rgb(src_bg, base, 48);
+                        if rgb_luma(new_fg).abs_diff(rgb_luma(new_bg)) >= 36 {
+                            style = style
+                                .fg(RColor::Rgb(new_fg.0, new_fg.1, new_fg.2))
+                                .bg(RColor::Rgb(new_bg.0, new_bg.1, new_bg.2));
+                        }
+                    }
+                    None => {
+                        let new_fg = blend_rgb(src_fg, base, 56);
+                        if rgb_luma(new_fg).abs_diff(rgb_luma(base)) >= 52 {
+                            style = style.fg(RColor::Rgb(new_fg.0, new_fg.1, new_fg.2));
+                        }
+                    }
+                    Some(_) => {}
+                }
+            } else if style.bg.is_none() {
+                style = style.add_modifier(Modifier::DIM);
+            }
+        }
+        Some(RColor::Indexed(i)) => {
+            if style.bg.is_none() && !is_low_contrast_indexed(i, theme.is_light) {
+                style = style.add_modifier(Modifier::DIM);
+            }
+        }
+        Some(_) => {}
+        None => match style.bg {
+            None => {
+                style = style.add_modifier(Modifier::DIM);
+            }
+            Some(RColor::Rgb(br, bg_g, bb)) => {
+                if let Some(base) = theme.scrim_base {
+                    let new_bg = blend_rgb(Rgb(br, bg_g, bb), base, 40);
+                    style = style.bg(RColor::Rgb(new_bg.0, new_bg.1, new_bg.2));
+                }
+            }
+            Some(_) => {}
+        },
+    }
+    style
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5079,7 +5529,7 @@ fn draw_split_grid(
     rect: termul_core::Rect,
     grid: &SplitGrid,
     selection: Option<&SelectionOverlay>,
-    search: Option<(&[SearchHit], usize)>,
+    search: Option<(&[SearchHit], Option<usize>)>,
     scrollback_cursor: Option<(u16, u16)>,
     dim_inactive: bool,
     theme: &Theme,
@@ -5096,9 +5546,11 @@ fn draw_split_grid(
             while end < hits.len() && (hits[end].line_offset as i64) == cell_line_offset {
                 end += 1;
             }
-            let local_active = (active_idx >= start && active_idx < end).then(|| active_idx - start);
+            let local_active =
+                active_idx.and_then(|ai| (ai >= start && ai < end).then(|| ai - start));
             (&hits[start..end], local_active)
         });
+        let mut prev_was_wide = false;
         for c in 0..cols {
             let gcell = &grid.cells[r as usize * grid.cols as usize + c as usize];
             let bx = rect.x.saturating_add(c);
@@ -5121,11 +5573,12 @@ fn draw_split_grid(
                 any_match.then_some(false)
             });
 
-            if (gcell.flags & FLAG_WIDE_CHAR_SPACER) != 0 {
+            if (gcell.flags & FLAG_WIDE_CHAR_SPACER) != 0 && prev_was_wide {
                 if let Some(cell) = back.cell_mut((bx, by)) {
                     cell.set_symbol(" ");
                     cell.set_skip(true);
                 }
+                prev_was_wide = false;
                 continue;
             }
 
@@ -5184,15 +5637,15 @@ fn draw_split_grid(
             style = style.add_modifier(mods);
 
             if dim_inactive && !is_selected && !is_sb_cursor && search_match.is_none() {
-                if let Some(fg) = style.fg {
-                    style = style.fg(dim_color_toward(fg, theme.scrim_base, 72, theme.fg_muted));
-                }
-                style = style.add_modifier(Modifier::DIM);
+                style = apply_inactive_dim(style, (gcell.flags & FLAG_DIM) != 0, theme);
             }
 
             // Sanitize control / zero-width chars, and never emit a width-2 glyph at the final
             // column of a split (which would overwrite the split border or wrap the terminal).
-            let raw_ch = if gcell.ch == '\0' || gcell.ch.is_control() {
+            let raw_ch = if (gcell.flags & FLAG_WIDE_CHAR_SPACER) != 0
+                || gcell.ch == '\0'
+                || gcell.ch.is_control()
+            {
                 ' '
             } else {
                 gcell.ch
@@ -5220,6 +5673,9 @@ fn draw_split_grid(
                     spacer.set_style(style);
                     spacer.set_skip(true);
                 }
+                prev_was_wide = true;
+            } else {
+                prev_was_wide = false;
             }
         }
     }
@@ -5277,7 +5733,7 @@ mod tests {
             matched_text: "ell".into(),
         }];
         let mut back = Buffer::empty(RatatuiRect::new(0, 0, 10, 2));
-        draw_split_grid(&mut back, rect, &grid, None, Some((&hits, 0)), None, false, &theme);
+        draw_split_grid(&mut back, rect, &grid, None, Some((&hits, Some(0))), None, false, &theme);
 
         // Matched cell (col 2, row 0) uses active search highlight
         let matched = back.cell((2, 0)).unwrap();
@@ -5425,6 +5881,12 @@ mod tests {
                 window_id: termul_core::WindowId::from("w1"),
                 window_name: "work".into(),
             },
+            OverlayState::SetupKeysConfirm {
+                terminal: crate::setup_keys::TerminalKind::Alacritty,
+                config_path: std::path::PathBuf::from("/tmp/alacritty.toml"),
+                missing: vec!["Shift+Enter", "Cmd+P"],
+                file_exists: true,
+            },
             OverlayState::TextPrompt {
                 kind: PromptKind::RenameTab(TabId::from("t1")),
                 input: "hello 🚀".into(),
@@ -5489,13 +5951,14 @@ mod tests {
                 query: "scroll".into(),
                 selected: 99,
             },
-            OverlayState::ScrollbackSearch {
-                split_id: SplitId::from("missing"),
+            OverlayState::VisibleScreenSearch {
+                tab_id: TabId::from("t1"),
                 query: "err".into(),
                 mode: SearchMode::Regex,
-                matches: vec![],
+                results: vec![],
                 selected: 5,
                 error: Some("invalid".into()),
+                return_to_scrollback: None,
             },
             OverlayState::Scrollback(Box::new(ScrollbackState::new(SplitId::from("s1")))),
             OverlayState::Scrollback(Box::new(ScrollbackState {
@@ -5932,23 +6395,30 @@ mod tests {
         let mut r = Renderer::new(80, 20);
         let mut snap = test_snapshot();
         snap.splits[0].rect = termul_core::Rect::new(0, 0, 80, 19);
-        let (_, cursor) = r.compose_frame(
-            80,
-            20,
-            &Config::default(),
-            Some(&snap),
-            &OverlayState::ScrollbackSearch {
-                split_id: SplitId::from("s1"),
+        let mut searches = HashMap::new();
+        searches.insert(
+            SplitId::from("s1"),
+            SplitSearchState {
                 query: "err".into(),
                 mode: SearchMode::Plain,
                 matches: vec![],
                 selected: 0,
                 error: None,
             },
+        );
+        let glyphs = Glyphs::resolve(Config::default().nerd_fonts);
+        let (_, cursor) = r.compose_frame_with_glyphs_and_searches(
+            80,
+            20,
+            &Config::default(),
+            Some(&snap),
+            &OverlayState::None,
+            &searches,
             false,
             None,
             None,
             None,
+            &glyphs,
         );
         let (cx, cy, _) = cursor.expect("search cursor");
         assert_eq!(cy, 0, "floating Find pill must anchor on split row 0");
@@ -6728,13 +7198,10 @@ mod tests {
         record("6. CommandPalette (query=spl)", &r.back);
 
         // 6. ScrollbackSearch (floating top-right Find pill)
-        r.compose_frame_with_glyphs(
-            110,
-            30,
-            &cfg,
-            Some(&snap),
-            &OverlayState::ScrollbackSearch {
-                split_id: SplitId::from("sb"),
+        let mut preview_searches = HashMap::new();
+        preview_searches.insert(
+            SplitId::from("sb"),
+            SplitSearchState {
                 query: "err".into(),
                 mode: SearchMode::Plain,
                 matches: vec![
@@ -6756,6 +7223,14 @@ mod tests {
                 selected: 0,
                 error: None,
             },
+        );
+        r.compose_frame_with_glyphs_and_searches(
+            110,
+            30,
+            &cfg,
+            Some(&snap),
+            &OverlayState::None,
+            &preview_searches,
             false,
             None,
             None,
@@ -6966,23 +7441,29 @@ mod tests {
         assert!(path_txt.contains("src/lib.rs:42"));
 
         // Search pill with preset badge and regex error indicator
-        let _ = r.compose_frame(
-            80,
-            22,
-            &cfg,
-            Some(&snap),
-            &OverlayState::ScrollbackSearch {
-                split_id: SplitId::from("s1"),
+        let mut pill_searches = HashMap::new();
+        pill_searches.insert(
+            SplitId::from("s1"),
+            SplitSearchState {
                 query: "[bad".into(),
                 mode: SearchMode::Preset(SearchPreset::Url),
                 matches: vec![],
                 selected: 0,
                 error: Some("unclosed class".into()),
             },
+        );
+        let _ = r.compose_frame_with_glyphs_and_searches(
+            80,
+            22,
+            &cfg,
+            Some(&snap),
+            &OverlayState::None,
+            &pill_searches,
             false,
             None,
             None,
             None,
+            &Glyphs::resolve(cfg.nerd_fonts),
         );
         let pill_txt = buffer_to_plain(&r.back);
         assert!(pill_txt.contains("[URL]"));
@@ -7477,5 +7958,351 @@ mod tests {
         assert!(p_plain.contains("line-11"));
         assert!(!p_plain.contains("line-01"));
         assert!(p_plain.contains("scroll"));
+    }
+
+    #[test]
+    fn renders_multiple_search_pills_and_visible_screen_search_highlights() {
+        let g_nerd = Glyphs::for_tier(GlyphTier::Nerd);
+        let theme = Theme::obsidian();
+        let cfg = Config::default();
+        let mut snap = test_snapshot();
+        snap.splits[0].rect = termul_core::Rect::new(0, 1, 40, 10);
+        snap.splits[0].focused = true;
+        snap.splits.push(termul_proto::SplitLayoutInfo {
+            id: SplitId::from("s2"),
+            rect: termul_core::Rect::new(41, 1, 39, 10),
+            focused: false,
+            cwd: "/tmp".into(),
+            process_name: "zsh".into(),
+            ssh: None,
+            pending_reconnect_cmd: None,
+            mouse_mode: termul_proto::MouseMode::None,
+            pane_title: None,
+        });
+
+        let mut r = Renderer::new(80, 12);
+        let cell_row = |s: &str, row: u16| -> Vec<DirtyCell> {
+            s.chars()
+                .enumerate()
+                .map(|(c, ch)| DirtyCell {
+                    col: c as u16,
+                    row,
+                    ch,
+                    fg: CellColor::Default,
+                    bg: CellColor::Default,
+                    flags: 0,
+                })
+                .collect()
+        };
+        r.apply_grid_damage(
+            SplitId::from("s1"),
+            40,
+            10,
+            CursorState { col: 0, row: 3, shape: CursorShape::Block, visible: true },
+            &cell_row("hit_one", 2),
+            0,
+            0,
+            true,
+        );
+        r.apply_grid_damage(
+            SplitId::from("s2"),
+            39,
+            10,
+            CursorState { col: 0, row: 3, shape: CursorShape::Block, visible: true },
+            &cell_row("hit_two", 2),
+            0,
+            0,
+            true,
+        );
+
+        // Two independent per-split search pills render simultaneously; cursor stays on focused s1
+        let mut searches = HashMap::new();
+        searches.insert(
+            SplitId::from("s1"),
+            SplitSearchState {
+                query: "one".into(),
+                mode: SearchMode::Plain,
+                matches: vec![],
+                selected: 0,
+                error: None,
+            },
+        );
+        searches.insert(
+            SplitId::from("s2"),
+            SplitSearchState {
+                query: "two".into(),
+                mode: SearchMode::Plain,
+                matches: vec![],
+                selected: 0,
+                error: None,
+            },
+        );
+        let (hits, cursor) = r.compose_frame_with_glyphs_and_searches(
+            80,
+            12,
+            &cfg,
+            Some(&snap),
+            &OverlayState::None,
+            &searches,
+            false,
+            None,
+            None,
+            None,
+            &g_nerd,
+        );
+        assert_eq!(hits.search_pill_rects.len(), 2);
+        let (cx, cy, _) = cursor.expect("focused pill cursor");
+        assert_eq!(cy, 1);
+        assert!(cx < 40, "cursor must stay inside focused split s1 pill");
+        let plain = buffer_to_plain(&r.back);
+        assert!(plain.contains("one"));
+        assert!(plain.contains("two"));
+
+        // VisibleScreenSearch shows tab-centered [SCREEN] bar and highlights BOTH splits (accent only on active)
+        let (vis_hits, _vis_cur) = r.compose_frame_with_glyphs_and_searches(
+            80,
+            12,
+            &cfg,
+            Some(&snap),
+            &OverlayState::VisibleScreenSearch {
+                tab_id: TabId::from("t1"),
+                query: "hit".into(),
+                mode: SearchMode::Plain,
+                results: vec![
+                    (
+                        SplitId::from("s1"),
+                        vec![SearchHit {
+                            line_offset: 2,
+                            start_col: 0,
+                            end_col: 3,
+                            preview: "hit_one".into(),
+                            matched_text: "hit".into(),
+                        }],
+                    ),
+                    (
+                        SplitId::from("s2"),
+                        vec![SearchHit {
+                            line_offset: 2,
+                            start_col: 0,
+                            end_col: 3,
+                            preview: "hit_two".into(),
+                            matched_text: "hit".into(),
+                        }],
+                    ),
+                ],
+                selected: 1, // active match is on s2
+                error: None,
+                return_to_scrollback: None,
+            },
+            &HashMap::new(),
+            false,
+            None,
+            None,
+            None,
+            &g_nerd,
+        );
+        let tab_bar = vis_hits.search_pill_rect.expect("tab search bar rect");
+        assert!(vis_hits.search_pill_rects.is_empty(), "tab search bar must not register as a split pill");
+        let content = cfg.layout_rects(80, 12).1;
+        let expected_center = content.x + content.width / 2;
+        let actual_center = tab_bar.x + tab_bar.width / 2;
+        assert!(
+            actual_center.abs_diff(expected_center) <= 1,
+            "tab search bar should be centered across whole tab (expected ~{expected_center}, got {actual_center})"
+        );
+        let vis_plain = buffer_to_plain(&r.back);
+        assert!(vis_plain.contains("SCREEN"));
+        assert!(vis_plain.contains("2/2"));
+        assert_eq!(
+            r.back.cell((0, 3)).unwrap().bg,
+            theme_color(theme.search_match_bg)
+        );
+        assert_eq!(
+            r.back.cell((41, 3)).unwrap().bg,
+            theme_color(theme.accent)
+        );
+    }
+
+    #[test]
+    fn setup_keys_confirm_renders_terminal_missing_binding_and_hints() {
+        let mut r = Renderer::new(80, 24);
+        let cfg = Config::default();
+        let snap = test_snapshot();
+        let g = Glyphs::for_tier(GlyphTier::Unicode);
+        let overlay = OverlayState::SetupKeysConfirm {
+            terminal: crate::setup_keys::TerminalKind::Alacritty,
+            config_path: std::path::PathBuf::from("/tmp/alacritty.toml"),
+            missing: vec!["Shift+Enter"],
+            file_exists: true,
+        };
+        let _ = r.compose_frame_with_glyphs(
+            80,
+            24,
+            &cfg,
+            Some(&snap),
+            &overlay,
+            false,
+            None,
+            None,
+            None,
+            &g,
+        );
+        let plain = buffer_to_plain(&r.back);
+        assert!(plain.contains("Update Alacritty keybindings?"));
+        assert!(plain.contains("Shift+Enter"));
+        assert!(plain.contains("Apply"));
+        assert!(plain.contains("Later"));
+        assert!(plain.contains("Skip version"));
+    }
+
+    #[test]
+    fn inactive_split_dimming_preserves_contrast_and_avoids_double_dim() {
+        let theme = Theme::obsidian();
+        let rect = termul_core::Rect::new(0, 0, 10, 1);
+        let mut grid = SplitGrid::new(10, 1);
+        // col 0: default color -> gets DIM
+        grid.cells[0] = GridCell {
+            ch: 'd',
+            fg: CellColor::Default,
+            bg: CellColor::Default,
+            flags: 0,
+        };
+        // col 1: RGB text on shaded RGB input box -> no DIM, keeps luminance separation >= 36
+        grid.cells[1] = GridCell {
+            ch: 'i',
+            fg: CellColor::Rgb(120, 125, 135),
+            bg: CellColor::Rgb(42, 45, 55),
+            flags: 0,
+        };
+        // col 2: already FLAG_DIM -> untouched
+        grid.cells[2] = GridCell {
+            ch: 's',
+            fg: CellColor::Rgb(160, 165, 175),
+            bg: CellColor::Default,
+            flags: FLAG_DIM,
+        };
+        // col 3: Indexed(8) (BrightBlack) -> no DIM on dark theme
+        grid.cells[3] = GridCell {
+            ch: 'b',
+            fg: CellColor::Indexed(8),
+            bg: CellColor::Default,
+            flags: 0,
+        };
+        // col 4: Indexed(240) (dark gray) -> no DIM on dark theme
+        grid.cells[4] = GridCell {
+            ch: 'g',
+            fg: CellColor::Indexed(240),
+            bg: CellColor::Default,
+            flags: 0,
+        };
+        // col 5: FLAG_INVERSE with explicit RGB colors -> no DIM, keeps contrast
+        grid.cells[5] = GridCell {
+            ch: 'r',
+            fg: CellColor::Rgb(20, 22, 28),
+            bg: CellColor::Rgb(200, 210, 230),
+            flags: FLAG_INVERSE,
+        };
+
+        let mut buf = Buffer::empty(RatatuiRect::new(0, 0, 10, 1));
+        draw_split_grid(&mut buf, rect, &grid, None, None, None, true, &theme);
+
+        // col 0: default inactive text gets DIM
+        assert!(buf.cell((0, 0)).unwrap().modifier.contains(Modifier::DIM));
+
+        // col 1: shaded RGB input box does not get DIM and keeps >= 36 luma gap
+        let c1 = buf.cell((1, 0)).unwrap();
+        assert!(!c1.modifier.contains(Modifier::DIM));
+        if let (RColor::Rgb(fr, fg, fb), RColor::Rgb(br, bg, bb)) = (c1.fg, c1.bg) {
+            let gap = rgb_luma(Rgb(fr, fg, fb)).abs_diff(rgb_luma(Rgb(br, bg, bb)));
+            assert!(gap >= 36, "expected contrast >= 36, got {gap}");
+        } else {
+            panic!("expected RGB colors on col 1, got {:?} / {:?}", c1.fg, c1.bg);
+        }
+
+        // col 2: already-dim RGB text is not further darkened
+        let c2 = buf.cell((2, 0)).unwrap();
+        assert_eq!(c2.fg, RColor::Rgb(160, 165, 175));
+        assert!(c2.modifier.contains(Modifier::DIM));
+
+        // col 3 & 4: low-contrast indexed grays do not get DIM on dark theme
+        assert!(!buf.cell((3, 0)).unwrap().modifier.contains(Modifier::DIM));
+        assert!(!buf.cell((4, 0)).unwrap().modifier.contains(Modifier::DIM));
+
+        // col 5: reversed RGB cell does not get DIM and keeps high contrast
+        let c5 = buf.cell((5, 0)).unwrap();
+        assert!(c5.modifier.contains(Modifier::REVERSED));
+        assert!(!c5.modifier.contains(Modifier::DIM));
+        if let (RColor::Rgb(fr, fg, fb), RColor::Rgb(br, bg, bb)) = (c5.fg, c5.bg) {
+            assert!(rgb_luma(Rgb(fr, fg, fb)).abs_diff(rgb_luma(Rgb(br, bg, bb))) >= 100);
+        } else {
+            panic!("expected RGB colors on col 5");
+        }
+    }
+
+    #[test]
+    fn stale_wide_char_spacer_does_not_skip_without_preceding_wide_char() {
+        let theme = Theme::obsidian();
+        let rect = termul_core::Rect::new(0, 0, 6, 1);
+        let mut grid = SplitGrid::new(6, 1);
+        // col 0: stale spacer with no preceding wide char
+        grid.cells[0] = GridCell {
+            ch: ' ',
+            fg: CellColor::Default,
+            bg: CellColor::Rgb(30, 32, 40),
+            flags: FLAG_WIDE_CHAR_SPACER,
+        };
+        // col 1: ASCII char
+        grid.cells[1] = GridCell {
+            ch: 'a',
+            fg: CellColor::Default,
+            bg: CellColor::Default,
+            flags: 0,
+        };
+        // col 2: stale spacer after ASCII char
+        grid.cells[2] = GridCell {
+            ch: ' ',
+            fg: CellColor::Default,
+            bg: CellColor::Default,
+            flags: FLAG_WIDE_CHAR_SPACER,
+        };
+        // col 3..=4: genuine wide char + spacer
+        grid.cells[3] = GridCell {
+            ch: '中',
+            fg: CellColor::Default,
+            bg: CellColor::Default,
+            flags: 0,
+        };
+        grid.cells[4] = GridCell {
+            ch: ' ',
+            fg: CellColor::Default,
+            bg: CellColor::Default,
+            flags: FLAG_WIDE_CHAR_SPACER,
+        };
+
+        let mut buf = Buffer::empty(RatatuiRect::new(0, 0, 6, 1));
+        draw_split_grid(&mut buf, rect, &grid, None, None, None, false, &theme);
+
+        assert!(!buf.cell((0, 0)).unwrap().skip);
+        assert_eq!(buf.cell((0, 0)).unwrap().symbol(), " ");
+        assert_eq!(buf.cell((0, 0)).unwrap().bg, RColor::Rgb(30, 32, 40));
+        assert!(!buf.cell((1, 0)).unwrap().skip);
+        assert_eq!(buf.cell((1, 0)).unwrap().symbol(), "a");
+        assert!(!buf.cell((2, 0)).unwrap().skip);
+        assert_eq!(buf.cell((2, 0)).unwrap().symbol(), " ");
+        assert!(!buf.cell((3, 0)).unwrap().skip);
+        assert_eq!(buf.cell((3, 0)).unwrap().symbol(), "中");
+        assert!(buf.cell((4, 0)).unwrap().skip);
+    }
+
+    #[test]
+    fn to_ct_color_maps_standard_16_ansi_colors() {
+        assert_eq!(to_ct_color(RColor::Indexed(0)), CtColor::Black);
+        assert_eq!(to_ct_color(RColor::Indexed(1)), CtColor::DarkRed);
+        assert_eq!(to_ct_color(RColor::Indexed(7)), CtColor::Grey);
+        assert_eq!(to_ct_color(RColor::Indexed(8)), CtColor::DarkGrey);
+        assert_eq!(to_ct_color(RColor::Indexed(9)), CtColor::Red);
+        assert_eq!(to_ct_color(RColor::Indexed(15)), CtColor::White);
+        assert_eq!(to_ct_color(RColor::Indexed(16)), CtColor::AnsiValue(16));
+        assert_eq!(to_ct_color(RColor::Indexed(240)), CtColor::AnsiValue(240));
     }
 }

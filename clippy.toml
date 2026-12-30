@@ -1,0 +1,77 @@
+# Workspace-wide Clippy policy for all crates EXCEPT `crates/ccore`.
+#
+# Every non-`ccore` crate sets:
+#   #![forbid(unsafe_code)]
+#   #![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+#
+# Together with `crates/ccore/clippy.toml`, this guarantees that only `ccore`
+# can perform filesystem, process, socket, environment, or unsafe OS calls,
+# and NO crate in the workspace can open TCP/UDP sockets.
+
+disallowed-types = [
+    # IP networking (banned everywhere, including ccore)
+    "std::net::TcpStream",
+    "std::net::TcpListener",
+    "std::net::UdpSocket",
+    "tokio::net::TcpStream",
+    "tokio::net::TcpListener",
+    "tokio::net::UdpSocket",
+    # Local Unix sockets (must go through ccore::ipc)
+    "std::os::unix::net::UnixStream",
+    "std::os::unix::net::UnixListener",
+    "std::os::unix::net::UnixDatagram",
+    "tokio::net::UnixStream",
+    "tokio::net::UnixListener",
+    "tokio::net::UnixDatagram",
+    # Filesystem handles (must go through ccore)
+    "std::fs::File",
+    "std::fs::OpenOptions",
+    "std::fs::DirBuilder",
+    # Process spawning (must go through ccore)
+    "std::process::Command",
+    { path = "tokio::process::Command", allow-invalid = true },
+]
+
+disallowed-methods = [
+    # Filesystem operations (must go through ccore)
+    "std::fs::read",
+    "std::fs::read_to_string",
+    "std::fs::read_dir",
+    "std::fs::read_link",
+    "std::fs::write",
+    "std::fs::remove_file",
+    "std::fs::remove_dir",
+    "std::fs::remove_dir_all",
+    "std::fs::rename",
+    "std::fs::copy",
+    "std::fs::create_dir",
+    "std::fs::create_dir_all",
+    "std::fs::set_permissions",
+    "std::fs::metadata",
+    "std::fs::symlink_metadata",
+    "std::fs::canonicalize",
+    # Path metadata / traversal operations (must go through ccore)
+    "std::path::Path::exists",
+    "std::path::Path::try_exists",
+    "std::path::Path::is_file",
+    "std::path::Path::is_dir",
+    "std::path::Path::is_symlink",
+    "std::path::Path::metadata",
+    "std::path::Path::symlink_metadata",
+    "std::path::Path::read_dir",
+    "std::path::Path::read_link",
+    "std::path::Path::canonicalize",
+    # Environment inspection and mutation (must go through ccore)
+    "std::env::var",
+    "std::env::var_os",
+    "std::env::vars",
+    "std::env::vars_os",
+    "std::env::set_var",
+    "std::env::remove_var",
+    "std::env::current_exe",
+    "std::env::current_dir",
+    # Direct SQLite file opens (must go through ccore::database)
+    "rusqlite::Connection::open",
+    "rusqlite::Connection::open_with_flags",
+    "rusqlite::Connection::open_with_flags_and_vfs",
+]

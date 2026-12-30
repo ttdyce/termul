@@ -1,6 +1,6 @@
 use crate::model::SshContext;
 use std::collections::HashSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 const SSH_VALUE_FLAGS: &[char] = &[
     'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'P', 'p', 'Q',
@@ -11,8 +11,6 @@ const SSH_BOOL_FLAGS: &[char] = &[
     '4', '6', 'A', 'a', 'C', 'f', 'G', 'g', 'K', 'k', 'M', 'N', 'n', 'q', 's', 'T', 't', 'V',
     'v', 'X', 'x', 'Y', 'y',
 ];
-
-const MAX_SSH_CONFIG_INCLUDE_DEPTH: usize = 16;
 
 /// Parses an argument vector (starting with argv[0] = executable) and extracts
 /// local SSH destination context if it invokes ssh or a supported wrapper.
@@ -419,176 +417,6 @@ fn collect_hosts_from_content(
     includes
 }
 
-fn expand_tilde(pattern: &str, home: Option<&Path>) -> PathBuf {
-    if let Some(rest) = pattern.strip_prefix("~/") {
-        if let Some(h) = home {
-            return h.join(rest);
-        }
-    } else if pattern == "~" {
-        if let Some(h) = home {
-            return h.to_path_buf();
-        }
-    }
-    PathBuf::from(pattern)
-}
-
-fn expand_include_glob(pattern: &str, base_dir: &Path, home: Option<&Path>) -> Vec<PathBuf> {
-    let expanded = expand_tilde(pattern, home);
-    let full = if expanded.is_absolute() {
-        expanded
-    } else {
-        base_dir.join(expanded)
-    };
-
-    if !pattern.contains('*') && !pattern.contains('?') {
-        return if full.is_file() {
-            vec![full]
-        } else {
-            Vec::new()
-        };
-    }
-
-    let mut current: Vec<PathBuf> = Vec::new();
-    let mut started = false;
-
-    for comp in full.components() {
-        match comp {
-            Component::RootDir => {
-                current = vec![PathBuf::from("/")];
-                started = true;
-            }
-            Component::Prefix(p) => {
-                current = vec![PathBuf::from(p.as_os_str())];
-                started = true;
-            }
-            Component::CurDir => {
-                if !started {
-                    current = vec![PathBuf::from(".")];
-                    started = true;
-                }
-            }
-            Component::ParentDir => {
-                if !started {
-                    current = vec![PathBuf::from("..")];
-                    started = true;
-                } else {
-                    for p in &mut current {
-                        p.push("..");
-                    }
-                }
-            }
-            Component::Normal(seg) => {
-                if !started {
-                    current = vec![PathBuf::from(".")];
-                    started = true;
-                }
-                let seg_str = seg.to_string_lossy();
-                let mut next = Vec::new();
-                if seg_str.contains('*') || seg_str.contains('?') {
-                    for dir in &current {
-                        let Ok(entries) = std::fs::read_dir(dir) else {
-                            continue;
-                        };
-                        let mut matched_names = Vec::new();
-                        for entry in entries.flatten() {
-                            let name = entry.file_name();
-                            let name_str = name.to_string_lossy();
-                            // Match standard glob(3): `*` does not match dotfiles unless pattern starts with `.`.
-                            if name_str.starts_with('.') && !seg_str.starts_with('.') {
-                                continue;
-                            }
-                            if glob_match(&seg_str, &name_str) {
-                                matched_names.push(entry.path());
-                            }
-                        }
-                        matched_names.sort();
-                        next.extend(matched_names);
-                    }
-                } else {
-                    for dir in &current {
-                        let candidate = dir.join(seg);
-                        if candidate.exists() {
-                            next.push(candidate);
-                        }
-                    }
-                }
-                current = next;
-                if current.is_empty() {
-                    break;
-                }
-            }
-        }
-    }
-
-    current.retain(|p| p.is_file());
-    current.sort();
-    current
-}
-
-fn load_ssh_config_recursive(
-    path: &Path,
-    base_dir: &Path,
-    home: Option<&Path>,
-    depth: usize,
-    visited: &mut HashSet<PathBuf>,
-    hosts: &mut Vec<String>,
-    seen: &mut HashSet<String>,
-) {
-    if depth > MAX_SSH_CONFIG_INCLUDE_DEPTH {
-        return;
-    }
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if !visited.insert(canonical) {
-        return;
-    }
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return;
-    };
-    let includes = collect_hosts_from_content(&content, hosts, seen);
-    for inc in includes {
-        for inc_path in expand_include_glob(&inc, base_dir, home) {
-            load_ssh_config_recursive(
-                &inc_path,
-                base_dir,
-                home,
-                depth + 1,
-                visited,
-                hosts,
-                seen,
-            );
-        }
-    }
-}
-
-/// Reads an SSH config file at `path` (recursively resolving `Include` directives relative
-/// to `path.parent()`, with cycle and depth guards) and returns indexed non-wildcard `Host` entries.
-pub fn load_ssh_config_hosts_from_path(path: &Path) -> Vec<String> {
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let home = dirs::home_dir();
-    let mut hosts = Vec::new();
-    let mut seen = HashSet::new();
-    let mut visited = HashSet::new();
-    load_ssh_config_recursive(
-        path,
-        base_dir,
-        home.as_deref(),
-        0,
-        &mut visited,
-        &mut hosts,
-        &mut seen,
-    );
-    hosts
-}
-
-/// Reads `~/.ssh/config` (including `Include` files) and returns indexed non-wildcard `Host` entries.
-pub fn load_user_ssh_config_hosts() -> Vec<String> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
-    let path = home.join(".ssh").join("config");
-    load_ssh_config_hosts_from_path(&path)
-}
-
 /// Simple case-sensitive glob matcher supporting `*` and `?`.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
@@ -794,35 +622,6 @@ Host *
                 "bastion",
             ]
         );
-    }
-
-    #[test]
-    fn loads_ssh_config_includes_with_cycle_guard() {
-        let root = std::env::temp_dir().join(format!("termul-ssh-inc-{}", uuid::Uuid::new_v4()));
-        let conf_d = root.join("config.d");
-        std::fs::create_dir_all(&conf_d).unwrap();
-
-        let main_cfg = root.join("config");
-        std::fs::write(
-            &main_cfg,
-            "Include config.d/*.conf\nHost main-box\n",
-        )
-        .unwrap();
-        std::fs::write(
-            conf_d.join("01-prod.conf"),
-            "Include ../config\nHost prod-a\n",
-        )
-        .unwrap();
-        std::fs::write(
-            conf_d.join("02-stage.conf"),
-            "Host = stage-b\n",
-        )
-        .unwrap();
-
-        let hosts = load_ssh_config_hosts_from_path(&main_cfg);
-        assert_eq!(hosts, vec!["main-box", "prod-a", "stage-b"]);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

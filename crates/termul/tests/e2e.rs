@@ -35,7 +35,7 @@ fn bin_path() -> &'static str {
 /// base in that case so the suite is bindable on both macOS and Linux.
 fn harness_temp_dir() -> PathBuf {
     let candidate = std::env::temp_dir().join(format!("termul-e2e-{}", Uuid::new_v4()));
-    if termul_core::socket_path_within_limit(&candidate.join("termul.sock")) {
+    if ccore::paths::socket_path_within_limit(&candidate.join("termul.sock")) {
         candidate
     } else {
         PathBuf::from("/tmp").join(format!("termul-e2e-{}", Uuid::new_v4()))
@@ -150,6 +150,7 @@ impl DaemonHarness {
             notifications: Vec::new(),
             search_results: None,
             global_search_results: None,
+            visible_search_results: None,
             search_error: None,
             extracted_items: None,
             config_updates: Vec::new(),
@@ -196,6 +197,8 @@ impl Drop for ChildGuard {
     }
 }
 
+type VisibleSearchResults = (String, Vec<(SplitId, Vec<termul_proto::SearchHit>)>);
+
 struct TestClient {
     rx: mpsc::Receiver<ServerMsg>,
     reader_task: tokio::task::JoinHandle<()>,
@@ -209,6 +212,7 @@ struct TestClient {
     notifications: Vec<String>,
     search_results: Option<Vec<termul_proto::SearchHit>>,
     global_search_results: Option<(String, Vec<termul_proto::GlobalSearchHit>)>,
+    visible_search_results: Option<VisibleSearchResults>,
     search_error: Option<String>,
     extracted_items: Option<Vec<ExtractedItem>>,
     config_updates: Vec<termul_core::Config>,
@@ -265,6 +269,9 @@ impl TestClient {
             }
             ServerMsg::GlobalSearchResults { query, hits } => {
                 self.global_search_results = Some((query.clone(), hits.clone()));
+            }
+            ServerMsg::VisibleSplitsSearchResults { query, results, .. } => {
+                self.visible_search_results = Some((query.clone(), results.clone()));
             }
             ServerMsg::ExtractedItems { items, .. } => {
                 self.extracted_items = Some(items.clone());
@@ -747,7 +754,7 @@ retention = "14d"
 
     // Seed an expired ColdArchived tab + a pinned ColdArchived tab (20d old) in SQLite before reboot
     {
-        let mut store = Store::open(&h.db).unwrap();
+        let mut store = Store::open_for_test(&h.db).unwrap();
         let state = store.load_all().unwrap();
         let win_id = state.windows[0].id.clone();
         let old_ts = now_unix_secs() - 20 * 86400;
@@ -983,6 +990,7 @@ async fn m6_paste_scroll_bottom_mouse_mode_and_interactive_tui() {
     let mut cmd = Command::new(bin_path());
     cmd.env("TERM", "xterm-256color")
         .env_remove("TERMUL")
+        .env("TERMUL_NO_SETUP_KEYS_PROMPT", "1")
         .env("TERMUL_SOCKET", &h.sock)
         .env("TERMUL_DB", &h.db)
         .env("TERMUL_CONFIG", &h.cfg)
@@ -1128,6 +1136,7 @@ async fn spawn_interactive_pty_client(
     let mut cmd = Command::new(bin_path());
     cmd.env("TERM", "xterm-256color")
         .env_remove("TERMUL")
+        .env("TERMUL_NO_SETUP_KEYS_PROMPT", "1")
         .env("TERMUL_SOCKET", &h.sock)
         .env("TERMUL_DB", &h.db)
         .env("TERMUL_CONFIG", &h.cfg)
@@ -1544,7 +1553,12 @@ async fn quit_last_session_closes_window_and_status_bar_four_positions() {
             .is_some_and(|s| s.splits.first().is_some_and(|sp| sp.rect == Rect::new(0, 0, 100, 29)))
     })
     .await;
-    assert_eq!(Config::load_checked(&h.cfg).unwrap().padding, PaddingConfig::ZERO);
+    assert_eq!(
+        Config::from_toml_str(&std::fs::read_to_string(&h.cfg).unwrap())
+            .unwrap()
+            .padding,
+        PaddingConfig::ZERO
+    );
 
     // 3. Create second window "second", exit its last shell -> closes "second" & migrates back to "main"
     c.send(ClientMsg::Action(CommandAction::CreateWindow {
@@ -1715,12 +1729,20 @@ async fn favorite_crud_pin_all_window_last_and_settings_config_file_e2e() {
     .await;
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline
-        && !Config::load_checked(&h.cfg).is_ok_and(|cfg| cfg.theme == "rose-pine")
+        && !std::fs::read_to_string(&h.cfg)
+            .ok()
+            .and_then(|s| Config::from_toml_str(&s).ok())
+            .is_some_and(|cfg| cfg.theme == "rose-pine")
     {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(h.cfg.exists(), "UpdateConfig must write TERMUL_CONFIG");
-    assert_eq!(Config::load_checked(&h.cfg).unwrap().theme, "rose-pine");
+    assert_eq!(
+        Config::from_toml_str(&std::fs::read_to_string(&h.cfg).unwrap())
+            .unwrap()
+            .theme,
+        "rose-pine"
+    );
 
     c.send(ClientMsg::Action(CommandAction::OpenConfigFile)).await;
     c.wait_until(Duration::from_secs(2), |cl| {
@@ -2108,6 +2130,333 @@ async fn global_search_and_sync_typing_e2e() {
         split_ids
             .iter()
             .all(|sid| cl.split_text(sid).contains("SYNC_BROADCAST_OK"))
+    })
+    .await;
+
+    // Visible-splits search finds the on-screen marker across BOTH splits without scrollback
+    c.send(ClientMsg::SearchVisibleSplits {
+        query: "SYNC_BROADCAST_OK".into(),
+        mode: SearchMode::Plain,
+    })
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.visible_search_results
+            .as_ref()
+            .is_some_and(|(q, res)| q == "SYNC_BROADCAST_OK" && res.len() == 2)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn startup_setup_keys_prompt_applies_missing_alacritty_bindings() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let h = DaemonHarness::new(None);
+    let xdg_dir = h.dir.join("xdg");
+    let alacritty_dir = xdg_dir.join("alacritty");
+    std::fs::create_dir_all(&alacritty_dir).unwrap();
+    let alacritty_toml = alacritty_dir.join("alacritty.toml");
+
+    // Older v1 config with 9 bindings (missing Shift+Enter / [13;2u).
+    let v1_cfg = r#"# termul Cmd shortcut passthrough (CSI u)
+[[keyboard.bindings]]
+key = "P"
+mods = "Command"
+chars = "\u001b[112;9u"
+
+[[keyboard.bindings]]
+key = "P"
+mods = "Command|Shift"
+chars = "\u001b[112;10u"
+
+[[keyboard.bindings]]
+key = "F"
+mods = "Command"
+chars = "\u001b[102;9u"
+
+[[keyboard.bindings]]
+key = "F"
+mods = "Command|Shift"
+chars = "\u001b[102;10u"
+
+[[keyboard.bindings]]
+key = "T"
+mods = "Command"
+chars = "\u001b[116;9u"
+
+[[keyboard.bindings]]
+key = ","
+mods = "Command"
+chars = "\u001b[44;9u"
+
+[[keyboard.bindings]]
+key = "Tab"
+mods = "Option"
+chars = "\u001b[9;3u"
+
+[[keyboard.bindings]]
+key = "Tab"
+mods = "Control"
+chars = "\u001b[9;5u"
+
+[[keyboard.bindings]]
+key = "Tab"
+mods = "Control|Shift"
+chars = "\u001b[9;6u"
+"#;
+    std::fs::write(&alacritty_toml, v1_cfg).unwrap();
+
+    let spawn_alacritty_client = || {
+        let pty = nix::pty::openpty(
+            Some(&nix::pty::Winsize {
+                ws_row: 30,
+                ws_col: 100,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            }),
+            None,
+        )
+        .expect("openpty");
+        let master_fd = Arc::new(pty.master);
+        let slave_fd = pty.slave;
+        let master_raw = master_fd.as_raw_fd();
+        let slave_raw = slave_fd.as_raw_fd();
+
+        let mut cmd = Command::new(bin_path());
+        cmd.env("TERM", "xterm-256color")
+            .env("ALACRITTY_WINDOW_ID", "1")
+            .env("XDG_CONFIG_HOME", &xdg_dir)
+            .env("TERMUL_SOCKET", &h.sock)
+            .env("TERMUL_DB", &h.db)
+            .env("TERMUL_CONFIG", &h.cfg)
+            .env_remove("TERMUL")
+            .env_remove("TERMUL_NO_SETUP_KEYS_PROMPT")
+            .env_remove("SSH_CONNECTION")
+            .env_remove("SSH_TTY")
+            .env_remove("GHOSTTY_RESOURCES_DIR")
+            .env_remove("KITTY_WINDOW_ID")
+            .env_remove("TERM_PROGRAM")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::close(master_raw);
+                libc::setsid();
+                libc::ioctl(slave_raw, libc::TIOCSCTTY as _, 0);
+                libc::dup2(slave_raw, 0);
+                libc::dup2(slave_raw, 1);
+                libc::dup2(slave_raw, 2);
+                if slave_raw > 2 {
+                    libc::close(slave_raw);
+                }
+                Ok(())
+            });
+        }
+        let child = ChildGuard::new(cmd.spawn().expect("spawn interactive termul"));
+        drop(slave_fd);
+
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let cap_clone = Arc::clone(&captured);
+        let reader_fd = Arc::clone(&master_fd);
+        let reader_handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = unsafe {
+                    libc::read(
+                        reader_fd.as_raw_fd(),
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                    )
+                };
+                if n > 0 {
+                    cap_clone
+                        .lock()
+                        .unwrap()
+                        .extend_from_slice(&buf[..n as usize]);
+                } else {
+                    break;
+                }
+            }
+        });
+        (child, master_fd, captured, reader_handle)
+    };
+
+    let write_pty = |fd: &Arc<std::os::fd::OwnedFd>, bytes: &[u8]| unsafe {
+        libc::write(
+            fd.as_raw_fd(),
+            bytes.as_ptr() as *const libc::c_void,
+            bytes.len(),
+        );
+    };
+
+    // First launch prompts for the missing Shift+Enter binding.
+    let (c1, m1, cap1, rh1) = spawn_alacritty_client();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let out = String::from_utf8_lossy(&cap1.lock().unwrap()).to_string();
+        if out.contains("Update Alacritty keybindings?") && out.contains("Shift+Enter") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "did not see setup-keys prompt; captured: {:?}",
+            String::from_utf8_lossy(&cap1.lock().unwrap())
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Press 'y' to apply; wait for alacritty.toml to gain [13;2u.
+    write_pty(&m1, b"y");
+    let apply_deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let content = std::fs::read_to_string(&alacritty_toml).unwrap_or_default();
+        if content.contains("[13;2u") {
+            let parsed: toml::Value = toml::from_str(&content).expect("valid merged TOML");
+            assert_eq!(parsed["keyboard"]["bindings"].as_array().unwrap().len(), 10);
+            break;
+        }
+        assert!(
+            Instant::now() < apply_deadline,
+            "alacritty.toml was not updated after pressing 'y': {content}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Detach cleanly with Ctrl+Space d.
+    write_pty(&m1, b"\x00d");
+    let st1 = tokio::task::spawn_blocking(move || c1.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(st1.success(), "first TUI exited with {st1}");
+    drop(m1);
+    let _ = rh1.join();
+
+    // Second launch sees up-to-date config and does not show the prompt.
+    let (c2, m2, cap2, rh2) = spawn_alacritty_client();
+    let deadline2 = Instant::now() + Duration::from_secs(4);
+    loop {
+        let out = String::from_utf8_lossy(&cap2.lock().unwrap()).to_string();
+        if out.contains("main") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline2,
+            "second TUI did not render; captured: {:?}",
+            String::from_utf8_lossy(&cap2.lock().unwrap())
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    write_pty(&m2, b"\x00d");
+    let st2 = tokio::task::spawn_blocking(move || c2.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(st2.success(), "second TUI exited with {st2}");
+    drop(m2);
+    let _ = rh2.join();
+
+    let out2 = String::from_utf8_lossy(&cap2.lock().unwrap()).to_string();
+    assert!(
+        !out2.contains("Update Alacritty keybindings?"),
+        "setup-keys prompt should not reappear after applying"
+    );
+}
+
+#[tokio::test]
+async fn exit_and_close_tab_focuses_last_used_tab_e2e() {
+    let h = DaemonHarness::new(None);
+    let mut c = h.connect(80, 24).await;
+
+    let t1 = c.snapshot.as_ref().unwrap().active_tab.clone();
+
+    // Tab 2 (middle tab, skipped when jumping back from T3 -> T1)
+    c.send(ClientMsg::Action(CommandAction::NewTab {
+        title: Some("t2".into()),
+        cmd: None,
+    }))
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.tabs.len() == 2)
+    })
+    .await;
+    let t2 = c.snapshot.as_ref().unwrap().active_tab.clone();
+
+    // Tab 3 running `exec cat` so Ctrl+D (0x04) sends EOF and exits cleanly with zero shell prompt race
+    c.send(ClientMsg::Action(CommandAction::NewTab {
+        title: Some("t3-cat".into()),
+        cmd: Some(vec!["exec".into(), "cat".into()]),
+    }))
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.tabs.len() == 3)
+    })
+    .await;
+    let t3 = c.snapshot.as_ref().unwrap().active_tab.clone();
+    let t3_split = c.snapshot.as_ref().unwrap().focused_split.clone();
+
+    // Focus T1 then T3 so T1 is last-used (not adjacent T2)
+    c.send(ClientMsg::Action(CommandAction::FocusTab(t1.clone())))
+        .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.active_tab == t1)
+    })
+    .await;
+    c.send(ClientMsg::Action(CommandAction::FocusTab(t3.clone())))
+        .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.active_tab == t3)
+    })
+    .await;
+
+    // Wait briefly for `exec cat` to start, then send Ctrl+D (0x04)
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    c.send(ClientMsg::InputBytes {
+        split_id: t3_split,
+        bytes: vec![0x04],
+    })
+    .await;
+    c.wait_until(Duration::from_secs(5), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.tabs.len() == 2 && s.active_tab == t1)
+    })
+    .await;
+
+    // Create T4, focus T2 then T4, then close T4 via CloseSplitOrTab (prefix + x) -> goes to T2
+    c.send(ClientMsg::Action(CommandAction::NewTab {
+        title: Some("t4".into()),
+        cmd: None,
+    }))
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.tabs.len() == 3)
+    })
+    .await;
+    let t4 = c.snapshot.as_ref().unwrap().active_tab.clone();
+    c.send(ClientMsg::Action(CommandAction::FocusTab(t2.clone())))
+        .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.active_tab == t2)
+    })
+    .await;
+    c.send(ClientMsg::Action(CommandAction::FocusTab(t4.clone())))
+        .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot.as_ref().is_some_and(|s| s.active_tab == t4)
+    })
+    .await;
+
+    c.send(ClientMsg::Action(CommandAction::CloseSplitOrTab {
+        force: false,
+    }))
+    .await;
+    c.wait_until(Duration::from_secs(3), |cl| {
+        cl.snapshot
+            .as_ref()
+            .is_some_and(|s| s.tabs.len() == 2 && s.active_tab == t2)
     })
     .await;
 }

@@ -222,19 +222,7 @@ impl Osc7Scanner {
 }
 
 fn local_hostname() -> &'static str {
-    static HOSTNAME: OnceLock<String> = OnceLock::new();
-    HOSTNAME.get_or_init(|| {
-        let mut buf = [0u8; 256];
-        let rc = unsafe {
-            libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len() - 1)
-        };
-        if rc == 0 {
-            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-            String::from_utf8_lossy(&buf[..end]).trim().to_string()
-        } else {
-            String::new()
-        }
-    })
+    ccore::host_info::local_hostname()
 }
 
 fn is_local_osc7_host(host: &str) -> bool {
@@ -708,9 +696,103 @@ impl Handler for ScrollCaptureHandler<'_> {
 }
 
 pub(crate) fn maybe_malloc_trim() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    unsafe {
-        libc::malloc_trim(0);
+    ccore::host_info::release_unused_heap_memory();
+}
+
+/// Streaming byte scanner for DEC private mode 2026 (Synchronized Output: `CSI ? 2026 h/l`),
+/// including semicolon-separated parameter lists such as `CSI ? 25 ; 2026 h`.
+#[derive(Debug, Default)]
+struct SyncOutputScanner {
+    state: SyncScanState,
+    active: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum SyncScanState {
+    #[default]
+    Normal,
+    Esc,
+    CsiEntry,
+    CsiPrivate {
+        param: u32,
+        has_digit: bool,
+        matched_2026: bool,
+    },
+}
+
+impl SyncOutputScanner {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.state = match self.state {
+                SyncScanState::Normal => {
+                    if b == 0x1b {
+                        SyncScanState::Esc
+                    } else {
+                        SyncScanState::Normal
+                    }
+                }
+                SyncScanState::Esc => {
+                    if b == b'[' {
+                        SyncScanState::CsiEntry
+                    } else if b == 0x1b {
+                        SyncScanState::Esc
+                    } else {
+                        SyncScanState::Normal
+                    }
+                }
+                SyncScanState::CsiEntry => {
+                    if b == b'?' {
+                        SyncScanState::CsiPrivate {
+                            param: 0,
+                            has_digit: false,
+                            matched_2026: false,
+                        }
+                    } else if b == 0x1b {
+                        SyncScanState::Esc
+                    } else {
+                        SyncScanState::Normal
+                    }
+                }
+                SyncScanState::CsiPrivate {
+                    param,
+                    has_digit,
+                    matched_2026,
+                } => match b {
+                    b'0'..=b'9' => SyncScanState::CsiPrivate {
+                        param: param.saturating_mul(10).saturating_add((b - b'0') as u32),
+                        has_digit: true,
+                        matched_2026,
+                    },
+                    b';' => SyncScanState::CsiPrivate {
+                        param: 0,
+                        has_digit: false,
+                        matched_2026: matched_2026 || (has_digit && param == 2026),
+                    },
+                    b'h' => {
+                        if matched_2026 || (has_digit && param == 2026) {
+                            self.active = true;
+                        }
+                        SyncScanState::Normal
+                    }
+                    b'l' => {
+                        if matched_2026 || (has_digit && param == 2026) {
+                            self.active = false;
+                        }
+                        SyncScanState::Normal
+                    }
+                    0x1b => SyncScanState::Esc,
+                    _ => SyncScanState::Normal,
+                },
+            };
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn reset_active(&mut self) {
+        self.active = false;
     }
 }
 
@@ -719,6 +801,8 @@ pub struct VtSplit {
     listener: TermulEventListener,
     processor: Processor,
     osc7: Osc7Scanner,
+    sync_scanner: SyncOutputScanner,
+    sync_deadline: Option<std::time::Instant>,
     scrollback: CompactScrollback,
     max_history: usize,
     scroll_display_offset: usize,
@@ -752,6 +836,8 @@ impl VtSplit {
             listener,
             processor: Processor::new(),
             osc7: Osc7Scanner::default(),
+            sync_scanner: SyncOutputScanner::default(),
+            sync_deadline: None,
             scrollback: CompactScrollback::new(scrollback_lines),
             max_history: scrollback_lines,
             scroll_display_offset: 0,
@@ -850,6 +936,14 @@ impl VtSplit {
     pub fn process_bytes(&mut self, bytes: &[u8]) -> VtOutputEvents {
         let prev_mouse = self.mouse_mode();
         let osc7_cwd = self.osc7.feed(bytes);
+        self.sync_scanner.feed(bytes);
+        if self.sync_scanner.is_active() {
+            self.sync_deadline.get_or_insert_with(|| {
+                std::time::Instant::now() + std::time::Duration::from_millis(120)
+            });
+        } else {
+            self.sync_deadline = None;
+        }
         self.advance_bytes(bytes);
         let (clipboard_text, pty_replies, pane_title) = self.listener.drain();
         let mouse_mode_changed = prev_mouse != self.mouse_mode();
@@ -860,6 +954,17 @@ impl VtSplit {
             pane_title,
             dirty: !bytes.is_empty(),
             mouse_mode_changed,
+        }
+    }
+
+    pub fn sync_update_deadline(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let dl = self.sync_deadline?;
+        if now < dl {
+            Some(dl)
+        } else {
+            self.sync_deadline = None;
+            self.sync_scanner.reset_active();
+            None
         }
     }
 
@@ -1010,6 +1115,8 @@ impl VtSplit {
         self.rows = rows;
         self.scroll_region = Line(0)..Line(rows as i32);
         self.scroll_display_offset = self.scroll_display_offset.min(self.scrollback.len());
+        self.sync_deadline = None;
+        self.sync_scanner.reset_active();
     }
 
     pub fn scroll_display(&mut self, delta: i32) {
@@ -1619,8 +1726,9 @@ impl VtSplit {
                 }
                 let grid_line = Line(row as i32);
                 let line_cells = &grid[grid_line];
-                let end = right.min(num_cols.saturating_sub(1));
-                for col in left..=end {
+                let start = left.saturating_sub(1);
+                let end = right.saturating_add(1).min(num_cols.saturating_sub(1));
+                for col in start..=end {
                     let cell = &line_cells[Column(col)];
                     dirty_cells.push(DirtyCell {
                         col: col as u16,
@@ -1849,12 +1957,56 @@ impl VtSplit {
         query: &str,
         mode: SearchMode,
     ) -> Result<Vec<SearchHit>, String> {
+        let in_vi = self.in_scrollback_mode() || self.pending_recompact;
+        let topmost = if in_vi {
+            self.term.grid().topmost_line().0
+        } else {
+            -(self.scrollback.len() as i32)
+        };
+        let bottommost = self.term.grid().bottommost_line().0;
         let res = match mode {
-            SearchMode::Plain => Ok(self.search_plain(query)),
-            SearchMode::Regex => self.search_regex(query),
-            SearchMode::Preset(preset) => Ok(self.search_preset(preset, query)),
+            SearchMode::Plain => Ok(self.search_plain_range(query, topmost, bottommost)),
+            SearchMode::Regex => self.search_regex_range(query, topmost, bottommost),
+            SearchMode::Preset(preset) => {
+                Ok(self.search_preset_range(preset, query, topmost, bottommost))
+            }
         };
         if !self.in_scrollback_mode() {
+            self.scrollback.clear_cache();
+        }
+        res
+    }
+
+    /// Searches ONLY the currently visible viewport rows (`Plain`, `Regex`, or `Preset`)
+    /// without inspecting scrollback history outside the visible viewport. Works both when at
+    /// the bottom (`display_offset == 0`, zero scrollback decompression) and when scrolled up
+    /// (via `ScrollViewport` or inside vi scrollback mode).
+    pub fn search_visible_screen_with_mode(
+        &mut self,
+        query: &str,
+        mode: SearchMode,
+    ) -> Result<Vec<SearchHit>, String> {
+        let screen_lines = self.term.grid().screen_lines() as i32;
+        if screen_lines <= 0 {
+            return Ok(Vec::new());
+        }
+        let in_vi = self.in_scrollback_mode() || self.pending_recompact;
+        let history_topmost = if in_vi {
+            self.term.grid().topmost_line().0
+        } else {
+            -(self.scrollback.len() as i32)
+        };
+        let bottommost = self.term.grid().bottommost_line().0;
+        let vp_top = (-(self.display_offset() as i32)).max(history_topmost);
+        let vp_bot = (vp_top + screen_lines - 1).min(bottommost);
+        let res = match mode {
+            SearchMode::Plain => Ok(self.search_plain_range(query, vp_top, vp_bot)),
+            SearchMode::Regex => self.search_regex_range(query, vp_top, vp_bot),
+            SearchMode::Preset(preset) => {
+                Ok(self.search_preset_range(preset, query, vp_top, vp_bot))
+            }
+        };
+        if !self.in_scrollback_mode() && vp_top < 0 {
             self.scrollback.clear_cache();
         }
         res
@@ -1985,19 +2137,18 @@ impl VtSplit {
         }
     }
 
-    fn search_plain(&mut self, query: &str) -> Vec<SearchHit> {
-        if query.is_empty() {
+    fn search_plain_range(
+        &mut self,
+        query: &str,
+        topmost: i32,
+        bottommost: i32,
+    ) -> Vec<SearchHit> {
+        if query.is_empty() || topmost > bottommost {
             return Vec::new();
         }
         let needle = query.to_lowercase();
         let in_vi = self.in_scrollback_mode() || self.pending_recompact;
         let num_cols = self.term.grid().columns();
-        let topmost = if in_vi {
-            self.term.grid().topmost_line().0
-        } else {
-            -(self.scrollback.len() as i32)
-        };
-        let bottommost = self.term.grid().bottommost_line().0;
         let mut hits = Vec::new();
         let mut line_chars: Vec<(char, u16, bool)> = Vec::with_capacity(num_cols);
 
@@ -2096,39 +2247,54 @@ impl VtSplit {
         hits
     }
 
-    fn search_regex(&mut self, query: &str) -> Result<Vec<SearchHit>, String> {
-        if query.is_empty() {
+    fn search_regex_range(
+        &mut self,
+        query: &str,
+        topmost: i32,
+        bottommost: i32,
+    ) -> Result<Vec<SearchHit>, String> {
+        if query.is_empty() || topmost > bottommost {
             return Ok(Vec::new());
         }
         let case_insensitive = !query.chars().any(|c| c.is_uppercase());
         let re = compile_regex(query, case_insensitive)?;
-        Ok(self.search_with_regex(&re, None, false))
+        Ok(self.search_with_regex_range(&re, None, false, topmost, bottommost))
     }
 
-    fn search_preset(&mut self, preset: SearchPreset, query: &str) -> Vec<SearchHit> {
+    fn search_preset_range(
+        &mut self,
+        preset: SearchPreset,
+        query: &str,
+        topmost: i32,
+        bottommost: i32,
+    ) -> Vec<SearchHit> {
+        if topmost > bottommost {
+            return Vec::new();
+        }
         let re = preset_regex(preset);
         let filter_lower = (!query.trim().is_empty()).then(|| query.trim().to_lowercase());
-        self.search_with_regex(
+        self.search_with_regex_range(
             re,
             filter_lower.as_deref(),
             matches!(preset, SearchPreset::Url),
+            topmost,
+            bottommost,
         )
     }
 
-    fn search_with_regex(
+    fn search_with_regex_range(
         &mut self,
         re: &Regex,
         filter_lower: Option<&str>,
         trim_url_punct: bool,
+        topmost: i32,
+        bottommost: i32,
     ) -> Vec<SearchHit> {
+        if topmost > bottommost {
+            return Vec::new();
+        }
         let in_vi = self.in_scrollback_mode() || self.pending_recompact;
         let num_cols = self.term.grid().columns();
-        let topmost = if in_vi {
-            self.term.grid().topmost_line().0
-        } else {
-            -(self.scrollback.len() as i32)
-        };
-        let bottommost = self.term.grid().bottommost_line().0;
         let mut hits = Vec::new();
         let mut line_chars: Vec<(char, u16, bool)> = Vec::with_capacity(num_cols);
 
@@ -2301,7 +2467,7 @@ impl VtSplit {
 
         let mut seen: HashSet<(bool, String)> = HashSet::new();
         let mut out: Vec<ExtractedItem> = Vec::new();
-        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        let home_dir = ccore::host_info::home_dir();
 
         for line in logical_lines.into_iter().rev() {
             let ctx = truncate_preview(line.trim(), 100);
@@ -2481,7 +2647,7 @@ fn build_file_item(
     } else {
         cwd.join(base)
     };
-    let exists = resolved.exists();
+    let exists = ccore::host_info::path_exists_metadata_only(&resolved);
     if require_exists && !exists {
         return None;
     }
@@ -3268,5 +3434,165 @@ mod tests {
         let vp_bot2 = vp_top2 + vt.term.bottommost_line().0;
         let cur2 = vt.term.vi_mode_cursor.point.line.0;
         assert!(cur2 >= vp_top2 && cur2 <= vp_bot2);
+    }
+
+    #[test]
+    fn search_visible_screen_with_mode_excludes_scrollback_for_all_modes() {
+        let mut vt = VtSplit::new(60, 4, 500);
+        // Push old history with plain, regex, and URL tokens
+        for i in 0..20 {
+            vt.process_bytes(
+                format!("OLD_HIST_{i:02} https://old.example.com/{i}\r\n").as_bytes(),
+            );
+        }
+        vt.process_bytes(b"\x1b[2J\x1b[H");
+        vt.process_bytes(b"LIVE_ONE https://live.example.com\r\n");
+        vt.process_bytes(b"LIVE_TWO 12345\r\n");
+
+        // At display_offset == 0, history must NOT be searched or cached
+        assert_eq!(vt.term.grid().history_size(), 0);
+        let plain = vt
+            .search_visible_screen_with_mode("old_hist", SearchMode::Plain)
+            .unwrap();
+        assert!(plain.is_empty());
+        let plain_live = vt
+            .search_visible_screen_with_mode("live_two", SearchMode::Plain)
+            .unwrap();
+        assert_eq!(plain_live.len(), 1);
+        assert_eq!(plain_live[0].line_offset, 1);
+
+        let rx = vt
+            .search_visible_screen_with_mode(r"OLD_HIST_\d+", SearchMode::Regex)
+            .unwrap();
+        assert!(rx.is_empty());
+        let rx_live = vt
+            .search_visible_screen_with_mode(r"LIVE_[A-Z]+", SearchMode::Regex)
+            .unwrap();
+        assert_eq!(rx_live.len(), 2);
+
+        let urls = vt
+            .search_visible_screen_with_mode("", SearchMode::Preset(SearchPreset::Url))
+            .unwrap();
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].matched_text, "https://live.example.com");
+
+        assert!(vt
+            .search_visible_screen_with_mode("[unclosed", SearchMode::Regex)
+            .is_err());
+        assert_eq!(vt.term.grid().history_size(), 0);
+    }
+
+    #[test]
+    fn search_visible_screen_with_mode_works_when_scrolled_up_in_normal_and_vi_modes() {
+        let mut vt = VtSplit::new(50, 4, 500);
+        for i in 0..20 {
+            vt.process_bytes(format!("ROW_{i:02}\r\n").as_bytes());
+        }
+        // Bottom rows are roughly ROW_17..ROW_19 + blank; scroll up 10 lines (non-vi).
+        vt.scroll_display(10);
+        assert_eq!(vt.display_offset(), 10);
+        let hits = vt
+            .search_visible_screen_with_mode(r"ROW_\d+", SearchMode::Regex)
+            .unwrap();
+        assert_eq!(hits.len(), 4);
+        assert!(hits.iter().all(|h| h.line_offset < 0));
+        assert!(vt
+            .search_visible_screen_with_mode("ROW_00", SearchMode::Plain)
+            .unwrap()
+            .is_empty());
+        assert!(vt
+            .search_visible_screen_with_mode("ROW_19", SearchMode::Plain)
+            .unwrap()
+            .is_empty());
+        // Check exact window matches what is scrolled into view.
+        let top_hit = hits[0].matched_text.clone();
+        let bot_hit = hits[3].matched_text.clone();
+        assert_ne!(top_hit, "ROW_19");
+        assert_ne!(bot_hit, "ROW_00");
+
+        // Now enter vi scrollback mode (which preserves display_offset == 10) and verify visible-only search again.
+        vt.enter_scrollback_mode(false);
+        assert!(vt.in_scrollback_mode());
+        let vi_hits = vt
+            .search_visible_screen_with_mode(r"ROW_\d+", SearchMode::Regex)
+            .unwrap();
+        assert_eq!(vi_hits.len(), 4);
+        assert_eq!(vi_hits[0].matched_text, top_hit);
+        assert_eq!(vi_hits[3].matched_text, bot_hit);
+
+        // Scrolling up further inside vi mode shifts the visible-only search window upward.
+        vt.apply_scrollback_action(ScrollbackAction::ScrollViewportLines(3));
+        let vi_hits_up = vt
+            .search_visible_screen_with_mode(r"ROW_\d+", SearchMode::Regex)
+            .unwrap();
+        assert_eq!(vi_hits_up.len(), 4);
+        assert_eq!(vi_hits_up[0].matched_text, "ROW_04");
+        assert_eq!(vi_hits_up[3].matched_text, "ROW_07");
+    }
+
+    #[test]
+    fn sync_output_scanner_tracks_csi_2026_across_chunks_and_times_out() {
+        let mut vt = VtSplit::new(40, 10, 100);
+        let now = std::time::Instant::now();
+        assert_eq!(vt.sync_update_deadline(now), None);
+
+        // Begin synchronized output
+        vt.process_bytes(b"\x1b[?2026h\x1b[2K");
+        let dl = vt
+            .sync_update_deadline(now)
+            .expect("expected active sync deadline");
+
+        // End synchronized output
+        vt.process_bytes(b"recalled command\x1b[?2026l");
+        assert_eq!(vt.sync_update_deadline(now), None);
+
+        // Split sequence across two chunks
+        vt.process_bytes(b"\x1b[?20");
+        assert_eq!(vt.sync_update_deadline(now), None);
+        vt.process_bytes(b"26h");
+        assert!(vt.sync_update_deadline(now).is_some());
+
+        // Multi-param disable
+        vt.process_bytes(b"\x1b[?25;2026l");
+        assert_eq!(vt.sync_update_deadline(now), None);
+
+        // Multi-param enable and timeout safety clear
+        vt.process_bytes(b"\x1b[?25;2026h");
+        let dl2 = vt
+            .sync_update_deadline(std::time::Instant::now())
+            .expect("expected active sync deadline after multi-param enable");
+        assert_eq!(
+            vt.sync_update_deadline(dl2 + std::time::Duration::from_millis(1)),
+            None
+        );
+        // Subsequent check stays cleared even with earlier timestamp
+        assert_eq!(vt.sync_update_deadline(dl), None);
+    }
+
+    #[test]
+    fn partial_damage_expands_wide_char_neighbors() {
+        let mut vt = VtSplit::new(20, 4, 100);
+        vt.process_bytes("中a".as_bytes());
+        let _ = vt.extract_damage(&SplitId::from("s1"), true);
+
+        // Overwrite col 0 ('中') with 'x'; partial damage must expand to col 1
+        // so the client SplitGrid clears FLAG_WIDE_CHAR_SPACER on col 1.
+        vt.process_bytes(b"\r");
+        vt.process_bytes(b"x");
+        match vt.extract_damage(&SplitId::from("s1"), false) {
+            Some(ServerMsg::GridDamage {
+                dirty_cells,
+                clear_first,
+                ..
+            }) => {
+                assert!(!clear_first);
+                let col1 = dirty_cells
+                    .iter()
+                    .find(|d| d.row == 0 && d.col == 1)
+                    .expect("expected neighbor col 1 in expanded partial damage");
+                assert_eq!(col1.flags & FLAG_WIDE_CHAR_SPACER, 0);
+            }
+            other => panic!("expected partial GridDamage, got {other:?}"),
+        }
     }
 }
